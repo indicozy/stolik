@@ -51,7 +51,7 @@ export async function onAsk(router: Router, conn: SocketConn, msg: AskMsg): Prom
     if (conn.destroyed) return
   }
   const now = router.clock.now()
-  const session = router.registry.upsertFromHook(procRef(pid, (p) => router.platform.processStart(p)), str(msg.cwd) ?? '', now)
+  const session = router.registry.upsertFromHook(procRef(pid, (p) => router.platform.processStart(p)), str(msg.cwd) ?? '', now, 'hook:PermissionRequest')
   // A session with the channel attached already relays tool permission prompts (permission_request, perm: buttons);
   // the hook path covers only sessions without it, so a prompt is never sent twice.
   if (input.tool === 'Permission' && session.connected) return release('channel relays this permission prompt')

@@ -28,7 +28,7 @@ const HOME = '/home/u'
 function sess(over: Partial<Session> = {}): Session {
   return {
     key: 1, name: 'proj', project: 'proj', cwd: '/home/u/Documents/projects/proj', pid: 1, start: 's1',
-    hasChannel: true, connected: true, spawned: false, lastActive: T0, turnStart: T0, inTurn: false,
+    hasChannel: true, connected: true, spawned: false, lastActive: T0, lastActiveBy: 'new', turnStart: T0, inTurn: false,
     outbound: new OutboundLedger(), lastSentAt: 0, lastProactiveAt: 0, waiting: false, history: [], backendSessionId: null, pendingTg: null, ...over,
   }
 }

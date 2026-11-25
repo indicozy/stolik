@@ -22,7 +22,8 @@ export const IDLE_WARN_MS = 5 * MINUTE
 
 // The idle warning posted in a session's topic, kept until it is closed or the session shows activity. messageId null while
 // the send is still in flight.
-export type IdleWarning = { messageId: MessageId | null; at: number; text: string }
+// uncertain: the send failed in a way that may still have delivered it (transient). Kept, not resent; it arms the close.
+export type IdleWarning = { messageId: MessageId | null; at: number; text: string; uncertain?: boolean }
 
 export type PendingPerm = {
   session: Session

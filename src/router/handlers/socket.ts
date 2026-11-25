@@ -238,7 +238,8 @@ export async function onHook(router: Router, conn: SocketConn, msg: HookMsg): Pr
   if (!router.agent.isInteractive(pid)) return
   const p = (msg.payload ?? {}) as Record<string, unknown>
   try {
-    const s = router.registry.upsertFromHook(procRef(pid, (p) => router.platform.processStart(p)), str(msg.cwd) ?? '', now)
+    const by = msg.event === 'Notification' ? `hook:Notification:${str(p.notification_type) ?? '?'}` : `hook:${String(msg.event)}`
+    const s = router.registry.upsertFromHook(procRef(pid, (p) => router.platform.processStart(p)), str(msg.cwd) ?? '', now, by)
     const sid = validSessionId(p.session_id)
     if (sid !== null) s.backendSessionId = sid
     switch (msg.event) {
@@ -380,7 +381,7 @@ export async function onNotify(router: Router, conn: SocketConn, msg: NotifyMsg)
     const cwd = str(msg.cwd) ?? ''
     const now = router.clock.now()
     const proc = procRef(pid, (p) => router.platform.processStart(p))
-    const s = router.agent.isInteractive(pid) ? router.registry.upsertFromHook(proc, cwd, now) : detachedSession(proc, cwd, now)
+    const s = router.agent.isInteractive(pid) ? router.registry.upsertFromHook(proc, cwd, now, 'notify') : detachedSession(proc, cwd, now)
     const level = parseLevel(msg.level)
     const out = level === null ? null : resolveOutboundFiles(router, Array.isArray(msg.files) ? msg.files : [])
     if (level === null || out === null) {

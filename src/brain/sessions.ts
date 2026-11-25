@@ -46,6 +46,8 @@ export type Session = {
   connected: boolean
   spawned: boolean
   lastActive: number
+  // What last set lastActive: a short label ('new', 'register', 'hook:<event>', 'prompt', 'stop', 'notify', ...).
+  lastActiveBy: string
   turnStart: number
   inTurn: boolean
   // What was sent in the current turn; see outbound.ts.
@@ -98,6 +100,7 @@ export function newSession(key: SessionKey, name: string, cwd: string, pid: numb
     connected: false,
     spawned: false,
     lastActive: now,
+    lastActiveBy: 'new',
     turnStart: now,
     inTurn: false,
     outbound: new OutboundLedger(),
@@ -160,14 +163,14 @@ export class Registry {
   // A channel registration. Without a pid, the channel is its own session (one per connection). `agent` is the kind of
   // the registering session: only a pid-less session of that kind is adopted, and a new session gets that kind.
   registerChannel(proc: ProcRef | null, cwd: string, now: number, agent: AgentKind = 'claude'): Session {
-    const s = this.claim(proc, cwd, now, true, agent)
+    const s = this.claim(proc, cwd, now, true, agent, 'register')
     s.hasChannel = true
     s.connected = true
     return s
   }
 
-  upsertFromHook(proc: ProcRef | null, cwd: string, now: number): Session {
-    return this.claim(proc, cwd, now, false)
+  upsertFromHook(proc: ProcRef | null, cwd: string, now: number, by = 'hook'): Session {
+    return this.claim(proc, cwd, now, false, 'claude', by)
   }
 
   // Drops sessions whose process is gone: `alive(pid, start)` must say the process with that start time still exists.
@@ -182,7 +185,7 @@ export class Registry {
     return removed
   }
 
-  private claim(proc: ProcRef | null, cwd: string, now: number, channel: boolean, agent: AgentKind = 'claude'): Session {
+  private claim(proc: ProcRef | null, cwd: string, now: number, channel: boolean, agent: AgentKind = 'claude', by = 'claim'): Session {
     let s: Session | undefined
     if (proc) {
       s = this.list().find((x) => x.pid === proc.pid && x.start === proc.start)
@@ -208,6 +211,7 @@ export class Registry {
       this.byKey.set(key, s)
     }
     s.lastActive = now
+    s.lastActiveBy = by
     this.onClaim?.(s)
     return s
   }

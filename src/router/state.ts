@@ -427,6 +427,7 @@ export function markPrompt(s: Session, now: number): void {
   s.outbound.clear()
   s.waiting = false
   s.lastActive = now
+  s.lastActiveBy = 'prompt'
   s.inTurn = true
 }
 
@@ -435,11 +436,13 @@ export function markStop(s: Session, forwarded: boolean, now: number): void {
   s.turnStart = now
   s.inTurn = false
   s.lastActive = now
+  s.lastActiveBy = 'stop'
   if (forwarded) s.waiting = true
 }
 
 export function markNotification(s: Session, notificationType: string | undefined, now: number): void {
   s.lastActive = now
+  s.lastActiveBy = `notification:${notificationType ?? '?'}`
   if (notificationType && WAITING_TYPES.has(notificationType)) s.waiting = true
   // idle_prompt means the session waits for input: a turn that was interrupted (no Stop hook) is over.
   if (notificationType === 'idle_prompt') s.inTurn = false
@@ -457,6 +460,7 @@ export function turnBusy(s: Session, now: number): boolean {
 
 export function markInbound(s: Session, now: number): void {
   s.lastActive = now
+  s.lastActiveBy = 'inbound'
   s.waiting = false
   if (!s.inTurn) s.turnStart = now
 }

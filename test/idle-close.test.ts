@@ -115,6 +115,47 @@ test('activity after the warning removes its button and cancels the close', asyn
   assert.equal(signalsTo(h, PID).length, 0)
 })
 
+test('a transient send failure of the warning is not sent again, and the close still arms', async () => {
+  const h = await session()
+  h.chat.fail('network')
+  h.clock.advance(55 * MINUTE)
+  await flush()
+  assert.ok(h.logger.lines.some((l) => l.startsWith('idle warning send uncertain for proj')))
+  h.clock.advance(4 * MINUTE)
+  await flush()
+  assert.equal(warnings(h).length, 0, 'no second warning in the sweeps after the failure')
+  assert.equal(signalsTo(h, PID).length, 0, 'not closed before 60 minutes')
+  h.clock.advance(MINUTE)
+  assert.deepEqual(signalsTo(h, PID).map((x) => x.sig), ['SIGTERM'])
+})
+
+test('a non-transient send failure of the warning is tried again at the next sweep', async () => {
+  const h = await session()
+  h.chat.fail('client')
+  h.clock.advance(55 * MINUTE)
+  await flush()
+  assert.ok(h.logger.lines.some((l) => l.startsWith('idle warning failed:')))
+  h.clock.advance(MINUTE)
+  await flush()
+  assert.equal(warnings(h).length, 1, 'the warning is sent again')
+})
+
+test('a warning dropped because of activity logs why, with the label of the activity', async () => {
+  const h = await session()
+  h.clock.advance(55 * MINUTE)
+  await flush()
+  assert.equal(warnings(h).length, 1)
+  h.agent.receive(new FakeConn(), { t: 'hook', event: 'UserPromptSubmit', claudePid: PID, cwd: PROJ, payload: { session_id: SID } })
+  await flush()
+  assert.equal(h.router.registry.list()[0].lastActiveBy, 'prompt')
+  h.clock.advance(MINUTE)
+  await flush()
+  const line = h.logger.lines.find((l) => l.startsWith('idle warning dropped for proj'))
+  assert.ok(line, 'a drop line is logged')
+  assert.match(line, /: in turn; lastActive \S+ by prompt, lastSentAt /)
+  assert.match(h.logger.lines.find((l) => l.startsWith('idle warning sent for proj')) ?? '', /by register$/)
+})
+
 // Each busy reason keeps the session open for as long as it holds: no warning, no close.
 const busyCases: Array<{ name: string; transcript?: string | null; setup: (h: any) => void }> = [
   { name: 'a Bash tool command running', setup: (h) => { h.platform.children.set(PID, [CHILD]); h.platform.argvs.set(CHILD, BASH_ARGV) } },

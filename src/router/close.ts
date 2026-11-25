@@ -3,7 +3,7 @@
 // window hosted nothing else.
 import { readFileSync } from 'node:fs'
 import { latestTranscriptMtime, transcriptPath } from '../adapters/transcripts.ts'
-import type { ButtonPress } from '../brain/chat-types.ts'
+import { ChatError, type ButtonPress } from '../brain/chat-types.ts'
 import { MINUTE } from '../brain/common.ts'
 import { idleVerdict, type IdleVerdict } from '../brain/idle.ts'
 import { logSessionOut } from './approvals.ts'
@@ -84,18 +84,21 @@ export function sweepIdle(router: Router, now: number): void {
   for (const s of live) {
     if (s.pid === null || router.closing.has(s.key)) continue
     const warning = router.idleWarned.get(s.key)
-    if (!idleCheck(router, s, s.pid, now, Math.max(0, idleMs - IDLE_WARN_MS)).idle) {
-      if (warning) clearWarning(router, s)
+    const soon = idleCheck(router, s, s.pid, now, Math.max(0, idleMs - IDLE_WARN_MS))
+    if (!soon.idle) {
+      if (warning) dropWarning(router, s, soon.reason)
       continue
     }
     if (!warning) {
       warnIdle(router, s, now, minutes)
       continue
     }
-    // A warning still in flight (messageId null) has not reached the owner yet, so it cannot arm the close.
-    if (warning.messageId === null || now - warning.at < IDLE_WARN_MS) continue
-    if (idleCheck(router, s, s.pid, now, idleMs).idle) void closeSession(router, s, 'idle')
-    else clearWarning(router, s)
+    // A warning still in flight (messageId null) has not reached the owner yet, so it cannot arm the close. An uncertain one
+    // (a transient send failure) may have reached it, so it does arm the close.
+    if ((warning.messageId === null && !warning.uncertain) || now - warning.at < IDLE_WARN_MS) continue
+    const due = idleCheck(router, s, s.pid, now, idleMs)
+    if (due.idle) void closeSession(router, s, 'idle')
+    else dropWarning(router, s, due.reason)
   }
 }
 
@@ -172,11 +175,31 @@ function warnIdle(router: Router, s: Session, now: number, minutes: number): voi
         void router.chat.editRows(value, text, []).catch(() => {})
       }
       logSessionOut(router, s, to, 'idle-warning', text, value)
+      router.logger.log(`idle warning sent for ${s.name}; lastActive ${isoOrNever(s.lastActive)} by ${s.lastActiveBy}`)
     })
     .catch((e) => {
+      // A transient failure may have delivered the message: the entry stays (no resend), uncertain, and arms the close.
+      if (e instanceof ChatError && e.transient) {
+        entry.uncertain = true
+        router.logger.log(`idle warning send uncertain for ${s.name}: ${errMsg(e)}`)
+        return
+      }
       if (router.idleWarned.get(s.key) === entry) router.idleWarned.delete(s.key)
       router.logger.log(`idle warning failed: ${errMsg(e)}`)
     })
+}
+
+// A warning dropped because the session is busy: logged with what last reset the idle clock, so a repeat can be traced.
+function dropWarning(router: Router, s: Session, reason: string): void {
+  const transcript = transcriptMtime(router, s)
+  router.logger.log(
+    `idle warning dropped for ${s.name}: ${reason}; lastActive ${isoOrNever(s.lastActive)} by ${s.lastActiveBy}, lastSentAt ${isoOrNever(s.lastSentAt)}, transcript ${transcript === null ? 'null' : new Date(transcript).toISOString()}`,
+  )
+  clearWarning(router, s)
+}
+
+function isoOrNever(ms: number): string {
+  return ms === 0 ? 'never' : new Date(ms).toISOString()
 }
 
 // Drops the warning and its button. The message keeps its text (with `note`, if given).
@@ -196,6 +219,7 @@ export async function onIdleKeepOpen(router: Router, cb: ButtonPress, key: strin
   if (!s) return router.chat.ackButton(cb.pressId, 'That session is no longer running.').catch(() => {})
   if (router.closing.has(s.key)) return router.chat.ackButton(cb.pressId, 'Already closing.').catch(() => {})
   s.lastActive = router.clock.now()
+  s.lastActiveBy = 'keep-open'
   clearWarning(router, s, 'Kept open.')
   return router.chat.ackButton(cb.pressId, 'Kept open').catch(() => {})
 }
