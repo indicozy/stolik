@@ -79,7 +79,7 @@ Idle and lock detection use logind (`loginctl`). For X11 without logind, set `"p
 ## ML worker (optional: voice, voice cleanup, digest)
 
 The ML worker runs faster-whisper (voice notes) and a local Qwen3-4B (voice cleanup, digest). It lives in `ml/.venv`
-and loads each model on first use; models download on first use and unload after 10 minutes idle. Without it, the
+and starts on the first voice or ML request; the Python process exits after 10 minutes idle. Without it, the
 voice, voice-cleanup and digest addons stay off.
 
 `stolik setup` asks at step 5 (default no). If you say yes, it prints the build environment and the exact commands,

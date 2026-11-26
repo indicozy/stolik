@@ -12,7 +12,7 @@ ops
   clean       payload {text, vocab: [...]}   -> {text, device, secs}   Qwen3-4B-Instruct-2507 Q4_K_M (llama.cpp)
   generate    payload {text, maxTokens}      -> {text, device, secs}   the same Qwen model, the caller's prompt
 
-Each model loads on first use and is dropped after IDLE_UNLOAD_S without use. It goes to the GPU named by
+Each model loads on first use (the NVIDIA libs load before the first CUDA model) and is dropped after IDLE_UNLOAD_S without use. It goes to the GPU named by
 CUDA_VISIBLE_DEVICES when free VRAM allows (NEED_MIB), otherwise to the CPU. ML_FORCE_CPU=1 forces the CPU.
 The cleanup guard (empty or over 1.3x the input) is not here: it is in the voice-cleanup addon (src/addons/voice-cleanup).
 
@@ -315,8 +315,16 @@ def transcribe_audio(model, path: str) -> str:
 # ---------- real model loaders (imported lazily: the unit tests never load them) ----------
 
 
-def preload_nvidia_libs() -> None:
-    """Load the pip-installed cuBLAS/cuDNN libs with RTLD_GLOBAL so CTranslate2 finds them without LD_LIBRARY_PATH."""
+_nvidia_libs_loaded = False
+
+
+def ensure_nvidia_libs() -> None:
+    """Once, before the first CUDA load: load the pip-installed cuBLAS/cuDNN libs with RTLD_GLOBAL so CTranslate2 finds
+    them without LD_LIBRARY_PATH. CPU-only runs never load them."""
+    global _nvidia_libs_loaded
+    if _nvidia_libs_loaded:
+        return
+    _nvidia_libs_loaded = True
     dirs = []
     for root in list(site.getsitepackages()) + [p for p in sys.path if p.endswith("site-packages")]:
         dirs.extend(glob.glob(os.path.join(root, "nvidia", "*", "lib")))
@@ -343,6 +351,7 @@ def load_whisper(device: str):
 
     # download_root unset: the standard HF cache ($HF_HOME/hub).
     if device == "cuda":
+        ensure_nvidia_libs()
         model = WhisperModel(WHISPER_MODEL, device="cuda", compute_type="int8_float16")
         import numpy as np
 
@@ -356,6 +365,8 @@ def load_whisper(device: str):
 def load_qwen(device: str):
     from llama_cpp import Llama, llama_supports_gpu_offload
 
+    if device == "cuda":
+        ensure_nvidia_libs()
     on_gpu = device == "cuda" and llama_supports_gpu_offload()
     if device == "cuda" and not on_gpu:
         raise RuntimeError("llama.cpp was built without CUDA")
@@ -408,7 +419,6 @@ def reply_for(line: str, worker: Worker) -> dict:
 
 
 def main() -> int:
-    preload_nvidia_libs()
     worker = Worker(
         whisper=Slot("whisper", NEED_MIB["whisper"], load_whisper),
         qwen=Slot("qwen", NEED_MIB["qwen"], load_qwen),
