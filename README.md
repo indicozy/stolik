@@ -17,7 +17,7 @@ stolik runs as a router on your machine, next to your sessions. It does not run 
 
 ## Install
 
-See the [install guide](https://indicozy.github.io/stolik/docs/install/).
+See the [install guide](https://stolik.indicozy.dev/docs/install/).
 
 ## opencode
 

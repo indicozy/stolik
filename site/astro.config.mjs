@@ -3,8 +3,9 @@ import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 
 export default defineConfig({
-  site: 'https://indicozy.github.io',
-  base: '/stolik',
+  // Default is the owner's server; the GitHub Pages workflow sets both env vars.
+  site: process.env.SITE_URL ?? 'https://stolik.indicozy.dev',
+  base: process.env.SITE_BASE ?? '/',
   trailingSlash: 'always',
   integrations: [
     starlight({

@@ -29,6 +29,9 @@ jobs:
         run: npm ci
       - name: Build site
         working-directory: site
+        env:
+          SITE_URL: https://indicozy.github.io
+          SITE_BASE: /stolik
         run: npm run build
       - uses: actions/upload-pages-artifact@v5
         with:
