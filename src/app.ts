@@ -251,7 +251,8 @@ export async function buildRouter(cfg: Config): Promise<Router> {
     askDelay: tg.askDelay,
     claudeModel: tg.claudeModel,
     defaultAgent: tg.defaultAgent,
-    // Fail closed: an unknown quota refuses an auto-start (the router asks before it starts anything by itself).
+    // The gate before the router starts anything by itself. The router passes { retry: true }: a quota still unknown after
+    // the retries lets the start go on (warned), so a failed read at startup does not drop the owner's message.
     quotaRefusal: (opts) => bridge.quotaRefusal(opts),
     // An opencode session is stopped by its backend (its server is interrupted and its record forgotten); others by tmux.
     stopSession: async (name) => {
