@@ -225,26 +225,60 @@ export class QuotaCache {
   private readonly now: () => number
   private readonly okTtlMs: number
   private readonly failTtlMs: number
+  private readonly sleep: (ms: number) => Promise<void>
+  private inFlight: Promise<QuotaStatus | null> | null = null
 
-  constructor(fetch: () => Promise<QuotaStatus | null>, now: () => number, okTtlMs: number = 5 * 60_000, failTtlMs: number = 60_000) {
+  constructor(
+    fetch: () => Promise<QuotaStatus | null>,
+    now: () => number,
+    okTtlMs: number = 5 * 60_000,
+    failTtlMs: number = 60_000,
+    sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  ) {
     this.fetch = fetch
     this.now = now
     this.okTtlMs = okTtlMs
     this.failTtlMs = failTtlMs
+    this.sleep = sleep
   }
 
+  // The cached reading while it is fresh, else a new read (callers during a read share that one read).
   async get(): Promise<QuotaStatus | null> {
-    const t = this.now()
-    if (t - this.at < this.ttl) return this.value
-    let next: QuotaStatus | null = null
-    try {
-      next = await this.fetch()
-    } catch {
-      next = null
+    if (this.now() - this.at < this.ttl) return this.value
+    return this.load()
+  }
+
+  // A fresh success is returned as it is. Otherwise the quota is read now, and on null it is read again after each delay
+  // in turn, stopping at the first answer (the router's start path: one failed read must not drop the owner's message).
+  async getWithRetry(delaysMs: number[] = [5_000, 15_000, 30_000]): Promise<QuotaStatus | null> {
+    if (this.value !== null && this.now() - this.at < this.ttl) return this.value
+    let next = await this.load()
+    for (const delay of delaysMs) {
+      if (next !== null) break
+      await this.sleep(delay)
+      next = await this.load()
     }
-    this.value = next
-    this.at = t
-    this.ttl = next === null ? this.failTtlMs : this.okTtlMs
     return next
+  }
+
+  // One read, stored the way get() stores it. A read already in flight is awaited, not started again.
+  private load(): Promise<QuotaStatus | null> {
+    if (this.inFlight) return this.inFlight
+    const t = this.now()
+    this.inFlight = (async () => {
+      let next: QuotaStatus | null = null
+      try {
+        next = await this.fetch()
+      } catch {
+        next = null
+      }
+      this.value = next
+      this.at = t
+      this.ttl = next === null ? this.failTtlMs : this.okTtlMs
+      return next
+    })().finally(() => {
+      this.inFlight = null
+    })
+    return this.inFlight
   }
 }

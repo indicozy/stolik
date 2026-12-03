@@ -36,6 +36,8 @@ export type BridgeOptions = {
   weeklyLimitPct: number
   // The quota now (cached by the caller). Null when it cannot be read.
   quota: () => Promise<QuotaStatus | null>
+  // The same reading with the router's retries (QuotaCache.getWithRetry). Absent: `quota` is used.
+  quotaRetry?: () => Promise<QuotaStatus | null>
   now: () => number
   // The chat-log lines of `days` local days from `from` (`YYYY-MM-DD`), oldest first (adapters/files.ts readChatDays).
   readChat?: (from: string, days: number) => ChatLine[]
@@ -236,9 +238,11 @@ export class AddonBridge implements UsagePort {
   }
 
   // The quota gate for runs the router itself starts: null when a run may go on, else the reason it may not. It reads the
-  // quota the way the quota request does (same cache, same refusal rule). A quota that cannot be read refuses (fail closed).
-  async quotaRefusal(): Promise<string | null> {
+  // quota the way the quota request does (same cache, same refusal rule). Without `retry` an unknown quota refuses (fail closed).
+  // With `retry` (the router's own starts) a quota still unknown after the retries lets the run start, with a warning.
+  async quotaRefusal(opts: { retry?: boolean } = {}): Promise<string | null> {
     try {
+      if (opts.retry) return await this.retriedRefusal()
       const r: Refusal = await this.gate()
       return r.refuse ? r.reason : null
     } catch (e) {
@@ -248,6 +252,19 @@ export class AddonBridge implements UsagePort {
 
   private async gate(): Promise<Refusal> {
     return (await this.gateStatus()).r
+  }
+
+  // The router's start gate: the quota with retries. Unknown after them starts the run anyway (warned); known is judged as usual.
+  private async retriedRefusal(): Promise<string | null> {
+    const q = await (this.opts.quotaRetry ?? this.opts.quota)()
+    await this.maybeAlert(q)
+    if (q === null) {
+      warn('quota unknown after retries: starting without a known quota', 'quota')
+      return null
+    }
+    const r = refusal(q, this.opts.weeklyLimitPct)
+    if (r.refuse) warn(`quota block: ${r.reason}`, 'quota')
+    return r.refuse ? r.reason : null
   }
 
   // The quota now, with the refusal it implies (and the once-a-day alert, as before).

@@ -299,6 +299,34 @@ test('quotaRefusal: null when a run may go on, a reason at the limit, and a reas
   }
 })
 
+test('quotaRefusal with retry: an unknown quota after the retries starts the run, a known one is judged, and no retry still refuses', async () => {
+  const b = bridgeFor({ quota: null })
+  try {
+    const now = new Date(2026, 10, 14, 15, 0).getTime()
+    const retried = new AddonBridge({
+      db: b.db,
+      weeklyLimitPct: 99,
+      quota: async () => null,
+      quotaRetry: async () => null,
+      now: () => now,
+    })
+    retried.attach(b.router)
+    assert.equal(await retried.quotaRefusal({ retry: true }), null, 'unknown after retries: the run starts')
+    assert.match(String(await retried.quotaRefusal()), /could not be read/, 'no retry: still refused')
+    const atLimit = new AddonBridge({
+      db: b.db,
+      weeklyLimitPct: 99,
+      quota: async () => null,
+      quotaRetry: async () => ({ weeklyUsedPct: 99.5, aheadBy: 1 }),
+      now: () => now,
+    })
+    atLimit.attach(b.router)
+    assert.match(String(await atLimit.quotaRefusal({ retry: true })), /99\.5%/, 'over the limit still refuses')
+  } finally {
+    b.cleanup()
+  }
+})
+
 test('an unknown request op is refused', async () => {
   const b = bridgeFor()
   try {

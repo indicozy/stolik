@@ -155,6 +155,7 @@ export async function buildRouter(cfg: Config): Promise<Router> {
     db: store,
     weeklyLimitPct: machine.weeklyLimitPct,
     quota: () => quota.get(),
+    quotaRetry: () => quota.getWithRetry(),
     now: () => Date.now(),
     readChat: (from, days) => readChatDays(chatLogRoot(tg, home), from, days),
   })
@@ -251,7 +252,7 @@ export async function buildRouter(cfg: Config): Promise<Router> {
     claudeModel: tg.claudeModel,
     defaultAgent: tg.defaultAgent,
     // Fail closed: an unknown quota refuses an auto-start (the router asks before it starts anything by itself).
-    quotaRefusal: () => bridge.quotaRefusal(),
+    quotaRefusal: (opts) => bridge.quotaRefusal(opts),
     // An opencode session is stopped by its backend (its server is interrupted and its record forgotten); others by tmux.
     stopSession: async (name) => {
       if (opencode.ownsTmux(name)) {

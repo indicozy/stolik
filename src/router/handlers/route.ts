@@ -143,7 +143,7 @@ async function autoStartBlock(router: Router): Promise<string | null> {
 
 // The quota gate alone (an explicit folder, such as a topic, has no 5-minute cap): the refusal reason, or null.
 export async function quotaBlock(router: Router): Promise<string | null> {
-  const refusal = await router.quotaRefusal().catch(() => 'the quota is not known')
+  const refusal = await router.quotaRefusal({ retry: true }).catch(() => 'the quota is not known')
   if (refusal !== null) return refusal || 'the quota refused'
   return null
 }

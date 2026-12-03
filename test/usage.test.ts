@@ -120,3 +120,35 @@ test('the quota is cached for five minutes; a failed read is retried after one',
   const throwing = new QuotaCache(async () => { throw new Error('boom') }, () => t)
   assert.equal(await throwing.get(), null, 'a throwing read is unknown, not an error')
 })
+
+test('concurrent gets share one read in flight', async () => {
+  let calls = 0
+  let release: (q: { weeklyUsedPct: number; aheadBy: number }) => void = () => {}
+  const cache = new QuotaCache(() => { calls++; return new Promise((resolve) => { release = resolve }) }, () => 0)
+  const first = cache.get()
+  const second = cache.get()
+  release({ weeklyUsedPct: 12, aheadBy: 0 })
+  assert.deepEqual(await first, { weeklyUsedPct: 12, aheadBy: 0 })
+  assert.deepEqual(await second, { weeklyUsedPct: 12, aheadBy: 0 })
+  assert.equal(calls, 1, 'one read for both callers')
+})
+
+test('getWithRetry: a retry that succeeds stops the retries; a fresh success is reused', async () => {
+  let calls = 0
+  const slept: number[] = []
+  const cache = new QuotaCache(async () => (++calls < 2 ? null : { weeklyUsedPct: 10, aheadBy: 0 }), () => 0, undefined, undefined, async (ms) => { slept.push(ms) })
+  assert.deepEqual(await cache.getWithRetry(), { weeklyUsedPct: 10, aheadBy: 0 })
+  assert.equal(calls, 2, 'the second read answered')
+  assert.deepEqual(slept, [5_000], 'one delay before the second read')
+  assert.deepEqual(await cache.getWithRetry(), { weeklyUsedPct: 10, aheadBy: 0 })
+  assert.equal(calls, 2, 'a fresh success is not read again')
+})
+
+test('getWithRetry: all reads failing gives null after the three delays, and the failure is cached', async () => {
+  let calls = 0
+  const slept: number[] = []
+  const cache = new QuotaCache(async () => { calls++; return null }, () => 0, undefined, undefined, async (ms) => { slept.push(ms) })
+  assert.equal(await cache.getWithRetry(), null)
+  assert.equal(calls, 4, 'one read and three retries')
+  assert.deepEqual(slept, [5_000, 15_000, 30_000])
+})

@@ -98,7 +98,8 @@ export type RouterDeps = {
   // The config `defaultAgent`: the harness the bot's own starts (auto-start, name-hit start) run. Default claude.
   defaultAgent?: AgentKind
   // The quota gate before an auto-start: null when the quota allows it, else the reason. Absent: refused (fail closed).
-  quotaRefusal?: () => Promise<string | null>
+  // The router passes { retry: true } (quotaBlock); see AddonBridge.quotaRefusal.
+  quotaRefusal?: (opts?: { retry?: boolean }) => Promise<string | null>
   // Stops a tmux session by its name (Stop it on an auto-started session). Absent: nothing is stopped.
   stopSession?: (name: string) => Promise<boolean>
   // Minutes a session may sit idle before it is closed (config idleCloseMinutes). 0: never. Default 60.
@@ -143,7 +144,7 @@ export class Router {
   // The config `defaultAgent` (see RouterDeps.defaultAgent). Default 'claude'.
   readonly defaultAgent: AgentKind
   // Asked before an auto-start (see RouterDeps.quotaRefusal). Public so the handlers and tests can call it.
-  quotaRefusal: () => Promise<string | null> = async () => 'the quota is not known'
+  quotaRefusal: (opts?: { retry?: boolean }) => Promise<string | null> = async () => 'the quota is not known'
   // Stops a tmux session (see RouterDeps.stopSession). Public so tests can replace it.
   stopSession: (name: string) => Promise<boolean> = async () => false
   // The idle close limit in minutes (see RouterDeps.idleCloseMinutes). 0 turns the idle sweep off.
