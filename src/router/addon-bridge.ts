@@ -18,7 +18,7 @@ import type { DbStorePort } from '../ports.ts'
 import type { Router } from './core.ts'
 import { send, startableDirs } from './deliver.ts'
 import type { Hold } from './gate.ts'
-import { MAX_SPAWNED_SESSIONS, textLimit, chunkText, type Rows } from './state.ts'
+import { textLimit, chunkText, type Rows } from './state.ts'
 import { layoutButtonRows } from '../brain/chat-layout.ts'
 import { runningSpawns, spawnFor } from './spawn.ts'
 import { logOutgoing } from './send.ts'
@@ -195,7 +195,7 @@ export class AddonBridge implements UsagePort {
     if (!real || prompt === '') return { ok: false, error: 'bad request' }
     if (!startableDirs(this.r).includes(real)) return { ok: false, error: 'that folder is not one stolik can start in' }
     if (!this.r.agent.isTrusted(real)) return { ok: false, error: 'that folder is not trusted yet' }
-    if (runningSpawns(this.r) >= MAX_SPAWNED_SESSIONS) return { ok: false, error: `${MAX_SPAWNED_SESSIONS} router-started sessions are already running` }
+    if (runningSpawns(this.r) >= this.r.maxSpawnedSessions) return { ok: false, error: `${this.r.maxSpawnedSessions} router-started sessions are already running` }
     // A router-started session is written from the owner's DM; the DM's id is never read (only home chats are compared).
     const m: Inbound = { kind: 'text', messageId, text: prompt, replyToId: null, replyToText: null, forwarded: false, from: addon, fromId: this.r.ownerId as UserId, origin: 'addon', chat: { kind: 'dm', id: '' as ChatId, thread: null } }
     await spawnFor(this.r, basename(real), real, m, prompt)

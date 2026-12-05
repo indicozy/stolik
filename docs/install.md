@@ -167,6 +167,7 @@ For example: `STOLIK_ENV_FILE=~/.config/stolik.env STOLIK_SOCKET=$XDG_RUNTIME_DI
 | `nice` | `null` | Nice level for spawned work and the unit's `Nice`, 0 to 19 |
 | `gpu` | `null` | `{ "cudaVisibleDevices": "1", "cudaDeviceOrder": "PCI_BUS_ID" }` for the ML worker; `null` = CPU |
 | `weeklyLimitPct` | `99` | Weekly Claude quota at which modes refuse, 1 to 100 |
+| `maxSpawnedSessions` | `12` | How many router-started sessions may run at once, 1 to 50 |
 | `logRoot` | `"~/Documents/notes/telegram"` | Chat log folder (absolute or `~/`) |
 | `nodePath` | `null` | Node that ran `setup`. The plugin launcher uses it first, then node on PATH |
 | `logLevel` | `"info"` | Lowest level kept in the journal and `router.jsonl`: `debug`, `info`, `warn`, `error`. `/debug on` lowers it for a while |

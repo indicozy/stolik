@@ -807,7 +807,7 @@ export function harness(opts: {
   groupId?: ChatId | null; ownerUserId?: string; chatLog?: ChatLogPort; addons?: AddonsPort; e2e?: E2e
   startWhenNoSession?: boolean; quotaRefusal?: () => Promise<string | null>; claudeModel?: string | null
   defaultAgent?: 'claude' | 'opencode'
-  idleCloseMinutes?: number; home?: string
+  idleCloseMinutes?: number; maxSpawnedSessions?: number; home?: string
   // A second agent backend, registered as the 'opencode' kind (the Claude backend is always FakeAgent `agent`).
   opencodeAgent?: FakeAgent
   // The Discord-shaped id profile (DISCORD_FAKE_CAPABILITIES, DISCORD_GUILD, DISCORD_OWNER).
@@ -836,6 +836,7 @@ export function harness(opts: {
     secrets: ['SECRET-TOKEN'],
     home: opts.home ?? HOME,
     idleCloseMinutes: opts.idleCloseMinutes,
+    maxSpawnedSessions: opts.maxSpawnedSessions,
     socketPath: '/fake/router.sock',
     chat,
     store,

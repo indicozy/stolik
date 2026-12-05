@@ -54,7 +54,6 @@ export const PROACTIVE_GAP_MS = 10 * MINUTE
 // /to text is flushed after this delay (a message sent earlier is dropped without a trace).
 export const SPAWN_FLUSH_DELAY_MS = 1000
 
-export const MAX_SPAWNED_SESSIONS = 3
 export const INBOUND_RATE_LIMIT = 20
 export const INBOUND_RATE_WINDOW_MS = MINUTE
 export const PROJECT_NAME_RE = /^[A-Za-z0-9._-]+$/

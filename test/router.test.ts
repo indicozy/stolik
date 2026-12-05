@@ -147,7 +147,7 @@ test('a session that fails to start is reported, and its placeholder queue is re
 })
 
 test('a session that is still starting counts toward the spawn cap', async () => {
-  const h = harness()
+  const h = harness({ maxSpawnedSessions: 3 })
   await h.router.start()
   const dirs = ['a', 'b', 'c', 'd'].map((n) => `${HOME}/${n}`)
   for (const d of dirs) {

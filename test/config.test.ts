@@ -21,6 +21,7 @@ const DEFAULTS = {
   routerAutoStart: 'confirm',
   startWhenNoSession: true,
   idleCloseMinutes: 60,
+  maxSpawnedSessions: 12,
   nodePath: null,
   stateDir: null,
   socketPath: null,
@@ -45,6 +46,7 @@ const OWNER = {
   routerAutoStart: 'confirm',
   startWhenNoSession: true,
   idleCloseMinutes: 60,
+  maxSpawnedSessions: 12,
   nodePath: null,
   stateDir: null,
   socketPath: null,
@@ -111,6 +113,15 @@ test('parseTgConfig: routerAutoStart accepts auto and off, and rejects yes', () 
   assert.equal(parseTgConfig({ routerAutoStart: 'auto' }).routerAutoStart, 'auto')
   assert.equal(parseTgConfig({ routerAutoStart: 'off' }).routerAutoStart, 'off')
   assert.throws(() => parseTgConfig({ routerAutoStart: 'yes' }), /routerAutoStart/)
+})
+
+test('parseTgConfig: maxSpawnedSessions defaults to 12, accepts a set value, and rejects out-of-range values', () => {
+  assert.equal(parseTgConfig({}).maxSpawnedSessions, 12)
+  assert.equal(parseTgConfig({ maxSpawnedSessions: 4 }).maxSpawnedSessions, 4)
+  assert.equal(parseTgConfig({ maxSpawnedSessions: 50 }).maxSpawnedSessions, 50)
+  assert.throws(() => parseTgConfig({ maxSpawnedSessions: 0 }), /maxSpawnedSessions/)
+  assert.throws(() => parseTgConfig({ maxSpawnedSessions: 51 }), /maxSpawnedSessions/)
+  assert.throws(() => parseTgConfig({ maxSpawnedSessions: 2.5 }), /maxSpawnedSessions/)
 })
 
 test('parseTgConfig: weeklyLimitPct defaults to 99 and accepts 1-100', () => {

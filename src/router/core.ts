@@ -104,6 +104,8 @@ export type RouterDeps = {
   stopSession?: (name: string) => Promise<boolean>
   // Minutes a session may sit idle before it is closed (config idleCloseMinutes). 0: never. Default 60.
   idleCloseMinutes?: number
+  // How many router-started sessions may run at once (config maxSpawnedSessions). Default 12.
+  maxSpawnedSessions?: number
 }
 
 export class Router {
@@ -149,6 +151,8 @@ export class Router {
   stopSession: (name: string) => Promise<boolean> = async () => false
   // The idle close limit in minutes (see RouterDeps.idleCloseMinutes). 0 turns the idle sweep off.
   readonly idleCloseMinutes: number
+  // The cap on router-started sessions running at once (see RouterDeps.maxSpawnedSessions).
+  readonly maxSpawnedSessions: number
   // Sessions being closed (closeSession). Kept until the session leaves the registry, so a second close or a new idle
   // warning cannot start while the process is still dying.
   readonly closing = new Set<SessionKey>()
@@ -266,6 +270,7 @@ export class Router {
     if (deps.quotaRefusal) this.quotaRefusal = deps.quotaRefusal
     if (deps.stopSession) this.stopSession = deps.stopSession
     this.idleCloseMinutes = deps.idleCloseMinutes ?? 60
+    this.maxSpawnedSessions = deps.maxSpawnedSessions ?? 12
   }
 
   // The backend of an agent kind. Throws when the kind has no backend in this router.

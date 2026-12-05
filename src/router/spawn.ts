@@ -16,7 +16,7 @@ import { warnOrLog } from '../brain/observe.ts'
 import { say, sayStatus } from './send.ts'
 import { inboundTarget } from './topics.ts'
 import { SPAWN_TIMEOUT_MS, type Prepared, type SpawnQueue } from './shared.ts'
-import { MAX_SPAWNED_SESSIONS, hasDeliverableBody, type Session } from './state.ts'
+import { hasDeliverableBody, type Session } from './state.ts'
 import type { Router } from './core.ts'
 
 // A retired token is kept this long after its start was stopped.
@@ -114,8 +114,8 @@ export async function spawnFor(
     await say(router, `${project} hasn't been trusted yet — open it once at the desk to trust it`, m.messageId, inboundTarget(router, m))
     return null
   }
-  if (runningSpawns(router) >= MAX_SPAWNED_SESSIONS) {
-    await say(router, `Not starting ${project}: ${MAX_SPAWNED_SESSIONS} router-started sessions are already running.`, m.messageId, inboundTarget(router, m))
+  if (runningSpawns(router) >= router.maxSpawnedSessions) {
+    await say(router, `Not starting ${project}: ${router.maxSpawnedSessions} router-started sessions are already running.`, m.messageId, inboundTarget(router, m))
     return null
   }
   // The model flag is added to new Claude starts only (a resumed session keeps its own model), and not twice.
@@ -244,8 +244,8 @@ export async function resumeEnded(router: Router, it: ResumeItem): Promise<void>
     return say(router, `${folder} hasn't been trusted yet — open it once at the desk to trust it`)
   }
   if (router.spawns.has(real)) return say(router, `${folder} is still starting; try again in a moment.`)
-  if (runningSpawns(router) >= MAX_SPAWNED_SESSIONS) {
-    return say(router, `Not resuming ${title}: ${MAX_SPAWNED_SESSIONS} router-started sessions are already running.`)
+  if (runningSpawns(router) >= router.maxSpawnedSessions) {
+    return say(router, `Not resuming ${title}: ${router.maxSpawnedSessions} router-started sessions are already running.`)
   }
   // The transcript id and the queue entry are reserved before the start (no await in between), as spawnFor does. Both
   // are released when the session registers or the start fails (failSpawn, flushSpawn).
