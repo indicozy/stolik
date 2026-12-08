@@ -218,6 +218,14 @@ export function withReplyQuote(m: Inbound, body: string): string {
   return `${head}\n${body}`
 }
 
+// The session an owner message was delivered to, kept so that an edit of the message finds it. Bounded, oldest out first.
+export const DELIVERED_CAP = 1000
+function rememberDelivery(router: Router, messageId: MessageId, s: Session): void {
+  router.deliveredTo.delete(messageId)
+  router.deliveredTo.set(messageId, { key: s.key, name: s.name, cwd: s.cwd })
+  if (router.deliveredTo.size > DELIVERED_CAP) router.deliveredTo.delete(router.deliveredTo.keys().next().value as MessageId)
+}
+
 export async function send(router: Router, s: Session, m: Inbound, p: Prepared, opts: { bypassGate?: boolean } = {}): Promise<boolean> {
   if (!router.agentFor(s.key).isConnected(s.key)) {
     await say(router, notConnected(s), m.messageId, inboundTarget(router, m))
@@ -236,6 +244,7 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
     await say(router, notConnected(s), m.messageId, inboundTarget(router, m))
     return false
   }
+  rememberDelivery(router, m.messageId, s)
   // The newest delivered message is the one the session's answers address (see pendingTg in brain/sessions.ts).
   s.pendingTg = { messageId: m.messageId, thread: m.chat.kind === 'home' ? m.chat.thread : null, replied: false }
   traceInbound(router, m.messageId, {

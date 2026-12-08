@@ -4,7 +4,7 @@ import type { Inbound } from '../../brain/chat-types.ts'
 import type { MessageId, ThreadId } from '../../brain/chat-types.ts'
 import { findTextTarget } from '../ask.ts'
 import type { PendingAsk } from '../shared.ts'
-import { startableDirs, deliver, prepare } from '../deliver.ts'
+import { startableDirs, deliver, deliverable, prepare, send, wireNum } from '../deliver.ts'
 import { decideInbound } from '../../brain/inbound.ts'
 import { bindGroup } from './group.ts'
 import { inboundTarget, topicForThread, topicSessionFor } from '../topics.ts'
@@ -116,13 +116,9 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
   }
   // /trace as a reply works in any topic, so it comes before the topic rules.
   if (m.kind === 'text' && isTraceCommand(m.text, m.forwarded)) return traceCommand(router, m)
-  // Edits and kinds the bot cannot forward are not routed; the owner is told why, and that is all.
-  if (m.kind === 'edited') {
-    if (router.noticedEdits.has(m.messageId)) return
-    router.noticedEdits.add(m.messageId)
-    if (router.noticedEdits.size > 1000) router.noticedEdits.delete(router.noticedEdits.values().next().value as MessageId)
-    return say(router, "Edits aren't forwarded. Send it again as a new message.", m.messageId, inboundTarget(router, m))
-  }
+  // An edit of a delivered message goes to the session that got the original, as a correction. Otherwise the owner is
+  // told once (no live session, or a media-only edit).
+  if (m.kind === 'edited') return handleEdit(router, m)
   if (m.kind === 'unsupported') {
     return say(router, `Can't forward ${m.label ?? 'this kind of message'}. Send it as text or a file.`, m.messageId, inboundTarget(router, m))
   }
@@ -427,4 +423,26 @@ function modelCommand(router: Router, arg: string, m: Inbound): Promise<void> {
   }
   router.store.setDefaultModel(arg)
   return reply(`New sessions will start with --model ${arg}. Running sessions keep their model.`)
+}
+
+// An edit the session can take: the new text as a correction, with the edited message's number in the body and in meta
+// edit_of. Each edit is delivered as it comes (no throttle). Without a live session for the original, or without text
+// (a media-only edit), the owner is told once.
+async function handleEdit(router: Router, m: Inbound): Promise<void> {
+  const entry = m.text.trim() === '' ? undefined : router.deliveredTo.get(m.messageId)
+  const ref = entry ? resolveMsgRef(entry, deliverable(router)) : null
+  if (ref?.status === 'live') {
+    const num = wireNum(m.messageId)
+    const body = `[correction: the owner edited message #${num}; new text below, it replaces the old one]\n${m.text}`
+    const p = await prepare(router, { ...m, kind: 'text', replyToId: null, replyToText: null, replyQuoted: false }, body)
+    if (p) {
+      p.meta.edit_of = num
+      await send(router, ref.session, { ...m, kind: 'text', replyToId: null, replyToText: null, replyQuoted: false }, p)
+    }
+    return
+  }
+  if (router.noticedEdits.has(m.messageId)) return
+  router.noticedEdits.add(m.messageId)
+  if (router.noticedEdits.size > 1000) router.noticedEdits.delete(router.noticedEdits.values().next().value as MessageId)
+  return say(router, "This edit can't be delivered (its session is gone). Send it again as a new message.", m.messageId, inboundTarget(router, m))
 }

@@ -146,7 +146,7 @@ test('an edited message is answered once, and an unsupported kind is said; neith
   await h.chat.inbound(textFrom('changed again', { kind: 'edited', messageId: tgMsg(9), chat: GROUP_CHAT }))
   await h.chat.inbound(textFrom('', { kind: 'unsupported', label: 'a sticker', messageId: tgMsg(10), chat: GROUP_CHAT }))
   await flush()
-  assert.equal(h.chat.sent.filter((s) => s.text.includes("Edits aren't forwarded")).length, 1)
+  assert.equal(h.chat.sent.filter((s) => s.text.includes("This edit can't be delivered")).length, 1)
   assert.ok(h.chat.sent.some((s) => s.text === "Can't forward a sticker. Send it as text or a file."))
   assert.deepEqual(h.agent.sent, [], 'nothing reached a session')
 })

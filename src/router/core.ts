@@ -13,7 +13,7 @@ import type { TraceSink } from './traced-chat.ts'
 import type { LogsTopic } from './logs-topic.ts'
 import type { ForensicsRequest } from './forensics.ts'
 import type { DebugExtras } from './handlers/debug.ts'
-import { MsgMap, Registry, RateLimiter, loadMsgMap, type Session } from './state.ts'
+import { MsgMap, Registry, RateLimiter, loadMsgMap, type MsgEntry, type Session } from './state.ts'
 import { RoutePendingStore, type RouterAutoStart } from '../brain/route.ts'
 import {
   SWEEP_MS, type PendingAsk, type PendingPerm, type PendingResume, type RecentPerm, type RoutePending, type SpawnQueue,
@@ -218,6 +218,9 @@ export class Router {
   anonymousNoticed = false
   // Edits already answered with "edits are not forwarded" (by message id).
   readonly noticedEdits = new Set<MessageId>()
+  // The session each delivered owner message went to (by message id), so an edit of it reaches that session. In memory:
+  // lost on a router restart (an edit then gets the notice).
+  readonly deliveredTo = new Map<MessageId, MsgEntry>()
   bootStarted = false
   bootTimer: unknown = null
   // The trace map is pruned once an hour (sweep).
