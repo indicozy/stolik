@@ -184,6 +184,8 @@ class FakeDiscord implements DiscordClient {
       this.outs.push({ op: 'react', chat: this.where(m[1]!), id: dcMsg(m[1]!, m[2]!), emoji: decodeURIComponent(m[3]!) })
       return undefined
     }
+    // The adapter takes its previous reaction off before it sets the next one (the kind changes, the emoji stays one).
+    if (method === 'delete' && (m = route.match(/^\/channels\/(\d+)\/messages\/(\d+)\/reactions\/(.+)\/@me$/))) return undefined
     if (method === 'post' && (m = route.match(/^\/channels\/(\d+)\/typing$/))) {
       this.outs.push({ op: 'typing', chat: this.where(m[1]!), thread: this.isThread(m[1]!) ? dcThread(m[1]!) : undefined })
       return undefined

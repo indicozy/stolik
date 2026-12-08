@@ -56,6 +56,8 @@ const TOPIC_CHARS = 1024
 // A button press is answered within 15 minutes (decision 6: the interaction token's lifetime).
 const PRESS_TTL_MS = 15 * 60 * 1000
 const KEYBOARD_LIST_MAX = 200
+// Reactions remembered per message (the last kind set), so the old one can be removed: Discord's PUT only adds.
+const REACTION_LIST_MAX = 500
 const TRACKED_MESSAGES = 5000
 const DOWNLOAD_TIMEOUT_MS = 60_000
 // The server's member count is re-read this often; growth raises the stranger alert (no GUILD_MEMBERS intent: no join events).
@@ -66,7 +68,9 @@ const THREAD_TYPES = new Set<number>([ChannelType.PublicThread, ChannelType.Anno
 const CATEGORY_KINDS = ['active', 'idle'] as const
 type CategoryKind = (typeof CATEGORY_KINDS)[number]
 // The reaction for each kind (the brain's ReactKind). Unicode emoji, which Discord takes without a custom emoji.
-export const DISCORD_REACTION_EMOJI: Record<ReactKind, string> = { seen: '👀', queued: '✍️', held: '😴' }
+export const DISCORD_REACTION_EMOJI: Record<ReactKind, string> = {
+  seen: '👀', queued: '🫡', working: '✍️', done: '👌', held: '😴', approved: '👍', denied: '👎', expired: '🥱', cancelled: '🤷',
+}
 
 // The REST calls the adapter makes. `route` is the REST path without the API version ('/channels/1/messages').
 // `auth: false` marks the interaction endpoints, which use the interaction token and no bot token.
@@ -190,6 +194,8 @@ export class Discord implements ChatPort {
   private readonly keyboards = new Map<MessageId, boolean>()
   // Button presses waiting for their toast: pressId (the interaction id) -> the interaction token.
   private readonly presses = new Map<string, { token: string; appId: string; at: number }>()
+  // The reaction kind last set on each message (messageId -> kind), so react can remove it first.
+  private readonly reactions = new Map<MessageId, ReactKind>()
   // Inbound handling per chat and topic runs in order.
   private readonly serial = new Map<string, Promise<void>>()
   private readonly clock: DiscordClock | null
@@ -791,10 +797,21 @@ export class Discord implements ChatPort {
     this.trackKeyboard(messageId, this.sentDm.get(messageId) ?? target?.dm ?? false, false)
   }
 
+  // Sets the reaction for a message's kind. Discord's PUT only adds, so the kind set before is removed first (the bot's own
+  // reaction only; the same kind again is a no-op).
   async react(messageId: MessageId, kind: ReactKind): Promise<void> {
     const { channelId, messageId: msg } = parseDcMessage(messageId)
+    const prev = this.reactions.get(messageId)
+    if (prev === kind) return
+    if (prev !== undefined) {
+      const old = encodeURIComponent(DISCORD_REACTION_EMOJI[prev])
+      await boundary(this.client.rest.delete(`/channels/${channelId}/messages/${msg}/reactions/${old}/@me`), this.isThread(channelId))
+    }
     const emoji = encodeURIComponent(DISCORD_REACTION_EMOJI[kind])
     await boundary(this.client.rest.put(`/channels/${channelId}/messages/${msg}/reactions/${emoji}/@me`), this.isThread(channelId))
+    this.reactions.delete(messageId)
+    this.reactions.set(messageId, kind)
+    while (this.reactions.size > REACTION_LIST_MAX) this.reactions.delete(this.reactions.keys().next().value as MessageId)
   }
 
   // Answers a button press. The type-6 ack went out on the press; the text is an ephemeral follow-up (a toast). No text

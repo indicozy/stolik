@@ -55,7 +55,7 @@ export class AddonPeer {
     })
   }
 
-  // Asks the host for something (protocol 2 requests: send, chatlog, costs). The host answers on stdin with the same id.
+  // Asks the host for something (protocol 2 requests: send, react, chatlog, costs). The host answers on stdin with the same id.
   request(op: string, payload: Record<string, unknown>, timeoutMs = 60_000): Promise<unknown> {
     const id = ++this.seq
     return new Promise<unknown>((resolve, reject) => {

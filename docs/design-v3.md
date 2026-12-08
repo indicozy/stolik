@@ -247,7 +247,10 @@ Everything else is FIFO per group, with chunk order kept (decided 2026-11-14, co
 
 ### 4.6 Concurrency
 
-A message to a busy session is delivered at once (Claude Code queues it), with a "⏳ queued, session is busy" reaction.
+A message to a busy session is delivered at once (Claude Code queues it), with a 🫡 "queued" reaction. No reply is sent.
+The reaction then follows the message's life in the session (`src/router/reactions.ts`): 👀 seen on arrival, ✍ working while a
+tool runs (PostToolUse), 👌 done when the turn ends (Stop) or the session goes idle (Notification idle_prompt, a close). A queued
+message becomes working at the Stop that ends the turn it waited for. Held messages keep 😴 until released or dropped.
 Mode runs: at most 3; a fourth shows "⏳ waiting". Spawn cap stays at 3. The Interrupt button is backlog.
 
 ### 4.7 Approvals
@@ -393,6 +396,11 @@ The terminal has a hook for this (token-guard); Telegram messages bypassed it, s
 - **Held messages (`src/router/gate.ts`).** The router keeps them until release or drop, at most 50 (the oldest is dropped).
   `release`, `drop` and `held` requests (`messages.gate`) act only on a hold the calling addon made. A release is delivered with
   the gate skipped, so it is not held again. Holds are keyed by the message id string the host gave. If the session is gone, the release is refused and the hold stays for a drop.
+  A drop moves the held message's reaction to 👌 done.
+- **`react` request (`messages.send`).** `{ messageId, kind, clearButtons? }` sets the reaction of a message the addon itself sent
+  (the ids `send` returned; the router remembers the last 500 per addon). `kind` is one of `approved`, `denied`, `expired`,
+  `cancelled`, `done`, `seen`, `working`; any other value, a raw emoji included, is refused. `clearButtons: true` also removes the
+  message's buttons, where the chat app supports it. Answer: `{ ok: true }`; a message the addon did not send, or a bad kind, throws.
 - **Not offered: "compact first".** `/compact` on a cold cache also re-reads everything cold. The per-topic pinned status line is
   backlog (ticket 21).
 - **Thresholds** are constants at the top of `src/addons/cost-guard/decide.ts`. The hook also uses a 5-minute TTL when the cache

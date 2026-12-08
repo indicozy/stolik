@@ -7,7 +7,7 @@
 import { basename } from 'node:path'
 import { OutboundLedger } from '../router/outbound.ts'
 import { MINUTE, cutAt, redact } from './common.ts'
-import type { MessageId, ThreadId } from './chat-types.ts'
+import type { MessageId, ReactKind, ThreadId } from './chat-types.ts'
 import type { AgentKind } from '../ports.ts'
 
 export const NULL_PID_TTL_MS = 2 * 60 * MINUTE
@@ -50,6 +50,8 @@ export type Session = {
   lastActiveBy: string
   turnStart: number
   inTurn: boolean
+  // The messages whose reaction is still moving (the last kind set on each), newest last; see router/reactions.ts.
+  reacted: Array<{ id: MessageId; kind: ReactKind }>
   // What was sent in the current turn; see outbound.ts.
   outbound: OutboundLedger
   lastSentAt: number
@@ -103,6 +105,7 @@ export function newSession(key: SessionKey, name: string, cwd: string, pid: numb
     lastActiveBy: 'new',
     turnStart: now,
     inTurn: false,
+    reacted: [],
     outbound: new OutboundLedger(),
     lastSentAt: 0,
     lastProactiveAt: 0,

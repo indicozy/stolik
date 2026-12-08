@@ -14,6 +14,7 @@ import { claimSpawn, flushSpawn } from '../spawn.ts'
 import { procRef, type SessionKey } from '../../brain/sessions.ts'
 import { onE2e } from './e2e.ts'
 import { closeSession } from '../close.ts'
+import { advance } from '../reactions.ts'
 import { announceTerminated, inTopic, onSessionRegistered, sendTarget } from '../topics.ts'
 import { detachedSession, markNotification, markPrompt, markStop, notificationText, permissionPromptText, permissionRedacted, shouldDeliverReply, stopForwardText, SPAWN_FLUSH_DELAY_MS, validSessionId, type PermissionDetails, type Session } from '../state.ts'
 import type { RecentPerm } from '../shared.ts'
@@ -269,9 +270,11 @@ export async function onHook(router: Router, conn: SocketConn, msg: HookMsg): Pr
         markStop(s, forwarded, now)
         // The turn is over: the end-of-turn text above was the answer, so later output is no longer a reply to it.
         s.pendingTg = null
+        advance(router, s, 'stop')
         return
       }
       case 'PostToolUse':
+        advance(router, s, 'tool')
         onToolDone(router, pid, p)
         return
       case 'PermResolved':
@@ -284,7 +287,10 @@ export async function onHook(router: Router, conn: SocketConn, msg: HookMsg): Pr
         markNotification(s, type, now)
         if (text) await sendForSession(router, s, text, 'response', [], 'hook')
         // A session that is idle at its prompt has finished its turn (see Stop above).
-        if (type === 'idle_prompt') s.pendingTg = null
+        if (type === 'idle_prompt') {
+          s.pendingTg = null
+          advance(router, s, 'idle')
+        }
         return
       }
     }

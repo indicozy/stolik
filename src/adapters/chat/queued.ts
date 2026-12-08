@@ -16,6 +16,9 @@ import { ChunkSendError, type OutboundQueue, type OutboundQueues } from '../../b
 import { TEXT_MARGIN, cutToFit, layoutButtonRows, measureOf, splitToFit, type Fit } from '../../brain/chat-layout.ts'
 import { reopenFences } from '../../markdown.ts'
 
+// Reactions that end a message's life: they are never dropped by the queue (see react).
+const TERMINAL_REACTIONS: ReadonlySet<ReactKind> = new Set<ReactKind>(['done', 'approved', 'denied', 'expired', 'cancelled'])
+
 type SendOpts = { replyTo?: MessageId; perm?: PermKeyboard; rows?: Rows; silent?: boolean; priority?: Priority; quiet?: boolean; session?: string; format?: 'markdown' } & SendTarget
 
 export class QueuedChat implements ChatPort {
@@ -274,9 +277,10 @@ export class QueuedChat implements ChatPort {
     return this.inner.ackButton(id, text)
   }
 
-  // Queued as a droppable hint (see the header comment). The chat is the one the message is in.
+  // Queued as a droppable hint (see the header comment), except the terminal states: those must land, so they wait in line.
   react(messageId: MessageId, kind: ReactKind): Promise<void> {
-    return this.run(this.editTarget(messageId), () => this.inner.react(messageId, kind), { droppable: true, message: messageId })
+    const droppable = !TERMINAL_REACTIONS.has(kind)
+    return this.run(this.editTarget(messageId), () => this.inner.react(messageId, kind), { droppable, message: messageId })
   }
 
   setCommands(list: ReadonlyArray<{ command: string; description: string }>): void {

@@ -8,11 +8,12 @@ import { inboxDir, voiceInboxPath } from './handlers/notes.ts'
 import type { VoiceEcho } from './voice-echo.ts'
 import { sendVoiceEcho, transcribeVoice } from './voice.ts'
 import { errMsg } from './log.ts'
-import { SESSION_BACKEND, logOutgoing, say, traceInbound } from './send.ts'
+import { SESSION_BACKEND, say, traceInbound } from './send.ts'
 import { inboundTarget, sendTarget } from './topics.ts'
 import { MAX_INBOUND_BYTES, notConnected, metaSafe, type Prepared } from './shared.ts'
 import { FORWARD_PREFIX, markInbound, sanitizeFileName, pushHistory, turnBusy, type Session } from './state.ts'
 import type { Router } from './core.ts'
+import { advance, track } from './reactions.ts'
 import type { MessageId } from '../brain/chat-types.ts'
 
 // The message id in the channel protocol meta: Telegram's own number ("tg:123" gives "123"), and the old negative number
@@ -200,18 +201,15 @@ export async function mediaBody(router: Router, m: Inbound, routed: string, meta
   }
 }
 
-// The turn each busy-session notice was sent for. A session's turn is identified by its start time (turnStart), so the
-// notice comes once per turn.
-const busyNoticedAt = new WeakMap<Session, number>()
-
 // Hands a prepared message to a session. False if the session has no connection (the user is told). A session that
-// is mid-turn still gets the message at once (Claude Code queues it): the message gets a 'queued' reaction, and the first
-// time in each turn a silent "queued, session is busy" reply.
+// is mid-turn still gets the message at once (Claude Code queues it): the message gets a 'queued' reaction, else 'seen'.
 export async function send(router: Router, s: Session, m: Inbound, p: Prepared, opts: { bypassGate?: boolean } = {}): Promise<boolean> {
   if (!router.agentFor(s.key).isConnected(s.key)) {
     await say(router, notConnected(s), m.messageId, inboundTarget(router, m))
     return false
   }
+  // A stale turn (no Stop, no activity for a while) is over: the reactions of its messages are settled first.
+  if (s.inTurn && !turnBusy(s, router.clock.now())) advance(router, s, 'idle')
   // The gate point: an addon may hold the message instead of delivering it. A release is sent with the gate skipped.
   if (!opts.bypassGate && (await holdForGate(router, s, m, p))) return true
   const now = router.clock.now()
@@ -233,8 +231,7 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
   markInbound(s, now)
   pushHistory(s, 'user', p.body, router.secrets)
   router.audit.event({ event: 'inbound', session: s.name, kind: m.kind, length: p.body.length, forwarded: m.forwarded, busy })
-  router.chat.react(m.messageId, busy ? 'queued' : 'seen').catch(() => {})
-  if (busy) await noticeBusy(router, s, m)
+  track(router, s, m.messageId, busy ? 'queued' : 'seen')
   return true
 }
 
@@ -259,7 +256,7 @@ async function holdForGate(router: Router, s: Session, m: Inbound, p: Prepared):
   }
   if (!hit) return false
   router.holds.put({ sessionKey: s.key, m, p, addon: hit.addon, heldAt: router.clock.now() })
-  router.chat.react(m.messageId, 'held').catch(() => {})
+  track(router, s, m.messageId, 'held')
   router.audit.event({ event: 'held', session: s.name, addon: hit.addon, kind: m.kind, length: p.body.length })
   return true
 }
@@ -267,18 +264,6 @@ async function holdForGate(router: Router, s: Session, m: Inbound, p: Prepared):
 // Whether `from` is the name of an installed addon (its own prompts are sent under that name, see addon-bridge spawn).
 function isAddonSender(router: Router, from: string): boolean {
   return router.addons?.isAddon?.(from) ?? false
-}
-
-// The silent reply that says the message waits for the running turn. Once per turn.
-async function noticeBusy(router: Router, s: Session, m: Inbound): Promise<void> {
-  if (busyNoticedAt.get(s) === s.turnStart) return
-  busyNoticedAt.set(s, s.turnStart)
-  try {
-    const id = await router.chat.sendText('queued, session is busy', { replyTo: m.messageId, silent: true, ...inboundTarget(router, m) })
-    logOutgoing(router, { kind: 'notice', text: 'queued, session is busy', tg_message_id: id })
-  } catch (e) {
-    router.logger.log(`busy notice failed: ${errMsg(e)}`)
-  }
 }
 
 export async function deliver(router: Router, s: Session, m: Inbound, routed: string, prepared?: Prepared): Promise<void> {

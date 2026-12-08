@@ -8,9 +8,11 @@ import type { NotifyLevel } from './notify-level.ts'
 // Outbound priority class (queue order). Defined here so callers and the queue share one type.
 export type Priority = 'urgent' | 'normal'
 
-// What a reaction says about a message: seen (plain acknowledgement), queued (waits for the running turn), held (a
-// gate holds it). The chat adapter picks the platform's emoji for each kind.
-export type ReactKind = 'seen' | 'queued' | 'held'
+// What a reaction says about a message as it moves through its life: seen (read), queued (waits for the running turn),
+// working (the session is using tools for it), done (the turn ended), held (a gate holds it, until released or dropped),
+// approved / denied / expired / cancelled (the outcome of an addon's prompt). The chat adapter picks the platform's emoji
+// for each kind.
+export type ReactKind = 'seen' | 'queued' | 'working' | 'done' | 'held' | 'approved' | 'denied' | 'expired' | 'cancelled'
 
 // Opaque ids (plan 23 §2.1). Only the adapter that made an id may parse it. Always "<platform>:<rest>"; Telegram's are
 // "tg:<n>" (helpers in src/adapters/chat/tg-ids.ts), end-to-end driver ids are "e2e:<n>" (src/router/e2e.ts).

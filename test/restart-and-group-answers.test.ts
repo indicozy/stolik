@@ -123,7 +123,7 @@ test('inTurn: after an interrupted turn (idle_prompt, or 15 quiet minutes), a me
   await flush()
   await chat.inbound(textFrom('still busy?', { chat: topicChat(THREAD), messageId: tgMsg(61) }))
   await flush()
-  assert.deepEqual(chat.reactions.find((r) => r.messageId === tgMsg(61)), { messageId: tgMsg(61), emoji: '✍' }) // the 'queued' kind (✍): ⏳ is not a Telegram reaction
+  assert.deepEqual(chat.reactions.find((r) => r.messageId === tgMsg(61)), { messageId: tgMsg(61), emoji: '🫡' }) // the 'queued' kind (🫡): ⏳ is not a Telegram reaction
   clock.advance(IN_TURN_IDLE_MS)
   await chat.inbound(textFrom('later', { chat: topicChat(THREAD), messageId: tgMsg(62) }))
   await flush()

@@ -35,6 +35,8 @@ export const BUILTINS_OFFERED_FLAG = 'builtins-offered'
 // Requests an addon may send the host (protocol 2), and the access field each one needs (manifest.ts).
 export const REQUEST_ACCESS: Readonly<Record<string, AccessField>> = {
   send: 'messages.send',
+  // Sets the reaction of a message the addon sent (kinds in addon-bridge.ts ADDON_REACT_KINDS).
+  react: 'messages.send',
   folders: 'sessions.spawn',
   spawn: 'sessions.spawn',
   usage: 'usage.record',

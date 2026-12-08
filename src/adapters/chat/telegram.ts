@@ -21,7 +21,9 @@ export function botAccess(status: string, canManageTopics: boolean): 'ok' | 'los
 }
 
 // The reaction emoji for each kind. All are on Telegram's allowed list (grammY's ReactionTypeEmoji).
-export const REACTION_EMOJI: Record<ReactKind, string> = { seen: '👀', queued: '✍', held: '😴' }
+export const REACTION_EMOJI: Record<ReactKind, string> = {
+  seen: '👀', queued: '🫡', working: '✍', done: '👌', held: '😴', approved: '👍', denied: '👎', expired: '🥱', cancelled: '🤷',
+}
 
 // Client timeouts. A normal call is bounded at 30 s (the poll uses 20 s, see start); an upload may take longer.
 export const API_TIMEOUT_S = 30

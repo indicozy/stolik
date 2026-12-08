@@ -159,6 +159,7 @@ test('host replies to an addon request are one line each, and an error is cut sh
 test('the addon request table names the access each request needs', () => {
   assert.deepEqual(REQUEST_ACCESS, {
     send: 'messages.send',
+    react: 'messages.send',
     folders: 'sessions.spawn',
     spawn: 'sessions.spawn',
     usage: 'usage.record',

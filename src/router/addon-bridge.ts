@@ -3,7 +3,7 @@
 // it sends are laid out for the chat app (buttons capability), their data kept in the host's token table (tokens.ts),
 // and come back as `ax:<token>`, routed to the addon. The request handler is wired in app.ts.
 import { basename, join } from 'node:path'
-import type { ButtonPress, Inbound } from '../brain/chat-types.ts'
+import type { ButtonPress, Inbound, ReactKind } from '../brain/chat-types.ts'
 import type { Capabilities, ChatId, MessageId, UserId } from '../brain/chat-types.ts'
 import { redact } from '../brain/common.ts'
 import {
@@ -22,8 +22,14 @@ import { textLimit, chunkText, type Rows } from './state.ts'
 import { layoutButtonRows } from '../brain/chat-layout.ts'
 import { runningSpawns, spawnFor } from './spawn.ts'
 import { logOutgoing } from './send.ts'
+import { track } from './reactions.ts'
 
 export type UsagePort = { report(): Promise<string> }
+
+// The reaction kinds an addon may set on a message it sent (op `react`). Anything else is refused: never a raw emoji.
+export const ADDON_REACT_KINDS: ReadonlySet<ReactKind> = new Set<ReactKind>(['approved', 'denied', 'expired', 'cancelled', 'done', 'seen', 'working'])
+// The messages an addon sent that it may react to, kept per addon (the oldest is forgotten).
+export const ADDON_SENT_MAX = 500
 
 // The usage rows and the once-a-day alert day live in the store (`usage` table, and one addon-settings row under the
 // scope below, so no extra table is needed).
@@ -95,6 +101,8 @@ export class AddonBridge implements UsagePort {
   private readonly opts: BridgeOptions
   // The addons whose buttons were dropped because the chat app has none (logged once each).
   private readonly noButtonsLogged = new Set<string>()
+  // The message ids each addon's send() returned: only these can be reacted to (op `react`).
+  private readonly sentIds = new Map<string, Set<MessageId>>()
 
   constructor(opts: BridgeOptions) {
     this.opts = opts
@@ -138,6 +146,8 @@ export class AddonBridge implements UsagePort {
         return this.drop(addon, payload)
       case 'held':
         return this.held(addon, payload)
+      case 'react':
+        return this.react(addon, payload)
       default:
         throw new Error(`unknown request ${op}`)
     }
@@ -151,12 +161,40 @@ export class AddonBridge implements UsagePort {
     const parts = chunkText(redact(text, this.r.secrets), textLimit(this.r.chat))
     // One group: the chunks go out in order, the buttons (if any) on the last one, the reply on the first.
     const ids = await this.r.chat.sendChunks(parts, { replyTo, ...(rows ? { rows } : {}) })
+    this.rememberSent(addon, ids)
     parts.forEach((part, i) => {
       // Every message the bot sends is logged (design §4.11), addon answers included, with an outbound audit event.
       logOutgoing(this.r, { kind: 'addon', text: part, tg_message_id: ids[i] })
       this.r.audit.event({ event: 'outbound', kind: 'addon', session: addon, length: part.length, files: 0, message_id: ids[i] })
     })
     return { messageIds: ids }
+  }
+
+  private rememberSent(addon: string, ids: MessageId[]): void {
+    let set = this.sentIds.get(addon)
+    if (!set) {
+      set = new Set<MessageId>()
+      this.sentIds.set(addon, set)
+    }
+    for (const id of ids) {
+      if (id === undefined || id === null) continue
+      set.delete(id)
+      set.add(id)
+      if (set.size > ADDON_SENT_MAX) set.delete(set.values().next().value as MessageId)
+    }
+  }
+
+  // Sets the reaction of a message this addon sent (a kind in ADDON_REACT_KINDS), and optionally clears its buttons.
+  private async react(addon: string, payload: Record<string, unknown>): Promise<{ ok: true }> {
+    const id = wireId(payload.messageId)
+    const kind = payload.kind
+    if (typeof kind !== 'string' || !ADDON_REACT_KINDS.has(kind as ReactKind)) {
+      throw new Error(`kind must be one of ${[...ADDON_REACT_KINDS].join('|')}`)
+    }
+    if (!this.sentIds.get(addon)?.has(id)) throw new Error('that message was not sent by you')
+    await this.r.chat.react(id, kind as ReactKind)
+    if (payload.clearButtons === true && this.r.chat.clearButtons) await this.r.chat.clearButtons(id)
+    return { ok: true }
   }
 
   // The addon's buttons as the chat app gets them: none when the app has no buttons, else laid out and tokenised.
@@ -297,11 +335,14 @@ export class AddonBridge implements UsagePort {
     return { ok: false, error: 'the message was not delivered' }
   }
 
-  // Forgets a held message. Its hold reaction (😴) stays: the Telegram port can only set a reaction, not clear one.
+  // Forgets a held message. Its reaction moves to done (the session stops following it).
   private drop(addon: string, payload: Record<string, unknown>): { ok: boolean; error?: string } {
     const own = this.ownHold(addon, payload)
     if ('error' in own) return { ok: false, error: own.error }
     this.r.holds.take(own.id)
+    const s = this.r.registry.get(own.hold.sessionKey)
+    if (s) track(this.r, s, own.id, 'done')
+    else this.r.chat.react(own.id, 'done').catch(() => {})
     return { ok: true }
   }
 

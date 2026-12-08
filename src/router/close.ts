@@ -12,6 +12,7 @@ import type { Router } from './core.ts'
 import { IDLE_WARN_MS, type IdleWarning } from './shared.ts'
 import type { Session } from './state.ts'
 import { inTopic, sendTarget } from './topics.ts'
+import { advance } from './reactions.ts'
 
 // After SIGTERM, a claude process still alive this long later is killed with SIGKILL.
 export const CLOSE_KILL_MS = 10_000
@@ -35,6 +36,7 @@ export async function closeSession(router: Router, s: Session, reason: 'idle' | 
   clearWarning(router, s)
   // A closed session says so in its own notice; the "terminated before it finished answering" notice would repeat it.
   s.pendingTg = null
+  advance(router, s, 'idle')
   const text =
     reason === 'idle'
       ? `Closed after ${router.idleCloseMinutes} min idle. Send a message here to start a new session; /resume brings this one back.`
@@ -189,7 +191,7 @@ function warnIdle(router: Router, s: Session, now: number, minutes: number): voi
     })
 }
 
-// A warning dropped because the session is busy: logged with what last reset the idle clock, so a repeat can be traced.
+// A warning dropped because the session is occupied: logged with what last reset the idle clock, so a repeat can be traced.
 function dropWarning(router: Router, s: Session, reason: string): void {
   const transcript = transcriptMtime(router, s)
   router.logger.log(

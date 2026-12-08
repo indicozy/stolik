@@ -259,7 +259,7 @@ test('quick with no modes addon: "not installed", and the buttons stay', async (
   assert.deepEqual(h.chat.answers.at(-1), { id: 'cb-q', text: '"quick" is not installed.' })
 })
 
-test('a message to a busy session gets ✍, and the silent "queued, session is busy" reply once per turn', async () => {
+test('a message to a busy session gets 🫡 and no notice; the turn moves its reaction (✍ working, 👌 done)', async () => {
   const h = harness()
   await h.router.start()
   const conn = register(h, PROJ, 4242)
@@ -271,23 +271,29 @@ test('a message to a busy session gets ✍, and the silent "queued, session is b
   await h.chat.inbound(textFrom('second while busy', { messageId: tgMsg(81) }))
   assert.equal(h.agent.sent.length, 2, 'both are delivered at once')
   assert.deepEqual(h.chat.reactions, [
+    { messageId: tgMsg(80), emoji: '🫡' },
+    { messageId: tgMsg(81), emoji: '🫡' },
+  ])
+  assert.equal(h.chat.sent.filter((s) => s.text.startsWith('queued,')).length, 0, 'no busy notice')
+
+  // A tool runs for the queued messages (PostToolUse): they are working now.
+  h.agent.receive(conn, { t: 'hook', event: 'PostToolUse', claudePid: 4242, cwd: PROJ, payload: { tool_name: 'Bash' } })
+  await flush()
+  assert.deepEqual(h.chat.reactions.slice(2), [
     { messageId: tgMsg(80), emoji: '✍' },
     { messageId: tgMsg(81), emoji: '✍' },
   ])
-  const notices = h.chat.sent.filter((s) => s.text === 'queued, session is busy')
-  assert.equal(notices.length, 1, 'once in this turn')
-  assert.equal(notices[0].opts?.silent, true)
-  assert.equal(notices[0].opts?.replyTo, tgMsg(80))
 
-  // A new turn (the Stop hook ends this one), then a message: no reaction for busy, no notice.
+  // The Stop hook ends the turn: they are done.
   h.agent.receive(conn, { t: 'hook', event: 'Stop', claudePid: 4242, cwd: PROJ, payload: {} })
   await flush()
-  await h.chat.inbound(textFrom('idle now', { messageId: tgMsg(82) }))
-  assert.equal(h.chat.reactions.at(-1)?.emoji, '👀')
-  assert.equal(h.chat.sent.filter((s) => s.text === 'queued, session is busy').length, 1)
+  assert.deepEqual(h.chat.reactions.slice(4), [
+    { messageId: tgMsg(80), emoji: '👌' },
+    { messageId: tgMsg(81), emoji: '👌' },
+  ])
 })
 
-test('a busy notice for the next turn comes again', async () => {
+test('a message to a busy session gets 🫡 again in the next turn, with no notice', async () => {
   const h = harness()
   await h.router.start()
   const conn = register(h, PROJ, 4242)
@@ -300,7 +306,8 @@ test('a busy notice for the next turn comes again', async () => {
   h.agent.receive(conn, prompt) // a new turn starts
   await flush()
   await h.chat.inbound(textFrom('b', { messageId: tgMsg(91) }))
-  assert.equal(h.chat.sent.filter((s) => s.text === 'queued, session is busy').length, 2)
+  assert.equal(h.chat.reactions.at(-1)?.emoji, '🫡')
+  assert.equal(h.chat.sent.filter((s) => s.text.startsWith('queued,')).length, 0)
 })
 
 test('a long reply goes out as one chunk group (sendChunks), in order', async () => {
