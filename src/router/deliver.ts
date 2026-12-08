@@ -1,6 +1,9 @@
 // Router inbound-to-session delivery: media download and transcription, the send to a live session, the startable folders.
 import { lstatSync, readdirSync, rmSync, rmdirSync, unlinkSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { chatLogRoot, currentTgConfig } from '../config.ts'
+import { chatInternalOf, findInLog, parseMessageRef } from '../cli/chat.ts'
 import type { Inbound } from '../brain/chat-types.ts'
 import { ringNum } from '../adapters/chat/telegram.ts'
 import { hasDbNumber, idFileStem } from '../adapters/store-ids.ts'
@@ -209,13 +212,57 @@ export async function mediaBody(router: Router, m: Inbound, routed: string, meta
 // `[reply to #<n>, quoting: "<selection>"]` when the owner selected part of the message (Telegram's partial quote). The
 // text is cut to REPLY_QUOTE_MAX characters. A message without a reply is returned as it is. Applied once, in send().
 export const REPLY_QUOTE_MAX = 500
-export function withReplyQuote(m: Inbound, body: string): string {
-  if (m.replyToText === null) return body
-  const chars = Array.from(m.replyToText)
-  const text = chars.length > REPLY_QUOTE_MAX ? `${chars.slice(0, REPLY_QUOTE_MAX).join('')}…` : m.replyToText
-  const to = m.replyToId === null ? 'reply to' : `reply to #${wireNum(m.replyToId)}`
-  const head = m.replyQuoted ? `[${to}, quoting: "${text}"]` : `[${to}: "${text}"]`
-  return `${head}\n${body}`
+// The text as shown in a quote: cut to REPLY_QUOTE_MAX characters, with an ellipsis when cut.
+function quoteText(text: string): string {
+  const chars = Array.from(text)
+  return chars.length > REPLY_QUOTE_MAX ? `${chars.slice(0, REPLY_QUOTE_MAX).join('')}…` : text
+}
+// `linked` are lines from linkedLines (the home-chat links of the message), placed between the quote and the body.
+export function withReplyQuote(m: Inbound, body: string, linked: readonly string[] = []): string {
+  const lines: string[] = []
+  if (m.replyToText !== null) {
+    const to = m.replyToId === null ? 'reply to' : `reply to #${wireNum(m.replyToId)}`
+    lines.push(m.replyQuoted ? `[${to}, quoting: "${quoteText(m.replyToText)}"]` : `[${to}: "${quoteText(m.replyToText)}"]`)
+  }
+  lines.push(...linked)
+  return lines.length === 0 ? body : `${lines.join('\n')}\n${body}`
+}
+
+// At most this many home-chat links of one message are inlined.
+export const LINKED_MAX = 3
+// A t.me/c/<chat>/<msg> link (with an optional topic) in a message text.
+const CHAT_LINK = /(?:https?:\/\/)?(?:www\.)?t\.me\/c\/\d+(?:\/\d+){1,2}/g
+
+// The home-chat links in a message, as `[linked #<n>: "<text>"]` (the text cut as a reply quote is) or
+// `[linked #<n>: not in the chat log]`. The first LINKED_MAX distinct links, in order. Links to other chats are skipped,
+// and nothing is inlined when the home chat is not known (home null). `find` gives a message's text, or null.
+export function linkedLines(text: string, home: string | null, find: (id: MessageId) => string | null): string[] {
+  if (home === null) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const [link] of text.matchAll(CHAT_LINK)) {
+    const ref = parseMessageRef(link, home)
+    if (ref === null || !('id' in ref) || ref.via !== 'home' || seen.has(ref.id)) continue
+    seen.add(ref.id)
+    const found = find(ref.id)
+    out.push(found === null ? `[linked #${wireNum(ref.id)}: not in the chat log]` : `[linked #${wireNum(ref.id)}: "${quoteText(found)}"]`)
+    if (out.length === LINKED_MAX) break
+  }
+  return out
+}
+
+// The inlined lines for a message's home-chat links, read from the chat log. No lines when the router has no home chat
+// or the config cannot be read.
+function linkedFor(router: Router, text: string): string[] {
+  const home = chatInternalOf(router.groupId)
+  if (home === null || !text.includes('t.me/c/')) return []
+  let root: string
+  try {
+    root = chatLogRoot(currentTgConfig(), homedir())
+  } catch {
+    return []
+  }
+  return linkedLines(text, home, (id) => findInLog(root, id)?.text ?? null)
 }
 
 // The session an owner message was delivered to, kept so that an edit of the message finds it. Bounded, oldest out first.
@@ -238,7 +285,7 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
   const now = router.clock.now()
   const busy = turnBusy(s, now)
   const meta = { ...p.meta, ts: new Date(now).toISOString() }
-  const content = (m.forwarded ? FORWARD_PREFIX : '') + withReplyQuote(m, p.body)
+  const content = (m.forwarded ? FORWARD_PREFIX : '') + withReplyQuote(m, p.body, linkedFor(router, m.text))
   // The agent may hold no delivery for a session that is still starting: then the user is told, as for a lost connection.
   if (!router.agentFor(s.key).sendToSession(s.key, content, meta)) {
     await say(router, notConnected(s), m.messageId, inboundTarget(router, m))

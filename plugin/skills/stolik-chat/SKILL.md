@@ -21,6 +21,10 @@ The id is the `reply_to` value from the channel meta. It works as `7068` or `tg:
 
 Exit code 1 and "not in the chat log" means the id is not in the log.
 
+## Read a t.me link
+
+A t.me link to the home chat (`https://t.me/c/<n>/<msg>`) reads the same as an id: `stolik chat get https://t.me/c/<n>/<msg>`. A link to another chat is refused, since the log holds only the home chat. The router already inlines up to three home-chat links of a message as `[linked #<n>: "..."]`, so only read a link yourself when it is not inlined.
+
 ## Follow the reply chain
 
     stolik chat get 7097 --chain 2

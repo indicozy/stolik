@@ -167,7 +167,7 @@ async function cmdMigrate(): Promise<number> {
 }
 
 const USAGE =
-  'usage: stolik setup | migrate | service install|uninstall|status [--name N] [--start|--stop] | addon add|list|remove|consent ... | doctor [--json] | logs [--addon N] [--level L] [--since 10m] [--trace ID] [-f] | trace <traceId|telegramMessageId> | chat get <id> [--chain N] | chat recent [-n 20] [--session NAME] [--grep TEXT] [--since 2h] [--full]\n'
+  'usage: stolik setup | migrate | service install|uninstall|status [--name N] [--start|--stop] | addon add|list|remove|consent ... | doctor [--json] | logs [--addon N] [--level L] [--since 10m] [--trace ID] [-f] | trace <traceId|telegramMessageId> | chat get <id|tg:id|t.me link> [--chain N] | chat recent [-n 20] [--session NAME] [--grep TEXT] [--since 2h] [--full]\n'
 
 export async function runCli(argv: string[]): Promise<number> {
   const [command, ...args] = argv

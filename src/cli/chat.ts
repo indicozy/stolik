@@ -3,7 +3,8 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { chatLogRoot, currentTgConfig } from '../config.ts'
+import { chatLogRoot, currentTgConfig, STATE_DIR, type TgConfig } from '../config.ts'
+import { DB_FILE, ReadOnlyStore } from '../adapters/store-sqlite.ts'
 import { readTail } from '../adapters/files.ts'
 import { localDay, localTime, parseJsonl, type ChatLine } from '../brain/chatlog.ts'
 import { parseSince } from '../brain/observe.ts'
@@ -19,10 +20,70 @@ export type ChatQuery =
   | { cmd: 'get'; id: MessageId; chain: number }
   | { cmd: 'recent'; n: number; session: string | null; grep: string | null; sinceMs: number | null; full: boolean }
 
-// `7068` or `tg:7068` is a Telegram id. Other ids (the reply_to of another platform) are taken as they are when well formed.
-export function parseMessageId(s: string): MessageId | null {
-  if (/^(tg:)?\d+$/.test(s)) return tgMsg(Number(s.replace(/^tg:/, '')))
-  return isWellFormedId(s) ? (s as MessageId) : null
+// The internal chat number of a supergroup id ("tg:-100…" or "-100…"), without the -100 prefix; null for anything else.
+export function chatInternalOf(raw: string | number | null | undefined): string | null {
+  if (raw === null || raw === undefined || raw === '') return null
+  const digits = String(raw).replace(/^tg:/, '')
+  if (!/^-100\d+$/.test(digits)) return null
+  return digits.slice(4)
+}
+
+// The internal chat number of the home chat, as it appears in t.me/c/<n>/... links. Config homeId first, then config
+// groupId, then `stored` (the id /bind saved in the store). Null when none of them is a supergroup id.
+export function homeChatInternal(cfg: Pick<TgConfig, 'groupId' | 'chat'>, stored: string | null = null): string | null {
+  return chatInternalOf(cfg.chat?.telegram?.homeId ?? cfg.groupId ?? stored)
+}
+
+// The home chat's internal number, or null when it is not known. /bind saves the home only in the store, so when the
+// config names none, the store is read read-only (the CLI and the channel server both run beside the router).
+export function safeHomeInternal(): string | null {
+  let cfg: TgConfig
+  try {
+    cfg = currentTgConfig()
+  } catch {
+    return null
+  }
+  const fromConfig = homeChatInternal(cfg)
+  if (fromConfig !== null) return fromConfig
+  try {
+    return chatInternalOf(new ReadOnlyStore(join(STATE_DIR, DB_FILE)).readGroupId())
+  } catch {
+    return null
+  }
+}
+
+// A message reference: `via` says what it is. 'home' is a link to the home chat (t.me/c/<n>/...), 'username' a public
+// t.me/<name>/<msg> link (its chat cannot be checked here), 'id' a plain id. An error names a link to another chat.
+export type MessageRef = { id: MessageId; via: 'id' | 'home' | 'username' } | { error: string }
+
+// `7068` or `tg:7068` is a Telegram id. `https://t.me/c/<n>/<msg>` and `https://t.me/c/<n>/<topic>/<msg>` are links to
+// the chat whose internal number is `home`; `t.me/<name>/<msg>` (with an optional topic) is a public-username link.
+// Other ids (the reply_to of another platform) are taken as they are when well formed. Null: not a reference at all.
+export function parseMessageRef(s: string, home: string | null = null): MessageRef | null {
+  if (/^(tg:)?\d+$/.test(s)) return { id: tgMsg(Number(s.replace(/^tg:/, ''))), via: 'id' }
+  const link = /^(?:https?:\/\/)?(?:www\.)?t\.me\/([^?#]+)(?:[?#].*)?$/.exec(s.trim())
+  if (link !== null) {
+    const parts = link[1].replace(/\/+$/, '').split('/')
+    const msg = parts[parts.length - 1]
+    if (parts[0] === 'c') {
+      if (parts.length !== 3 && parts.length !== 4) return null
+      if (!/^\d+$/.test(parts[1]) || !/^\d+$/.test(msg)) return null
+      // With no known home chat, any /c/ link is accepted: the message id is looked up in the log, which holds only the
+      // home chat, so a message from another chat simply is not found.
+      if (home !== null && parts[1] !== home) return { error: 'that link is to another chat; stolik only has its own chat log' }
+      return { id: tgMsg(Number(msg)), via: 'home' }
+    }
+    if (parts.length !== 2 && parts.length !== 3) return null
+    if (!/^[A-Za-z0-9_]{4,}$/.test(parts[0]) || !/^\d+$/.test(msg)) return null
+    return { id: tgMsg(Number(msg)), via: 'username' }
+  }
+  return isWellFormedId(s) ? { id: s as MessageId, via: 'id' } : null
+}
+
+// The message id a reference names, or null (see parseMessageRef). Other chats' links give null too.
+export function parseMessageId(s: string, home: string | null = null): MessageId | null {
+  const ref = parseMessageRef(s, home)
+  return ref !== null && 'id' in ref ? ref.id : null
 }
 
 // The arguments after `stolik chat`. Returns the query, or a message saying what is wrong.
@@ -40,13 +101,15 @@ export function parseChatArgs(args: string[]): ChatQuery | string {
       } else if (a.startsWith('-')) {
         return `unknown option ${a}`
       } else if (id === null) {
-        id = parseMessageId(a)
-        if (id === null) return `not a message id: ${a} (use 7068 or tg:7068)`
+        const ref = parseMessageRef(a, safeHomeInternal())
+        if (ref === null) return `not a message id: ${a} (use 7068, tg:7068 or a t.me link)`
+        if ('error' in ref) return ref.error
+        id = ref.id
       } else {
         return `unexpected argument ${a}`
       }
     }
-    if (id === null) return 'usage: stolik chat get <id> [--chain N]'
+    if (id === null) return 'usage: stolik chat get <id|tg:id|t.me link> [--chain N]'
     return { cmd: 'get', id, chain }
   }
   if (sub === 'recent') {
@@ -91,7 +154,7 @@ export function parseChatArgs(args: string[]): ChatQuery | string {
     }
     return q
   }
-  return 'usage: stolik chat get <id> [--chain N] | stolik chat recent [-n 20] [--session NAME] [--grep TEXT] [--since 2h] [--full]'
+  return 'usage: stolik chat get <id|tg:id|t.me link> [--chain N] | stolik chat recent [-n 20] [--session NAME] [--grep TEXT] [--since 2h] [--full]'
 }
 
 // The message with this id. The newest line wins when a file holds two lines with one id.
@@ -187,6 +250,20 @@ export function recentSource(root: string): ChatLine[] {
   return lines
 }
 
+// The `stolik chat get` output for a message and its reply chain, one entry per printed line. Null when the message is not
+// in the log. A reply may be in an older month: each step searches all the months.
+export function chatGetLines(root: string, id: MessageId, chain: number): string[] | null {
+  const hit = findInLog(root, id)
+  if (hit === null) return null
+  const lines: string[] = []
+  chainWith((x) => findInLog(root, x), hit, chain).forEach((s, i) => {
+    if (i > 0) lines.push('---')
+    lines.push(headerLine(s.line), s.line.text)
+    if (s.missing !== null) lines.push(`reply_to ${s.missing} is not in the chat log`)
+  })
+  return lines
+}
+
 // ---------- command ----------
 
 export function runChatCommand(args: string[], out: (s: string) => void, err: (s: string) => void): number {
@@ -203,19 +280,12 @@ export function runChatCommand(args: string[], out: (s: string) => void, err: (s
     return 1
   }
   if (q.cmd === 'get') {
-    const hit = findInLog(root, q.id)
-    if (hit === null) {
+    const lines = chatGetLines(root, q.id, q.chain)
+    if (lines === null) {
       err(`${q.id} is not in the chat log`)
       return 1
     }
-    // A reply may be in an older month: each step searches all the months.
-    const steps = chainWith((id) => findInLog(root, id), hit, q.chain)
-    steps.forEach((s, i) => {
-      if (i > 0) out('---')
-      out(headerLine(s.line))
-      out(s.line.text)
-      if (s.missing !== null) out(`reply_to ${s.missing} is not in the chat log`)
-    })
+    lines.forEach(out)
     return 0
   }
   const lines = recentLines(recentSource(root), q, Date.now())
