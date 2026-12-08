@@ -170,7 +170,7 @@ test('inbound: plain text, owner only, system messages ignored', () => {
     messageId: `dc:${LOBBY}:${MSG}`,
     text: 'hello',
     replyToId: null,
-    replyToText: null,
+    replyToText: null, replyQuoted: false,
     forwarded: false,
     from: 'Owner Name',
     fromId: `dc:${OWNER}`,

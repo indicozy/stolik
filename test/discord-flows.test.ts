@@ -96,7 +96,7 @@ test('reply: an owner reply to a session message goes to that session, with the 
   await flush()
   const got = agent.sent[agent.sent.length - 1]
   assert.ok(got, 'the reply reached the session')
-  assert.equal(got.content, 'the one in the docs folder', 'a live session gets the text as it is, as on Telegram')
+  assert.equal(got.content, `[reply to #${answer.id}: "Which file do you mean?"]\nthe one in the docs folder`, 'a live session gets one reply quote, then the text')
   assert.equal(got.meta.message_id, dcMsg(topicChannel, 3), 'message_id is the opaque Discord id, not a number')
   assert.equal(got.meta.user_id, DISCORD_OWNER)
 })
@@ -121,10 +121,7 @@ test('reply: a reply in a topic with no live session starts a session whose firs
   agent.receive(new FakeConn(), { t: 'register', claudePid: 5151, cwd: PROJ, spawnToken: agent.spawnTokens[0] })
   clock.advance(1000)
   await flush()
-  assert.equal(
-    agent.sent.at(-1)?.content,
-    'The user is replying to this earlier message:\n"""\nUse zod here\n"""\n\nstart the parser plan',
-  )
+  assert.equal(agent.sent.at(-1)?.content, `[reply to #${dcMsg(LOBBY_CHANNEL, 9)}: "Use zod here"]\nstart the parser plan`)
 })
 
 test('folder topic: a new folder session makes a thread whose dc: id is stored in the topics', async () => {

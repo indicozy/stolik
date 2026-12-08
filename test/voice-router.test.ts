@@ -1,5 +1,5 @@
-// The router's voice path (plan 3.2): a voice note becomes the echo (clean text with a raw toggle), both versions go to
-// the chat log, and the toggle edits the echo. Fake addons port and fake Telegram (no files are downloaded).
+// The router's voice path (plan 3.2, design §4.12): a voice note becomes the echo of its raw transcript (no cleanup, no
+// toggle), and the chat log keeps that transcript. Fake addons port and fake Telegram (no files are downloaded).
 import './helpers/isolate.ts'
 import { tgMsg } from '../src/adapters/chat/tg-ids.ts'
 import { test } from 'node:test'
@@ -25,6 +25,7 @@ class RecordingLog implements ChatLogPort {
 class VoiceAddons implements AddonsPort {
   private readonly raw: string
   private readonly cleaned: { text: string; unpolished: boolean }
+  cleanCalls = 0
 
   constructor(raw: string, cleaned: { text: string; unpolished: boolean }) {
     this.raw = raw
@@ -45,6 +46,7 @@ class VoiceAddons implements AddonsPort {
     return { addon: 'voice', text: this.raw }
   }
   async cleanText(): Promise<{ text: string; unpolished: boolean }> {
+    this.cleanCalls++
     return this.cleaned
   }
 }
@@ -69,40 +71,18 @@ function voiceHarness(addons: AddonsPort) {
   return { ...h, log }
 }
 
-test('voice: the echo shows the clean text with a raw button, and both versions go to the chat log', async () => {
-  const h = voiceHarness(new VoiceAddons('um so the the meeting is at four', { text: 'So the meeting is at four.', unpolished: false }))
+test('voice: the echo shows the raw transcript with no toggle, and the chat log keeps it', async () => {
+  const addons = new VoiceAddons('um so the the meeting is at four', { text: 'So the meeting is at four.', unpolished: false })
+  const h = voiceHarness(addons)
   await h.router.start()
   await h.chat.inbound(VOICE)
   const echo = h.chat.sent.find((s) => s.text.startsWith('🎙'))
   assert.ok(echo, 'an echo was sent')
-  assert.equal(echo.text, '🎙 "So the meeting is at four."')
-  assert.deepEqual(echo.opts?.rows, [[{ text: 'raw', data: 'vt:tg:77:raw' }]])
+  assert.equal(echo.text, '🎙 "um so the the meeting is at four"')
+  assert.deepEqual(echo.opts?.rows, [])
   const line = h.log.lines.find((l) => l.dir === 'in')
-  assert.equal(line?.text, 'So the meeting is at four.')
-  assert.equal(line?.raw, 'um so the the meeting is at four')
-})
-
-test('voice: the raw button edits the echo to the raw text, and the clean button goes back', async () => {
-  const h = voiceHarness(new VoiceAddons('um so the the meeting', { text: 'So the meeting.', unpolished: false }))
-  await h.router.start()
-  await h.chat.inbound(VOICE)
-  const echo = h.chat.sent.find((s) => s.text.startsWith('🎙'))
-  assert.ok(echo)
-  await h.chat.callback({ pressId: 'cb-1', data: 'vt:tg:77:raw', message: echo.id, from: OWNER })
-  const raw = h.chat.rowEdits.at(-1)
-  assert.equal(raw?.text, '🎙 "um so the the meeting"')
-  assert.deepEqual(raw?.rows, [[{ text: 'clean', data: 'vt:tg:77:clean' }]])
-  await h.chat.callback({ pressId: 'cb-2', data: 'vt:tg:77:clean', message: echo.id, from: OWNER })
-  assert.equal(h.chat.rowEdits.at(-1)?.text, '🎙 "So the meeting."')
-})
-
-test('voice: an unpolished cleanup shows the raw text marked, with no button', async () => {
-  const h = voiceHarness(new VoiceAddons('uh hello', { text: 'uh hello', unpolished: true }))
-  await h.router.start()
-  await h.chat.inbound(VOICE)
-  const echo = h.chat.sent.find((s) => s.text.startsWith('🎙'))
-  assert.equal(echo?.text, '🎙 "uh hello" (unpolished)')
-  assert.deepEqual(echo?.opts?.rows, [])
+  assert.equal(line?.text, 'um so the the meeting is at four')
+  assert.equal(addons.cleanCalls, 0, 'no cleanup runs')
 })
 
 test('voice: a toggle on an echo the router does not remember says it expired', async () => {

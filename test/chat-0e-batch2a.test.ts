@@ -69,7 +69,7 @@ test('help and usage read the sigil and the words of the port', () => {
 
 function inbound(over: Partial<Inbound> = {}): Inbound {
   return {
-    kind: 'text', messageId: tgMsg(7), text: 'hi', replyToId: null, replyToText: null, forwarded: false,
+    kind: 'text', messageId: tgMsg(7), text: 'hi', replyToId: null, replyToText: null, replyQuoted: false, forwarded: false,
     from: 'indicozy', fromId: tgUser(42), chat: { kind: 'dm', id: tgChat(42), thread: null }, ...over,
   } as Inbound
 }

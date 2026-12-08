@@ -205,6 +205,19 @@ export async function mediaBody(router: Router, m: Inbound, routed: string, meta
 
 // Hands a prepared message to a session. False if the session has no connection (the user is told). A session that
 // is mid-turn still gets the message at once (Claude Code queues it): the message gets a 'queued' reaction, else 'seen'.
+// The replied-to text in front of a message body, the one form for every session: `[reply to #<n>: "<text>"]`, or
+// `[reply to #<n>, quoting: "<selection>"]` when the owner selected part of the message (Telegram's partial quote). The
+// text is cut to REPLY_QUOTE_MAX characters. A message without a reply is returned as it is. Applied once, in send().
+export const REPLY_QUOTE_MAX = 500
+export function withReplyQuote(m: Inbound, body: string): string {
+  if (m.replyToText === null) return body
+  const chars = Array.from(m.replyToText)
+  const text = chars.length > REPLY_QUOTE_MAX ? `${chars.slice(0, REPLY_QUOTE_MAX).join('')}…` : m.replyToText
+  const to = m.replyToId === null ? 'reply to' : `reply to #${wireNum(m.replyToId)}`
+  const head = m.replyQuoted ? `[${to}, quoting: "${text}"]` : `[${to}: "${text}"]`
+  return `${head}\n${body}`
+}
+
 export async function send(router: Router, s: Session, m: Inbound, p: Prepared, opts: { bypassGate?: boolean } = {}): Promise<boolean> {
   if (!router.agentFor(s.key).isConnected(s.key)) {
     await say(router, notConnected(s), m.messageId, inboundTarget(router, m))
@@ -217,7 +230,7 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
   const now = router.clock.now()
   const busy = turnBusy(s, now)
   const meta = { ...p.meta, ts: new Date(now).toISOString() }
-  const content = (m.forwarded ? FORWARD_PREFIX : '') + p.body
+  const content = (m.forwarded ? FORWARD_PREFIX : '') + withReplyQuote(m, p.body)
   // The agent may hold no delivery for a session that is still starting: then the user is told, as for a lost connection.
   if (!router.agentFor(s.key).sendToSession(s.key, content, meta)) {
     await say(router, notConnected(s), m.messageId, inboundTarget(router, m))

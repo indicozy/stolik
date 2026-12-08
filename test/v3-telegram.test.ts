@@ -160,7 +160,7 @@ test('a failing inbound job does not stop the next one of its key', async () => 
 })
 
 function msg(over: Partial<Inbound>): Inbound {
-  return { kind: 'photo', messageId: tgMsg(0), text: '', replyToId: null, replyToText: null, forwarded: false, from: 'me', fromId: tgUser(111), ...over }
+  return { kind: 'photo', messageId: tgMsg(0), text: '', replyToId: null, replyToText: null, replyQuoted: false, forwarded: false, from: 'me', fromId: tgUser(111), ...over }
 }
 
 test('an album is one inbound: every file in order, and the first caption found', () => {

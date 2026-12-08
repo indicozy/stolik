@@ -865,7 +865,7 @@ export function textFrom(text: string, over: Partial<Inbound> = {}): Inbound {
     messageId: tgMsg(10),
     text,
     replyToId: null,
-    replyToText: null,
+    replyToText: null, replyQuoted: false,
     forwarded: false,
     from: 'owner',
     fromId: OWNER,

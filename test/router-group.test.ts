@@ -730,10 +730,18 @@ test('a topic with no live session: a reply starts a session whose first prompt 
   await h.chat.inbound(textFrom('start the parser plan', { chat: topicChat(100), replyToId: tgMsg(5), replyToText: 'Use zod here' }))
   await flush()
   assert.deepEqual(h.agent.startedSessions, [{ project: 'proj', dir: PROJ, extra: [] }])
-  assert.equal(
-    await startedPrompt(h),
-    'The user is replying to this earlier message:\n"""\nUse zod here\n"""\n\nstart the parser plan',
-  )
+  assert.equal(await startedPrompt(h), '[reply to #5: "Use zod here"]\nstart the parser plan')
+})
+
+test('a topic with no live session: a partial quote starts a session with one "quoting" line, not two', async () => {
+  const h = await groupWithSession(4242, { quotaRefusal: async () => null })
+  h.agent.trusted.add(PROJ)
+  for (const s of h.router.registry.list()) h.router.registry.remove(s.key)
+  await h.chat.inbound(textFrom('start the parser plan', { chat: topicChat(100), replyToId: tgMsg(5), replyToText: 'zod', replyQuoted: true }))
+  await flush()
+  const prompt = await startedPrompt(h)
+  assert.equal(prompt, '[reply to #5, quoting: "zod"]\nstart the parser plan')
+  assert.equal(prompt?.split('[reply to').length, 2, 'exactly one quote')
 })
 
 test('a topic with no live session: a plain message starts a session with no quote', async () => {
@@ -750,7 +758,7 @@ test('a topic with no live session: a reply to a message with no text (media) st
   const h = await groupWithSession(4242, { quotaRefusal: async () => null })
   h.agent.trusted.add(PROJ)
   for (const s of h.router.registry.list()) h.router.registry.remove(s.key)
-  await h.chat.inbound(textFrom('start the parser plan', { chat: topicChat(100), replyToId: tgMsg(5), replyToText: null }))
+  await h.chat.inbound(textFrom('start the parser plan', { chat: topicChat(100), replyToId: tgMsg(5), replyToText: null, replyQuoted: false }))
   await flush()
   assert.deepEqual(h.agent.startedSessions, [{ project: 'proj', dir: PROJ, extra: [] }])
   assert.equal(await startedPrompt(h), 'start the parser plan')

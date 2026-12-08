@@ -235,7 +235,7 @@ export class AddonBridge implements UsagePort {
     if (!this.r.agent.isTrusted(real)) return { ok: false, error: 'that folder is not trusted yet' }
     if (runningSpawns(this.r) >= this.r.maxSpawnedSessions) return { ok: false, error: `${this.r.maxSpawnedSessions} router-started sessions are already running` }
     // A router-started session is written from the owner's DM; the DM's id is never read (only home chats are compared).
-    const m: Inbound = { kind: 'text', messageId, text: prompt, replyToId: null, replyToText: null, forwarded: false, from: addon, fromId: this.r.ownerId as UserId, origin: 'addon', chat: { kind: 'dm', id: '' as ChatId, thread: null } }
+    const m: Inbound = { kind: 'text', messageId, text: prompt, replyToId: null, replyToText: null, replyQuoted: false, forwarded: false, from: addon, fromId: this.r.ownerId as UserId, origin: 'addon', chat: { kind: 'dm', id: '' as ChatId, thread: null } }
     await spawnFor(this.r, basename(real), real, m, prompt)
     return { ok: true }
   }

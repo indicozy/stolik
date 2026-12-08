@@ -1,14 +1,14 @@
 // Router side of voice messages (plan 3.2, design §4.12): the transcript comes from the voice addon when one is on (else
-// the built-in whisper worker, as before), then the text filters (voice cleanup), then the echo with its raw toggle.
-// Both versions go to the chat log. The echo's text is then routed like typed text (deliver.ts, inbound.ts).
+// the built-in whisper worker, as before) and is echoed as it came out. No text filter runs (voice cleanup is off since
+// 2026-12-08), so there is one version and no toggle. The echo's text is then routed like typed text (deliver.ts, inbound.ts).
 import type { ButtonPress, Inbound } from '../brain/chat-types.ts'
 import type { MessageId } from '../brain/chat-types.ts'
 import { echoRows, echoText, type Shown, type VoiceEcho } from './voice-echo.ts'
 import { inboundTarget } from './topics.ts'
 import type { Router } from './core.ts'
 
-// The echoes of this router's voice messages, by the voice message id, so the raw toggle can show either version. In
-// memory: after a restart an old toggle says it expired.
+// The echoes of this router's voice messages, by the voice message id, so an old echo's callback can be answered. In
+// memory: after a restart an old callback says it expired.
 const ECHO_MAX = 200
 const echoes = new WeakMap<Router, Map<MessageId, VoiceEcho>>()
 
@@ -21,26 +21,13 @@ function echoMap(router: Router): Map<MessageId, VoiceEcho> {
   return m
 }
 
-// The names the cleanup may spell as written: session names and trusted project folder names.
-export function vocabNames(router: Router): string[] {
-  const names = router.registry.list().map((s) => s.name)
-  for (const dir of router.agent.trustedFolders()) {
-    const base = dir.split('/').filter(Boolean).pop()
-    if (base) names.push(base)
-  }
-  return names
-}
-
-// The transcript of a voice file, raw and cleaned. Null when there is no speech. Throws when transcription fails.
+// The transcript of a voice file. Null when there is no speech. Throws when transcription fails. The raw transcript is the
+// only version: `clean` is the same text, so the echo has no toggle and the session gets the raw transcript.
 export async function transcribeVoice(router: Router, m: Inbound, path: string): Promise<VoiceEcho | null> {
   const media = router.addons ? await router.addons.media({ kind: 'voice', size: m.fileSize ?? 0, mime: 'audio/ogg', path }) : null
   const raw = ((media ? media.text : await router.ml.transcribe(path)) ?? '').trim()
   if (raw === '') return null
-  if (!router.addons) return { raw, clean: raw, unpolished: false }
-  const cleaned = await router.addons.cleanText(raw, { sessionNames: vocabNames(router) })
-  // Unpolished means the cleaner gave up: the raw text is what goes on, marked (design §4.12).
-  const clean = cleaned.unpolished ? raw : cleaned.text.trim() || raw
-  return { raw, clean, unpolished: cleaned.unpolished }
+  return { raw, clean: raw, unpolished: false }
 }
 
 // The raw transcript of a voice message this router echoed, or null (not echoed, or forgotten). Prefixes are read from it.

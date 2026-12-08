@@ -125,7 +125,7 @@ test('reply_to round-trips through the log line; an old line without it reads as
 test('meta: an inbound message that replies gets reply_to in the same form as message_id', async () => {
   const router = { ownerId: tgUser(42), ownerAlias: null, chatApp: 'telegram' } as unknown as Router
   const base: Inbound = {
-    kind: 'text', messageId: tgMsg(7097), text: 'Also can we add skill', replyToId: tgMsg(7068), replyToText: null, forwarded: false,
+    kind: 'text', messageId: tgMsg(7097), text: 'Also can we add skill', replyToId: tgMsg(7068), replyToText: null, replyQuoted: false, forwarded: false,
     from: 'indicozy', fromId: tgUser(42), chat: { kind: 'dm', id: tgChat(42), thread: tgThread(1) },
   } as Inbound
   const replied = await prepare(router, base, 'Also can we add skill')

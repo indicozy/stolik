@@ -69,6 +69,7 @@ function injectInbound(router: Router, msg: E2eMsg): Record<string, unknown> {
     text,
     replyToId: replyIdOf(msg.reply),
     replyToText: null,
+    replyQuoted: false,
     forwarded: msg.forwarded === true,
     from: senderLabel(msg.from),
     fromId: router.ownerId as UserId,

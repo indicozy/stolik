@@ -356,6 +356,8 @@ An addon on the ML worker (§5.4) transcribes and cleans. The echo and its raw t
 fallback on guard failure or output over 1.3x the input); then the same path as typed text. Echo `🎙 "<clean>"` with a raw
 button. Both versions logged. No hosted fallback.
 
+Cleanup is off since 2026-12-08: the session gets the raw transcript, so the echo has one version and no toggle. The voice-cleanup addon code stays in the repo.
+
 Cleanup latency on CPU, when the 4060 has too little free VRAM, is a measurement step in plan tasks 3.1 and 3.3. Over 10 s is flagged, and the fallback is Qwen3-1.7B (decided 2026-11-14, coordinator).
 
 ### 4.13 Notes

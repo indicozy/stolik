@@ -115,6 +115,8 @@ export type Inbound = {
   replyToId: MessageId | null
   // The text (or caption) of the message replied to, null when there is none. Starts a session with the quote.
   replyToText: string | null
+  // True when replyToText is the part of the message the owner selected (Telegram's partial quote), not the whole of it.
+  replyQuoted: boolean
   forwarded: boolean
   from: string
   // Telegram user id of the sender (the owner's id for every message that gets this far).

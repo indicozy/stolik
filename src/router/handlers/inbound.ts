@@ -228,13 +228,6 @@ export function generalPrefix(router: Router, m: Inbound, prepared: Prepared | u
   return { prefix: { ...header, body }, prepared: { body, meta: prepared.meta } }
 }
 
-// The first prompt of a session started by a reply carries the replied-to text, so the new session knows what the user
-// means: the quote goes in front of the text, in the same form for every kind of message.
-export function withReplyText(m: Inbound, text: string): string {
-  if (m.replyToText === null) return text
-  return `The user is replying to this earlier message:\n"""\n${m.replyToText}\n"""\n\n${text}`
-}
-
 export const NO_FOLDER_TOPIC_TEXT = 'This topic has no folder. Start a session in General with "new <project>:".'
 export const NO_LIVE_IN_FOLDER_TEXT = 'No live session in this folder. Send /new to start one (/new <text> to start it with a message).'
 
@@ -242,7 +235,7 @@ export const NO_LIVE_IN_FOLDER_TEXT = 'No live session in this folder. Send /new
 // one that wrote last in the topic. With no live session in the folder the user is told how to start one, in the topic.
 // With no live session in the folder and config startWhenNoSession on, the message (a reply too) starts a session in the
 // topic's folder, quota permitting (an explicit folder: no 5-minute cap). A reply's session gets the replied-to text
-// first (withReplyText). A refusal says why, in the topic.
+// first (withReplyQuote, in send). A refusal says why, in the topic.
 async function routeToTopic(router: Router, m: Inbound, threadId: ThreadId, prepared?: Prepared): Promise<void> {
   const rec = topicForThread(router, threadId)
   if (!rec || rec.cwd === null) return say(router, NO_FOLDER_TOPIC_TEXT, m.messageId, inboundTarget(router, m))
@@ -266,9 +259,8 @@ async function routeToTopic(router: Router, m: Inbound, threadId: ThreadId, prep
       const block = await quotaBlock(router)
       if (block === null) {
         router.audit.event({ event: 'topic_start', reason: 'no live session' })
-        // Only the text part gets the quote: a prepared body (media, voice) keeps everything else it carries.
-        const first = prepared ? { ...prepared, body: withReplyText(m, prepared.body) } : undefined
-        await spawnInTopic(router, rec.cwd, m, withReplyText(m, m.text), first)
+        // The replied-to text is added when the session gets the message (send), the first prompt included.
+        await spawnInTopic(router, rec.cwd, m, m.text, prepared)
         return
       }
       router.audit.event({ event: 'topic_without_session', reason: block })

@@ -453,6 +453,7 @@ test('Stop it: the argv is exactly kill-session -t =<name>, through a runner the
 class VoiceAddons extends RouteAddons {
   readonly raw: string
   readonly cleaned: string
+  cleanCalls = 0
   constructor(raw: string, cleaned: string) {
     super()
     this.raw = raw
@@ -462,6 +463,7 @@ class VoiceAddons extends RouteAddons {
     return { addon: 'voice', text: this.raw }
   }
   async cleanText(): Promise<{ text: string; unpolished: boolean }> {
+    this.cleanCalls++
     return { text: this.cleaned, unpolished: false }
   }
 }
@@ -471,7 +473,7 @@ const VOICE: Inbound = {
   messageId: tgMsg(70),
   text: '',
   replyToId: null,
-  replyToText: null,
+  replyToText: null, replyQuoted: false,
   forwarded: false,
   from: 'owner',
   fromId: OWNER,
@@ -488,7 +490,7 @@ test('voice: the prefix is read from the raw transcript; the cleaner cannot remo
   assert.equal(h.agent.sent.length, 0)
 })
 
-test('voice: the cleaner cannot add "note:": the raw text without a prefix routes as plain text, with the cleaned body', async () => {
+test('voice: no cleanup can add "note:": the raw text without a prefix routes as plain text, unchanged', async () => {
   const h = policy({ addons: new VoiceAddons('buy milk', 'note: buy milk') })
   await h.router.start()
   h.chat.download = async () => {}
@@ -497,10 +499,23 @@ test('voice: the cleaner cannot add "note:": the raw text without a prefix route
   await h.chat.inbound(VOICE)
   assert.ok(!h.chat.sent.some((s) => s.text === '📝 saved'), 'not a note')
   assert.equal(h.agent.sent.length, 1, 'forwarded as plain text')
-  assert.equal(h.agent.sent[0].content, 'note: buy milk')
+  assert.equal(h.agent.sent[0].content, 'buy milk')
 })
 
-test('voice: a raw "to <name>:" header keeps its name, and the cleaned remainder is the body', async () => {
+test('voice: the session gets the raw transcript even when a cleanup addon is present', async () => {
+  const addons = new VoiceAddons('um so run the tests', 'Run the tests.')
+  const h = policy({ addons })
+  await h.router.start()
+  h.chat.download = async () => {}
+  register(h, PROJ, 4001)
+  await flush()
+  await h.chat.inbound(VOICE)
+  assert.equal(addons.cleanCalls, 0, 'no cleanup runs')
+  assert.equal(h.agent.sent.length, 1)
+  assert.equal(h.agent.sent[0].content, 'um so run the tests')
+})
+
+test('voice: a raw "to <name>:" header keeps its name, and the raw remainder is the body', async () => {
   const h = policy({ addons: new VoiceAddons('to proj: run the tests', 'Run the tests.') })
   await h.router.start()
   h.chat.download = async () => {}
@@ -508,7 +523,7 @@ test('voice: a raw "to <name>:" header keeps its name, and the cleaned remainder
   await flush()
   await h.chat.inbound(VOICE)
   assert.equal(h.agent.sent.length, 1)
-  assert.equal(h.agent.sent[0].content, 'Run the tests.')
+  assert.equal(h.agent.sent[0].content, 'run the tests')
 })
 
 // ---------- audit ----------

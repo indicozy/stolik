@@ -408,7 +408,9 @@ export class Telegram implements ChatPort {
       replyToId: msg.reply_to_message && msg.reply_to_message.forum_topic_created === undefined && !(msg.is_topic_message && msg.reply_to_message.message_id === msg.message_thread_id)
         ? tgMsg(msg.reply_to_message.message_id)
         : null,
-      replyToText: msg.reply_to_message?.text ?? msg.reply_to_message?.caption ?? null,
+      // A partial quote (the part of the replied-to message the owner selected) wins over the whole message.
+      replyToText: msg.quote?.text ?? msg.reply_to_message?.text ?? msg.reply_to_message?.caption ?? null,
+      replyQuoted: msg.quote?.text !== undefined,
       forwarded: msg.forward_origin !== undefined,
       from,
       fromId: fromId(ctx.from?.id),
