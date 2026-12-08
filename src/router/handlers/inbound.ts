@@ -71,6 +71,7 @@ function logIncoming(router: Router, m: Inbound): void {
       gap: null,
       attachments: t.attachments ?? [],
       tg_message_id: m.messageId,
+      reply_to: m.replyToId,
     }),
   )
 }

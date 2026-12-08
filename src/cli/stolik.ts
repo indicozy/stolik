@@ -142,6 +142,11 @@ async function cmdLogs(args: string[]): Promise<number> {
   return runLogsCommand(args, out, err)
 }
 
+async function cmdChat(args: string[]): Promise<number> {
+  const { runChatCommand } = await import('./chat.ts')
+  return runChatCommand(args, out, err)
+}
+
 async function cmdTrace(args: string[]): Promise<number> {
   const { runTraceCommand } = await import('./logs.ts')
   return runTraceCommand(args, out, err)
@@ -162,7 +167,7 @@ async function cmdMigrate(): Promise<number> {
 }
 
 const USAGE =
-  'usage: stolik setup | migrate | service install|uninstall|status [--name N] [--start|--stop] | addon add|list|remove|consent ... | doctor [--json] | logs [--addon N] [--level L] [--since 10m] [--trace ID] [-f] | trace <traceId|telegramMessageId>\n'
+  'usage: stolik setup | migrate | service install|uninstall|status [--name N] [--start|--stop] | addon add|list|remove|consent ... | doctor [--json] | logs [--addon N] [--level L] [--since 10m] [--trace ID] [-f] | trace <traceId|telegramMessageId> | chat get <id> [--chain N] | chat recent [-n 20] [--session NAME] [--grep TEXT] [--since 2h] [--full]\n'
 
 export async function runCli(argv: string[]): Promise<number> {
   const [command, ...args] = argv
@@ -181,6 +186,8 @@ export async function runCli(argv: string[]): Promise<number> {
       return cmdLogs(args)
     case 'trace':
       return cmdTrace(args)
+    case 'chat':
+      return cmdChat(args)
     default:
       process.stderr.write(USAGE)
       return 2

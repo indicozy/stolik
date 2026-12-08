@@ -26,6 +26,8 @@ export type ChatLine = {
   // Paths relative to the log root (incoming files) or absolute paths (outgoing files, as sent).
   attachments: string[]
   tg_message_id: MessageId | null
+  // The message this incoming message replies to (incoming lines only). Old lines have none: null.
+  reply_to: MessageId | null
 }
 
 // The fields a caller gives; the rest take their empty values.
@@ -41,6 +43,7 @@ export function newChatLine(input: ChatLineInput): ChatLine {
     gap: null,
     attachments: [],
     tg_message_id: null,
+    reply_to: null,
     ...input,
   }
 }
@@ -73,6 +76,7 @@ export function localHms(ts: number): string {
 export function jsonlLine(line: ChatLine): string {
   const msg = line.tg_message_id
   const thread = line.topic_id
+  const reply = line.reply_to
   const out = {
     ts: new Date(line.ts).toISOString(),
     dir: line.dir,
@@ -88,6 +92,8 @@ export function jsonlLine(line: ChatLine): string {
     tg_message_id: msg !== null && hasDbNumber(msg) ? toDbId(msg) : null,
     ...(thread !== null && !hasDbNumber(thread) ? { thread_id: thread } : {}),
     ...(msg !== null && !hasDbNumber(msg) ? { message_id: msg } : {}),
+    // Written only when set, so lines of messages that reply to nothing keep their old shape.
+    ...(reply !== null ? { reply_to: hasDbNumber(reply) ? toDbId(reply) : reply } : {}),
   }
   return JSON.stringify(out) + '\n'
 }
@@ -113,6 +119,7 @@ export function parseJsonl(text: string): ChatLine[] {
         gap: typeof o.gap === 'number' ? o.gap : null,
         attachments: Array.isArray(o.attachments) ? o.attachments.map(String) : [],
         tg_message_id: typeof o.tg_message_id === 'number' ? fromDbMsg(o.tg_message_id) : typeof o.message_id === 'string' && isWellFormedId(o.message_id) ? (o.message_id as MessageId) : null,
+        reply_to: typeof o.reply_to === 'number' ? fromDbMsg(o.reply_to) : typeof o.reply_to === 'string' && isWellFormedId(o.reply_to) ? (o.reply_to as MessageId) : null,
       })
     } catch {
       // Not JSON: skip it.

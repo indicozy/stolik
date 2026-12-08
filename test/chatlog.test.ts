@@ -15,7 +15,7 @@ test('newChatLine: the fields not given take their empty values', () => {
   const l = newChatLine({ ts: when, dir: 'in', kind: 'text', text: 'hi' })
   assert.deepEqual(l, {
     ts: when, dir: 'in', kind: 'text', text: 'hi', raw: null, target: null, topic_id: null, backend: null,
-    scores: null, gap: null, attachments: [], tg_message_id: null,
+    scores: null, gap: null, attachments: [], tg_message_id: null, reply_to: null,
   })
 })
 

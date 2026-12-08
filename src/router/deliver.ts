@@ -39,6 +39,8 @@ export function deliverable(router: Router): Session[] {
 // Body and meta for the session. Media is downloaded here. Null means the user was already told why not.
 export async function prepare(router: Router, m: Inbound, routed: string): Promise<Prepared | null> {
   const meta: Record<string, string> = { message_id: wireNum(m.messageId), user: metaSafe(m.from), chat_app: router.chatApp }
+  // The message the user replied to: read it with `stolik chat get` (plugin/skills/stolik-chat).
+  if (m.replyToId !== null) meta.reply_to = wireNum(m.replyToId)
   // Identity (plan 0e decision 6): the owner's id string as the port gives it, set only when the sender is the paired
   // owner (the brain has checked it already; this is the same test, kept here so the meta never trusts a name).
   // `user` is then the chat.ownerAlias when set, else the platform name as before. A forwarded message is someone else's
