@@ -136,6 +136,8 @@ async function autoStartBlock(router: Router): Promise<string | null> {
 
 // The quota gate alone (an explicit folder, such as a topic, has no 5-minute cap): the refusal reason, or null.
 export async function quotaBlock(router: Router): Promise<string | null> {
+  // The gate is for a start on the claude quota: a default profile with quota none starts without it.
+  if (router.profiles.profiles.get(router.profiles.defaultName)?.quota !== 'claude') return null
   const refusal = await router.quotaRefusal({ retry: true }).catch(() => 'the quota is not known')
   if (refusal !== null) return refusal || 'the quota refused'
   return null

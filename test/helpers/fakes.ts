@@ -16,6 +16,7 @@ import type { ChatId, ThreadId } from '../../src/brain/chat-types.ts'
 import { Router } from '../../src/router/core.ts'
 import type { E2e } from '../../src/router/e2e.ts'
 import type { ResolvedProfiles } from '../../src/brain/profiles.ts'
+import type { Backends } from '../../src/router/backends.ts'
 import type { AddonsPort, ChatLogPort } from '../../src/ports.ts'
 
 export const OWNER = 'tg:111'
@@ -813,6 +814,8 @@ export function harness(opts: {
   defaultAgent?: 'claude' | 'opencode'
   // The profiles a start can run (RouterDeps.profiles); absent: the built-in claude and opencode profiles.
   profiles?: ResolvedProfiles
+  // The backend registry (RouterDeps.backends). Absent: a profile with a backend is refused as not available here.
+  backends?: Backends
   idleCloseMinutes?: number; maxSpawnedSessions?: number; home?: string
   // A second agent backend, registered as the 'opencode' kind (the Claude backend is always FakeAgent `agent`).
   opencodeAgent?: FakeAgent
@@ -860,6 +863,7 @@ export function harness(opts: {
     claudeModel: opts.claudeModel,
     defaultAgent: opts.defaultAgent,
     profiles: opts.profiles,
+    backends: opts.backends,
     agents: opts.opencodeAgent ? { opencode: opts.opencodeAgent } : undefined,
   })
   return { router, chat, store, platform, agent, clock, audit, logger }

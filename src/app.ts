@@ -20,6 +20,7 @@ import { checkTelegramPrivacy, telegramFor } from './adapters/chat/telegram-doct
 import { QueuedChat } from './adapters/chat/queued.ts'
 import { OutboundQueues } from './brain/outbound-queue.ts'
 import { resolveProfiles } from './brain/profiles.ts'
+import { Backends, nodeSpawn } from './router/backends.ts'
 import { createPlatform } from './adapters/platform/index.ts'
 import type { Clock } from './ports.ts'
 import { AddonBridge } from './router/addon-bridge.ts'
@@ -194,6 +195,24 @@ export async function buildRouter(cfg: Config): Promise<Router> {
     opencodeBin: resolveOpencodeBin(process.env, home, existsSync),
     onDeliveryError: (key, reason) => void router.reportDeliveryError(key, reason).catch(() => {}),
   })
+  const profiles = resolveProfiles(tg)
+  const platform = createPlatform(tg)
+  // The backend registry (stage 4b): the profiles' backends, started and stopped by the router, with real I/O.
+  const backends = new Backends({
+    backends: profiles.backends,
+    stateDir: STATE_DIR,
+    resourceMode: () => platform.resourceMode(),
+    fetch,
+    spawn: nodeSpawn,
+    kill: (pid, sig) => {
+      process.kill(pid, sig)
+    },
+    now: () => Date.now(),
+    setTimer: (cb, ms) => setTimeout(cb, ms),
+    clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+    log,
+  })
+  await backends.restore().catch((e: unknown) => log(`backend restore failed: ${e instanceof Error ? e.message : String(e)}`))
   const router = new Router({
     // Before pairing nobody matches '' (see brain/approvals.ts isOwnerUser).
     ownerId: ownerUserId === null ? ('' as UserId) : dcCfg ? dcUser(ownerUserId) : tgUserOf(ownerUserId),
@@ -206,7 +225,7 @@ export async function buildRouter(cfg: Config): Promise<Router> {
     socketPath: SOCKET_PATH,
     chat,
     store,
-    platform: createPlatform(tg),
+    platform,
     agent: new ClaudeCodeBackend(home),
     agents: { opencode },
     ml: new Stt(),
@@ -252,7 +271,8 @@ export async function buildRouter(cfg: Config): Promise<Router> {
     askDelay: tg.askDelay,
     claudeModel: tg.claudeModel,
     defaultAgent: tg.defaultAgent,
-    profiles: resolveProfiles(tg),
+    profiles,
+    backends,
     // The gate before the router starts anything by itself. The router passes { retry: true }: a quota still unknown after
     // the retries lets the start go on (warned), so a failed read at startup does not drop the owner's message.
     quotaRefusal: (opts) => bridge.quotaRefusal(opts),

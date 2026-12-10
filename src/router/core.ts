@@ -40,6 +40,7 @@ import type { E2e } from './e2e.ts'
 import { Holds } from './gate.ts'
 import { ButtonTokens } from '../addons-host/tokens.ts'
 import type { IdleWarning } from './shared.ts'
+import type { Backends } from './backends.ts'
 
 // Everything the router reaches outside itself. src/app.ts builds the real adapters and passes them in.
 export type RouterDeps = {
@@ -109,6 +110,8 @@ export type RouterDeps = {
   maxSpawnedSessions?: number
   // The resolved profiles (config, see brain/profiles.ts). Absent: the built-in claude and opencode profiles from claudeModel.
   profiles?: ResolvedProfiles
+  // The backend registry (router/backends.ts). Absent: a profile with a backend is refused as not available here.
+  backends?: Backends
 }
 
 export class Router {
@@ -150,6 +153,8 @@ export class Router {
   readonly defaultAgent: AgentKind
   // The profiles a start can run (see RouterDeps.profiles). defaultName is the profile a start uses when none is named.
   readonly profiles: ResolvedProfiles
+  // The backend registry (see RouterDeps.backends). Undefined: profiles with a backend are refused.
+  readonly backendPool: Backends | undefined
   // Asked before an auto-start (see RouterDeps.quotaRefusal). Public so the handlers and tests can call it.
   quotaRefusal: (opts?: { retry?: boolean }) => Promise<string | null> = async () => 'the quota is not known'
   // Stops a tmux session (see RouterDeps.stopSession). Public so tests can replace it.
@@ -277,6 +282,7 @@ export class Router {
     this.defaultAgent = deps.defaultAgent ?? 'claude'
     // The config profile set has no pi default (defaultAgent 'pi' is not a profile in the built-in set): claude then.
     this.profiles = deps.profiles ?? resolveProfiles({ claudeModel: deps.claudeModel ?? null, opencodeModel: null, defaultAgent: this.defaultAgent === 'pi' ? 'claude' : this.defaultAgent })
+    this.backendPool = deps.backends
     if (deps.quotaRefusal) this.quotaRefusal = deps.quotaRefusal
     if (deps.stopSession) this.stopSession = deps.stopSession
     this.idleCloseMinutes = deps.idleCloseMinutes ?? 60

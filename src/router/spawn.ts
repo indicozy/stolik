@@ -20,6 +20,7 @@ import { inboundTarget } from './topics.ts'
 import { SPAWN_TIMEOUT_MS, type Prepared, type SpawnQueue } from './shared.ts'
 import { hasDeliverableBody, type Session } from './state.ts'
 import type { Router } from './core.ts'
+import type { AcquireResult } from './backends.ts'
 
 // A retired token is kept this long after its start was stopped.
 export const RETIRED_TOKEN_MS = 60 * 60 * 1000
@@ -143,6 +144,9 @@ export async function spawnFor(
   const q: SpawnQueue = { project, real, agent: profile.engine, tmuxName: '', items: [{ m, content, prepared }], timer: null, token, panePid: null, spec, profile: profile.name }
   router.spawns.set(real, q)
   options.onQueued?.(q)
+  if (profile.backend) {
+    if (!(await admitBackend(router, profile.backend, q, m))) return null
+  }
   let tmuxName: string
   try {
     tmuxName = await router.agentOf(q.agent).startSession(spec)
@@ -163,6 +167,41 @@ export async function spawnFor(
     await sayStatus(router, startingText(tmuxName, project, model, spec.profile), m.messageId, inboundTarget(router, m))
   }
   return tmuxName
+}
+
+// Takes the backend slot of a start (its spawn token) before the session starts. A refusal drops the queue, says why and
+// points at the default profile. A backend that is down is announced first.
+async function admitBackend(router: Router, backend: string, q: SpawnQueue, m: Inbound): Promise<boolean> {
+  const to = inboundTarget(router, m)
+  let result: AcquireResult
+  if (router.backendPool === undefined) {
+    result = { ok: false, reason: `${backend} is not available here.` }
+  } else {
+    if (router.backendPool.status(backend).up !== true) await sayStatus(router, `Starting ${backend}…`, m.messageId, to)
+    result = await router.backendPool.acquire(backend, q.token).catch((e: unknown): AcquireResult => ({ ok: false, reason: errMsg(e) }))
+  }
+  if (result.ok) return true
+  if (router.spawns.get(q.real) === q) router.spawns.delete(q.real)
+  const extra = q.items.length - 1
+  const lost = extra === 0 ? '' : extra === 1 ? ' A queued message wasn\'t delivered.' : ` ${extra} queued messages weren't delivered.`
+  const def = router.profiles.defaultName
+  const hint = def === q.profile ? '' : `\nSend /new @${def} to use ${def} instead.`
+  await say(router, `${result.reason}${lost}${hint}`, m.messageId, to)
+  return false
+}
+
+// Gives back the backend slot a queued start holds. Idempotent (Backends.release).
+function releaseQueueBackend(router: Router, q: SpawnQueue): void {
+  const backend = router.profiles.profiles.get(q.profile)?.backend
+  if (backend) router.backendPool?.release(backend, q.token)
+}
+
+// Gives back the backend slot of a session that is gone (called where the registry drops it). Idempotent.
+export function releaseSessionBackend(router: Router, s: Session): void {
+  if (s.backendKey === undefined) return
+  const backend = router.profiles.profiles.get(s.profile)?.backend
+  if (backend) router.backendPool?.release(backend, s.backendKey)
+  s.backendKey = undefined
 }
 
 // Watches a router-started session until it registers. If its tmux session disappears first, the start has failed.
@@ -190,6 +229,7 @@ async function failSpawn(
 ): Promise<void> {
   if (router.spawns.get(real) !== q) return
   router.spawns.delete(real)
+  releaseQueueBackend(router, q)
   if (q.timer !== null) router.clock.clearTimer(q.timer)
   if (q.resumeOf !== undefined) router.resumingIds.delete(q.resumeOf)
   if (q.tmuxName !== '') {
@@ -230,6 +270,7 @@ export async function flushSpawn(router: Router, s: Session, q: SpawnQueue): Pro
   if (q.resumeOf !== undefined) router.resumingIds.delete(q.resumeOf)
   s.spawned = true
   s.profile = q.profile
+  s.backendKey = q.token
   if (q.tmuxName) router.tmuxBySession.set(s.key, q.tmuxName)
   for (const it of q.items) {
     if (!hasDeliverableBody(it)) continue
