@@ -6,12 +6,13 @@
 // New…, quick, read, web. Forwarded messages skip (1) to (3) and get the buttons. Config routerAutoStart "off" skips
 // (2) and (3). quick, read and web are handed to the modes addon through its prefix dispatch (addons.general); with no
 // addon they say which addon would answer it (or "not installed"). New… opens the folder picker. Also the prefix
-// "new <project>:" (startNewFromPrefix) and "oc <project>:" (startOpencodeFromPrefix). Every decision is audited as a
+// "new <project>:" (startNewFromPrefix) and a profile word such as "oc <project>:" (startProfileFromPrefix). Every decision is audited as a
 // `route` event.
 import { basename, join } from 'node:path'
 import type { ButtonPress, Inbound } from '../../brain/chat-types.ts'
 import type { MessageId } from '../../brain/chat-types.ts'
 import { autoStartAllowed, folderPage, lastActivity, orderFolders, plainTarget } from '../../brain/route.ts'
+import { profileByWord } from '../../brain/profiles.ts'
 import { nameHit, quoteData } from '../../brain/route-match.ts'
 import type { AgentKind, RoutePayload } from '../../ports.ts'
 import { startableDirs, prepare, send, deliverable } from '../deliver.ts'
@@ -240,7 +241,7 @@ async function startRouted(router: Router, dir: string, m: Inbound, prepared: Pr
   const profileName = autoStartProfile(router)
   const profile = router.profiles.profiles.get(profileName)
   const model = profile && profile.engine === 'claude' ? startingProfile(router, profile).model : null
-  const text = startingText(tmuxNameFor(project), project, model)
+  const text = startingText(tmuxNameFor(project), project, model, profile ?? null)
   const id = newRouteId()
   router.lastAutoStartAt = router.clock.now()
   const messageId = await router.chat
@@ -259,7 +260,7 @@ async function startRouted(router: Router, dir: string, m: Inbound, prepared: Pr
   if (tmuxName !== null && p) p.tmuxName = tmuxName
   // The name was taken (a -2 suffix), so the start message names the instance that really runs. Its buttons stay.
   if (tmuxName !== null && p && tmuxName !== tmuxNameFor(project)) {
-    p.text = startingText(tmuxName, project, model)
+    p.text = startingText(tmuxName, project, model, profile ?? null)
     await router.chat.editRows(p.messageId, p.text, wrongOneRows(id)).catch(() => {})
   }
 }
@@ -316,6 +317,9 @@ export async function askWhich(router: Router, sessions: Session[], m: Inbound, 
 // `new <project>:` (or `new:` alone). A named project goes straight to [Read-only] [Full]; no name opens the folder picker.
 // The text after the prefix is the new session's first message.
 export async function startNewFromPrefix(router: Router, name: string | undefined, body: string, m: Inbound, prepared?: Prepared): Promise<void> {
+  // "new <project> @profile:" starts that folder with the named profile, at once (no buttons).
+  const mention = name === undefined ? null : /^(.*?)\s+@([^\s@]+)$/.exec(name)
+  if (mention) return startProfileFromPrefix(router, mention[2], mention[1], body, m, prepared)
   const ready: Prepared | null = prepared ? { body, meta: prepared.meta } : await prepare(router, m, body)
   if (!ready) return
   const target = inboundTarget(router, m)
@@ -330,17 +334,22 @@ export async function startNewFromPrefix(router: Router, name: string | undefine
   return askLaunch(router, m, ready, r.dir)
 }
 
-// `oc <name>:` (or `new oc <name>:`): a new opencode session in the named trusted folder, in full, at once (no question),
-// with the text as its first message. Plan mode is in the new-prefix question's opencode plan button.
-export async function startOpencodeFromPrefix(router: Router, name: string, body: string, m: Inbound, prepared?: Prepared): Promise<void> {
+// `<word> <name>:` for a profile word (`oc <name>:` is the word "opencode"; `new oc <name>:` too): a new session of that
+// profile in the named trusted folder, in full, at once (no question), with the text as its first message. Plan mode is in
+// the new-prefix question's opencode plan button.
+export async function startProfileFromPrefix(router: Router, word: string, name: string, body: string, m: Inbound, prepared?: Prepared): Promise<void> {
   const target = inboundTarget(router, m)
-  if (!router.hasAgent('opencode')) return say(router, OC_UNAVAILABLE_TEXT, m.messageId, target)
+  const profile = profileByWord(router.profiles, word)
+  if (!profile) return say(router, `No profile named ${word}. /profiles lists them.`, m.messageId, target)
+  if (!router.hasAgent(profile.engine)) {
+    return say(router, profile.engine === 'opencode' ? OC_UNAVAILABLE_TEXT : `${profile.engine} is not available here.`, m.messageId, target)
+  }
   const ready: Prepared | null = prepared ? { body, meta: prepared.meta } : await prepare(router, m, body)
   if (!ready) return
   const r = resolveProject(name, startableDirs(router))
   if (r.status === 'none') return say(router, `No trusted folder named "${name}". See /list for the folders.`, m.messageId, target)
   if (r.status === 'ambiguous') return say(router, r.error, m.messageId, target)
-  await spawnFor(router, basename(r.dir), r.dir, m, ready.body, ready, { profile: 'opencode' })
+  await spawnFor(router, basename(r.dir), r.dir, m, ready.body, ready, { profile: profile.name })
 }
 
 // The folder picker (page 0), as a new message replying to `m`.
@@ -597,7 +606,7 @@ export async function startFolder(router: Router, id: string, p: RoutePending, i
   router.routePending.delete(id)
   const project = basename(dir)
   void router.chat.editRows(p.messageId, `→ starting ${project} (${readOnly ? 'read-only' : 'full'})`, []).catch(() => {})
-  await spawnFor(router, project, dir, p.m, p.prepared.body, p.prepared, { profile: 'claude', readOnly })
+  await spawnFor(router, project, dir, p.m, p.prepared.body, p.prepared, { readOnly })
   return answer()
 }
 

@@ -549,6 +549,7 @@ export function helpText(w: Words): string {
     `${s}close: close a session (in its ${w.thread}, as a swipe-reply, or ${s}close <name>); ${s}resume brings it back`,
     `${s}usage: mode runs and cost today and this week, with the quota pace`,
     `${s}model [name|default]: the model new sessions start with (running ones keep theirs)`,
+    `${s}profiles: the profiles a start can use (name, engine, model, backend, aliases)`,
     `${s}digest [date] — summary (if the digest addon is on)`,
     `${s}addons: list, enable or disable addons`,
     `${s}away: send everything here`,

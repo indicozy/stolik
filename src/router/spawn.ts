@@ -10,6 +10,7 @@ import { basename } from 'node:path'
 import type { Inbound } from '../brain/chat-types.ts'
 import type { AgentKind, StartSpec } from '../ports.ts'
 import type { ResolvedProfile } from '../brain/profiles.ts'
+import { unavailableLine } from '../brain/capabilities.ts'
 import { isResumeId, type ResumeItem } from '../brain/resume.ts'
 import { deliver, send } from './deliver.ts'
 import { errMsg } from './log.ts'
@@ -47,8 +48,12 @@ export function startingProfile(router: Router, profile: ResolvedProfile): Resol
 }
 
 // The announcement of a new session. It is always a new message (never an edit), so each start names its own instance.
-export function startingText(tmuxName: string, project: string, model: string | null): string {
-  return `🆕 Starting new instance ${tmuxName} (${project}${model ? `, model ${model}` : ''})…`
+// It names the profile unless it is the implicit claude profile (the usual start), and lists the features the engine lacks.
+export function startingText(tmuxName: string, project: string, model: string | null, profile: ResolvedProfile | null = null): string {
+  const named = profile && !(profile.implicit && profile.engine === 'claude') ? `, profile ${profile.name}` : ''
+  const head = `🆕 Starting new instance ${tmuxName} (${project}${model ? `, model ${model}` : ''}${named})…`
+  const gaps = profile ? unavailableLine(profile.engine) : null
+  return gaps ? `${head}\n${gaps}` : head
 }
 
 // What a register belongs to: a queue it takes (`queue`), or a start that was stopped (`late`, counted as spawned).
@@ -155,7 +160,7 @@ export async function spawnFor(
   watchStart(router, real, q)
   if (options.announce !== false) {
     const model = q.agent === 'claude' ? spec.profile.model : null
-    await sayStatus(router, startingText(tmuxName, project, model), m.messageId, inboundTarget(router, m))
+    await sayStatus(router, startingText(tmuxName, project, model, spec.profile), m.messageId, inboundTarget(router, m))
   }
   return tmuxName
 }

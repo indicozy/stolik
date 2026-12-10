@@ -24,12 +24,13 @@ import { quotaBlock, routeByContent } from './route.ts'
 import { debugCommand, traceCommand } from './debug.ts'
 import { setLocked } from './socket.ts'
 import { parseGeneral, type Prefix } from '../../brain/prefixes.ts'
+import { profileByWord, profilesText } from '../../brain/profiles.ts'
 import { newChatLine } from '../../brain/chatlog.ts'
 import { say, sayStatus } from '../send.ts'
 import { muteOf, setMute } from '../mute.ts'
 import { voiceRawTranscript } from '../voice.ts'
 import { LOCK_TEXT, type Prepared, type SpawnQueue } from '../shared.ts'
-import { effectiveModel, spawnFor, type SpawnOptions } from '../spawn.ts'
+import { effectiveModel, spawnFor, type SpawnOptions, type StartChoice } from '../spawn.ts'
 import { MODEL_RE } from '../../config.ts'
 import { helpText, INBOUND_RATE_LIMIT, formatList, permissionRefusal, permissionVerdict, resolveMsgRef, resolveProject, chunkText, textLimit, routeInbound, isCommandText, isOwnerUser, liveSummary, type ReplyRef } from '../state.ts'
 import { currentTrace, isTraceCommand } from '../../brain/observe.ts'
@@ -198,7 +199,7 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
     case 'session':
       return deliver(router, route.session, m, route.content, prepared)
     case 'spawn':
-      await spawnFor(router, route.project, route.dir, m, route.content, prepared, { profile: 'claude' })
+      await spawnFor(router, route.project, route.dir, m, route.content, prepared)
       return
     case 'general':
       return routeByContent(router, route.candidates, m, route.content, prepared)
@@ -210,18 +211,24 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
 // cleaned text starts with the same prefix kind, its remainder is the body; otherwise the cleaned text is the body. With no
 // raw transcript (not echoed), a voice message has no prefix. Null when there is no prefix.
 export function generalPrefix(router: Router, m: Inbound, prepared: Prepared | undefined): { prefix: Prefix; prepared?: Prepared } | null {
+  const aliases = profileAliases(router)
   if (!prepared || m.kind !== 'voice') {
-    const prefix = parseGeneral(prepared ? prepared.body : m.text)
+    const prefix = parseGeneral(prepared ? prepared.body : m.text, aliases)
     return prefix === null ? null : { prefix, prepared }
   }
   const raw = voiceRawTranscript(router, m.messageId)
   if (raw === null) return null
-  const header = parseGeneral(raw)
+  const header = parseGeneral(raw, aliases)
   if (header === null) return null
   const clean = prepared.body
-  const cleaned = parseGeneral(clean)
+  const cleaned = parseGeneral(clean, aliases)
   const body = cleaned !== null && cleaned.kind === header.kind ? cleaned.body : clean
   return { prefix: { ...header, body }, prepared: { body, meta: prepared.meta } }
+}
+
+// Every profile alias (lower case), so that "qw stolik: hi" is a prefix like "new stolik: hi".
+function profileAliases(router: Router): string[] {
+  return [...router.profiles.profiles.values()].flatMap((p) => p.aliases)
 }
 
 export const NO_FOLDER_TOPIC_TEXT = 'This topic has no folder. Start a session in General with "new <project>:".'
@@ -241,7 +248,7 @@ async function routeToTopic(router: Router, m: Inbound, threadId: ThreadId, prep
   const next = m.replyToId === null ? router.topicNext.get(threadId) : undefined
   if (next !== undefined) {
     if (router.spawns.get(next.real) === next.q) {
-      await spawnFor(router, basename(next.real), next.real, m, m.text, prepared, { profile: 'claude' })
+      await spawnFor(router, basename(next.real), next.real, m, m.text, prepared)
       return
     }
     router.topicNext.delete(threadId)
@@ -268,29 +275,38 @@ async function routeToTopic(router: Router, m: Inbound, threadId: ThreadId, prep
   return deliver(router, s, m, m.text, prepared)
 }
 
-// `/new [text]` in a folder topic: a new Claude session in that folder. The text after it is the session's first message;
+// `/new [@profile] [text]` in a folder topic: a new session in that folder, with the default profile unless `@name` names
+// another one. The text after it is the session's first message;
 // with no text the session starts empty (spawnFor skips an empty first message), and the topic's next plain message goes
 // to it (topicNext). Every /new drops an earlier entry of the topic; a bare one sets the entry when its queue is made, and
 // drops it again if the start then fails.
-async function startInTopic(router: Router, m: Inbound, threadId: ThreadId, body: string): Promise<void> {
+async function startInTopic(router: Router, m: Inbound, threadId: ThreadId, text: string): Promise<void> {
   const rec = topicForThread(router, threadId)
   if (!rec || rec.cwd === null) return say(router, NO_FOLDER_TOPIC_TEXT, m.messageId, inboundTarget(router, m))
+  const mention = /^@([^\s@]+)(?:\s+([\s\S]*))?$/.exec(text)
+  const body = mention ? (mention[2] ?? '') : text
+  let start: StartChoice = {}
+  if (mention) {
+    const profile = profileByWord(router.profiles, mention[1])
+    if (!profile) return say(router, `No profile named ${mention[1]}. /profiles lists them.`, m.messageId, inboundTarget(router, m))
+    start = { profile: profile.name }
+  }
   router.topicNext.delete(threadId)
   const queued: { q?: SpawnQueue } = {}
   const onQueued = body === '' ? (q: SpawnQueue) => { queued.q = q; router.topicNext.set(threadId, { real: q.real, q }) } : undefined
-  const tmuxName = await spawnInTopic(router, rec.cwd, m, body, undefined, { onQueued })
+  const tmuxName = await spawnInTopic(router, rec.cwd, m, body, undefined, { onQueued }, start)
   if (tmuxName === null && queued.q !== undefined && router.topicNext.get(threadId)?.q === queued.q) router.topicNext.delete(threadId)
 }
 
 // A new session in a topic's folder, its first message `body` (with the prepared content of a routed message, if any).
 // Returns the tmux session name of the start, or null when none was started.
-async function spawnInTopic(router: Router, cwd: string, m: Inbound, body: string, prepared?: Prepared, options: SpawnOptions = {}): Promise<string | null> {
+async function spawnInTopic(router: Router, cwd: string, m: Inbound, body: string, prepared?: Prepared, options: SpawnOptions = {}, start: StartChoice = {}): Promise<string | null> {
   const real = router.platform.realpath(cwd)
   if (real === null || !router.platform.isDirectory(real)) {
     await say(router, `Can't start a session here: the folder ${cwd} no longer exists.`, m.messageId, inboundTarget(router, m))
     return null
   }
-  return spawnFor(router, basename(real), real, m, body, prepared, { profile: 'claude' }, options)
+  return spawnFor(router, basename(real), real, m, body, prepared, start, options)
 }
 
 export async function runCommand(router: Router, cmd: string, m: Inbound, now: number, arg = ''): Promise<void> {
@@ -306,6 +322,8 @@ export async function runCommand(router: Router, cmd: string, m: Inbound, now: n
     case 'help':
     case 'start':
       return say(router, helpText(words(router.chat.capabilities)), m.messageId)
+    case 'profiles':
+      return say(router, profilesText(router.profiles), m.messageId)
     case 'away':
       router.platform.setAway()
       router.audit.event({ event: 'away', source: 'telegram' })

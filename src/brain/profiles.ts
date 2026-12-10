@@ -132,3 +132,16 @@ export function resolveProfiles(cfg: ConfigInput): ResolvedProfiles {
 
   return { profiles, backends, defaultName }
 }
+
+// The /profiles reply: one line per profile, the default marked. Pure text, no I/O.
+export function profilesText(resolved: ResolvedProfiles): string {
+  return [...resolved.profiles.values()]
+    .map((p) => {
+      const isDefault = p.name === resolved.defaultName ? ' (default)' : ''
+      const model = p.model ? `model ${p.model}` : 'engine default'
+      const backend = p.backend ? `, backend ${p.backend}` : ''
+      const aliases = p.aliases.length > 0 ? `, aliases ${p.aliases.join(', ')}` : ''
+      return `${p.name}${isDefault}: ${p.engine}, ${model}${backend}${aliases}`
+    })
+    .join('\n')
+}
