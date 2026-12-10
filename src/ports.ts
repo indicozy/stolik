@@ -21,6 +21,9 @@ import type { ResolvedProfile } from './brain/profiles.ts'
 // The kind of agent a session runs: Claude Code, or opencode. Routing by kind is in the later opencode tasks.
 export type AgentKind = 'claude' | 'opencode' | 'pi'
 
+// A session that died without a stop: what a resume needs (profile by name, state id, state file path).
+export type CrashedSession = { project: string; dir: string; profile: string; stateId: string; path: string }
+
 // What a start runs: the project and its folder, the resolved profile (engine, effective model, env), whether the session
 // is read-only (plan mode), the id of an earlier session to resume, and the token the session echoes when it registers.
 export type StartSpec = {
@@ -120,6 +123,10 @@ export interface AgentBackend {
   liveSessionIds(): Map<string, number>
   // Ended and live transcripts the backend can resume, newest first (raw, before the brain's pure list logic).
   listTranscripts(): Promise<TranscriptMeta[]>
+  // State ids (resume keys) of the sessions this backend runs now and that are not closing. Optional: only pi has them.
+  liveStateIds?(): Set<string>
+  // The session under a key when its process died without a stop (not closing), or null. Pure: it does not forget the session.
+  crashed?(key: SessionKey): CrashedSession | null
   // Whether the agent trusts a folder (so a session may start there without the trust dialog).
   isTrusted(realFolder: string): boolean
   // Folders the agent trusts, absolute paths.

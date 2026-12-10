@@ -7,11 +7,11 @@
 // so a register that still arrives is counted as router-started.
 import { randomBytes } from 'node:crypto'
 import { basename } from 'node:path'
-import type { Inbound } from '../brain/chat-types.ts'
+import type { Inbound, MessageId, SendTarget } from '../brain/chat-types.ts'
 import type { AgentKind, StartSpec } from '../ports.ts'
 import type { ResolvedProfile } from '../brain/profiles.ts'
 import { unavailableLine } from '../brain/capabilities.ts'
-import { isResumeId, type ResumeItem } from '../brain/resume.ts'
+import { isResumeId, PI_STATE_ID_RE, type ResumeItem } from '../brain/resume.ts'
 import { deliver, send } from './deliver.ts'
 import { errMsg } from './log.ts'
 import { warnOrLog } from '../brain/observe.ts'
@@ -145,7 +145,7 @@ export async function spawnFor(
   router.spawns.set(real, q)
   options.onQueued?.(q)
   if (profile.backend) {
-    if (!(await admitBackend(router, profile.backend, q, m))) return null
+    if (!(await admitBackend(router, profile.backend, q, m.messageId, inboundTarget(router, m)))) return null
   }
   let tmuxName: string
   try {
@@ -171,22 +171,21 @@ export async function spawnFor(
 
 // Takes the backend slot of a start (its spawn token) before the session starts. A refusal drops the queue, says why and
 // points at the default profile. A backend that is down is announced first.
-async function admitBackend(router: Router, backend: string, q: SpawnQueue, m: Inbound): Promise<boolean> {
-  const to = inboundTarget(router, m)
+async function admitBackend(router: Router, backend: string, q: SpawnQueue, replyTo: MessageId | undefined, to: SendTarget): Promise<boolean> {
   let result: AcquireResult
   if (router.backendPool === undefined) {
     result = { ok: false, reason: `${backend} is not available here.` }
   } else {
-    if (router.backendPool.status(backend).up !== true) await sayStatus(router, `Starting ${backend}…`, m.messageId, to)
+    if (router.backendPool.status(backend).up !== true) await sayStatus(router, `Starting ${backend}…`, replyTo, to)
     result = await router.backendPool.acquire(backend, q.token).catch((e: unknown): AcquireResult => ({ ok: false, reason: errMsg(e) }))
   }
   if (result.ok) return true
   if (router.spawns.get(q.real) === q) router.spawns.delete(q.real)
-  const extra = q.items.length - 1
+  const extra = Math.max(0, q.items.length - 1)
   const lost = extra === 0 ? '' : extra === 1 ? ' A queued message wasn\'t delivered.' : ` ${extra} queued messages weren't delivered.`
   const def = router.profiles.defaultName
   const hint = def === q.profile ? '' : `\nSend /new @${def} to use ${def} instead.`
-  await say(router, `${result.reason}${lost}${hint}`, m.messageId, to)
+  await say(router, `${result.reason}${lost}${hint}`, replyTo, to)
   return false
 }
 
@@ -288,13 +287,18 @@ export async function spawnTimeout(router: Router, real: string, armed: SpawnQue
   await failSpawn(router, real, q, `it didn't connect within ${SPAWN_TIMEOUT_MS / 1000} s`, pane, q.project, ' Its tmux session was stopped.')
 }
 
-// Starts `claude --resume <id>` in tmux, after the same checks /to makes (folder, trust, spawn cap). The session
-// is then watched for the development-channels dialog, like a new spawn.
+// Starts `claude --resume <id>` (or, for a pi state, a pi host on that state) in tmux, after the same checks /to makes
+// (folder, trust, spawn cap, backend). The session is then watched for the development-channels dialog, like a new spawn.
+// A Claude resume keeps its profile ('claude'); a pi resume uses the profile it ran under, else the first pi profile.
 export async function resumeEnded(router: Router, it: ResumeItem): Promise<void> {
   const title = it.title
-  if (!isResumeId(it.id)) return say(router, `Can't resume ${title}: its session id is not valid.`)
+  const engine: AgentKind = it.engine ?? 'claude'
+  if (engine === 'claude' && !isResumeId(it.id)) return say(router, `Can't resume ${title}: its session id is not valid.`)
+  if (engine === 'pi' && !PI_STATE_ID_RE.test(it.id)) return say(router, `Can't resume ${title}: its state id is not valid.`)
   if (router.resumingIds.has(it.id)) return say(router, `${title} is already being resumed.`)
-  if (router.platform.fileInfo(it.path) === null) return say(router, `Can't resume ${title}: its transcript is gone.`)
+  if (router.platform.fileInfo(it.path) === null) {
+    return say(router, engine === 'pi' ? `Can't resume ${title}: its state is gone.` : `Can't resume ${title}: its transcript is gone.`)
+  }
   const real = router.platform.realpath(it.cwd)
   if (real === null || !router.platform.isDirectory(real)) return say(router, `Can't resume ${title}: its folder ${it.cwd} no longer exists.`)
   const folder = basename(real)
@@ -305,23 +309,37 @@ export async function resumeEnded(router: Router, it: ResumeItem): Promise<void>
   if (runningSpawns(router) >= router.maxSpawnedSessions) {
     return say(router, `Not resuming ${title}: ${router.maxSpawnedSessions} router-started sessions are already running.`)
   }
+  // The profile: Claude always uses 'claude'; pi uses the profile the state ran under when it is a pi one, else the first pi profile.
+  let profile: ResolvedProfile | undefined
+  if (engine === 'claude') {
+    profile = router.profiles.profiles.get('claude')
+  } else {
+    const named = it.profile !== undefined ? router.profiles.profiles.get(it.profile) : undefined
+    profile = named?.engine === 'pi' ? named : [...router.profiles.profiles.values()].find((p) => p.engine === 'pi')
+  }
+  if (!profile) return say(router, `Can't resume ${title}: there is no ${engine} profile.`)
+  if (engine !== 'claude' && !router.hasAgent(engine)) return say(router, `Can't resume ${title}: the ${engine} engine is not available yet.`)
   // The transcript id and the queue entry are reserved before the start (no await in between), as spawnFor does. Both
-  // are released when the session registers or the start fails (failSpawn, flushSpawn).
-  const profile = router.profiles.profiles.get('claude')
-  if (!profile) return say(router, `Can't resume ${title}: there is no claude profile.`)
+  // are released when the session registers or the start fails (failSpawn, flushSpawn, admitBackend).
   router.resumingIds.add(it.id)
   const token = newSpawnToken()
   const spec: StartSpec = { project: folder, dir: real, profile, readOnly: false, resumeId: it.id, spawnToken: token }
-  const q: SpawnQueue = { project: folder, real, agent: 'claude', tmuxName: '', items: [], timer: null, resumeOf: it.id, token, panePid: null, spec, profile: 'claude' }
+  const q: SpawnQueue = { project: folder, real, agent: engine, tmuxName: '', items: [], timer: null, resumeOf: it.id, token, panePid: null, spec, profile: profile.name }
   router.spawns.set(real, q)
+  if (profile.backend) {
+    if (!(await admitBackend(router, profile.backend, q, undefined, {}))) {
+      router.resumingIds.delete(it.id)
+      return
+    }
+  }
   let tmuxName: string
   try {
-    tmuxName = await router.agentOf('claude').startSession(spec)
+    tmuxName = await router.agentOf(engine).startSession(spec)
   } catch (e) {
     return failSpawn(router, real, q, errMsg(e), [], title)
   }
   q.tmuxName = tmuxName
-  q.panePid = await router.agentOf('claude').panePid(tmuxName).catch(() => null)
+  q.panePid = await router.agentOf(engine).panePid(tmuxName).catch(() => null)
   if (router.spawns.get(real) === q) {
     q.timer = router.clock.setTimer(() => void spawnTimeout(router, real, q), SPAWN_TIMEOUT_MS)
   }

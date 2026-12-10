@@ -3,13 +3,13 @@
 // instructions and reports to the router socket with the spawn token this backend gives it. Chat messages go in as inbound
 // messages on that connection. Trust, transcripts and permissions stay with the Claude backend, so this one has none of them.
 // The session state is one SQLite file per session in <stateDir>/pi/. The host gets its whole spec in STOLIK_PI_SPEC (JSON).
-import { mkdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import { REPO_DIR } from '../../config.ts'
 import type { SessionKey } from '../../brain/sessions.ts'
 import type { TranscriptMeta } from '../../brain/resume.ts'
-import type { AgentBackend, AgentEvent, SocketConn, SocketHandler, StartSpec } from '../../ports.ts'
+import type { AgentBackend, AgentEvent, CrashedSession, SocketConn, SocketHandler, StartSpec } from '../../ports.ts'
 import { pidAlive, signal } from '../platform/process.ts'
 import { exactTarget, killTmuxSession, paneTail as tmuxPaneTail, paneTailLines, runTmux, startTmux, tmuxPanePid, type ServerLauncher, type StartupOutcome, type TmuxRun } from '../tmux.ts'
 import { skillBody } from './opencode.ts'
@@ -44,13 +44,24 @@ export type PiBackendOptions = {
 }
 
 // One pi session: its tmux name, its spawn token, the host pid once it registers, and the turn state its turns reported.
+// The state id is the resume key: the state file is <stateDir>/pi/<stateId>.sqlite, and a sidecar <stateId>.json keeps the
+// project, folder and profile name a resume needs (the file name alone does not say them).
 type PiSession = {
   name: string
   token: string
   key: SessionKey | null
   pid: number | null
   activity: { busy: boolean; lastActiveAt: number } | null
+  project: string
+  dir: string
+  profile: string
+  stateId: string
+  // Set before a stop, so a stopped session is not taken for a crash.
+  closing: boolean
 }
+
+// A state id is a file name: letters, digits, dot, dash, underscore.
+const STATE_ID_RE = /^[A-Za-z0-9._-]+$/
 
 // A wait that does not keep the process alive on its own (the router has its own handles).
 function sleep(ms: number): Promise<void> {
@@ -194,12 +205,18 @@ export class PiBackend implements AgentBackend {
     const token = spec.spawnToken
     const stateDir = join(this.stateDir, 'pi')
     mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+    const stateId = spec.resumeId ?? `${spec.project}-${token.slice(0, 8)}`
+    if (!STATE_ID_RE.test(stateId)) throw new Error('pi state id is not a file name')
+    const stateFile = join(stateDir, `${stateId}.sqlite`)
+    if (spec.resumeId !== undefined && !existsSync(stateFile)) throw new Error(`no pi state for ${stateId}`)
+    writeFileSync(join(stateDir, `${stateId}.json`), JSON.stringify({ project: spec.project, dir: spec.dir, profile: spec.profile.name }), { mode: 0o600 })
     const pi = spec.profile.pi
     const piSpec = {
       cwd: spec.dir,
-      stateFile: join(stateDir, `${spec.project}-${token.slice(0, 8)}.sqlite`),
+      stateFile,
       model: spec.profile.model,
       readOnly: spec.readOnly,
+      resume: spec.resumeId !== undefined,
       pi: { baseUrl: pi.baseUrl, contextWindow: pi.contextWindow, maxTokens: pi.maxTokens, apiKeyEnv: pi.apiKeyEnv },
       instructions: skillBody(readFileSync(SKILL_PATH, 'utf8')),
     }
@@ -209,7 +226,7 @@ export class PiBackend implements AgentBackend {
       command: [process.execPath, PI_HOST_PATH],
       env: [`STOLIK_PI_SPEC=${JSON.stringify(piSpec)}`],
     })
-    this.records.set(token, { name, token, key: null, pid: null, activity: null })
+    this.records.set(token, { name, token, key: null, pid: null, activity: null, project: spec.project, dir: spec.dir, profile: spec.profile.name, stateId, closing: false })
     return name
   }
 
@@ -223,6 +240,7 @@ export class PiBackend implements AgentBackend {
   async killSession(name: string): Promise<void> {
     const rec = this.find(name)
     const pid = rec?.pid ?? null
+    if (rec) rec.closing = true
     if (pid !== null && this.alive(pid)) {
       this.signal(pid, 'SIGTERM')
       const deadline = this.now() + this.stopWaitMs
@@ -230,6 +248,20 @@ export class PiBackend implements AgentBackend {
     }
     await killTmuxSession(name, this.tmux)
     if (rec) this.forget(rec)
+  }
+
+  // The session under a key when it died without a stop: it is still recorded and not closing. Pure: nothing is forgotten.
+  crashed(key: SessionKey): CrashedSession | null {
+    const rec = this.bindings.get(key)
+    if (!rec || rec.closing) return null
+    return { project: rec.project, dir: rec.dir, profile: rec.profile, stateId: rec.stateId, path: join(this.stateDir, 'pi', `${rec.stateId}.sqlite`) }
+  }
+
+  // State ids of the bound sessions that are connected and not closing (the live ones for /resume).
+  liveStateIds(): Set<string> {
+    const ids = new Set<string>()
+    for (const [key, rec] of this.bindings) if (this.connections.has(key) && !rec.closing) ids.add(rec.stateId)
+    return ids
   }
 
   panePid(name: string): Promise<number | null> {
@@ -258,8 +290,28 @@ export class PiBackend implements AgentBackend {
     return new Map()
   }
 
+  // Every pi state file with its sidecar, newest first. A state without a sidecar is skipped.
   async listTranscripts(): Promise<TranscriptMeta[]> {
-    return []
+    const dir = join(this.stateDir, 'pi')
+    if (!existsSync(dir)) return []
+    const out: TranscriptMeta[] = []
+    for (const f of readdirSync(dir)) {
+      if (!f.endsWith('.sqlite')) continue
+      const id = f.slice(0, -'.sqlite'.length)
+      const sidecar = join(dir, `${id}.json`)
+      if (!STATE_ID_RE.test(id) || !existsSync(sidecar)) continue
+      let meta: { project?: unknown; dir?: unknown; profile?: unknown }
+      try {
+        meta = JSON.parse(readFileSync(sidecar, 'utf8'))
+      } catch {
+        continue
+      }
+      if (typeof meta.dir !== 'string' || typeof meta.project !== 'string') continue
+      const path = join(dir, f)
+      const profile = typeof meta.profile === 'string' ? meta.profile : undefined
+      out.push({ id, path, cwd: meta.dir, title: meta.project, mtime: statSync(path).mtimeMs, entrypoint: 'pi', profile })
+    }
+    return out.sort((a, b) => b.mtime - a.mtime)
   }
 
   isTrusted(): boolean {

@@ -27,6 +27,7 @@ import {
   type RouteCallback, type RouteMode, type Rows, type Session,
 } from '../state.ts'
 import type { Router } from '../core.ts'
+import { onCrashResume } from './resume.ts'
 
 export const OC_UNAVAILABLE_TEXT = 'opencode is not available here.'
 export const OC_USAGE = 'Usage: oc <name>: <text>. <name> is a trusted folder (see /list).'
@@ -403,6 +404,8 @@ export function expireRoute(router: Router, id: string, p: RoutePending): void {
 
 export async function onRouteCallback(router: Router, cb: ButtonPress, r: RouteCallback): Promise<void> {
   const answer: Answer = (t?: string) => router.chat.ackButton(cb.pressId, t).catch(() => {})
+  // A crash notice's [Resume] keeps its entry in the resume list, not in routePending.
+  if (r.kind === 'u') return onCrashResume(router, cb, r.pendingId)
   const p = router.routePending.get(r.pendingId)
   if (!p) return answer('expired, resend')
   if (router.routePending.isExpired(p, router.clock.now())) {

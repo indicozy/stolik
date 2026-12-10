@@ -16,6 +16,7 @@ import { onE2e } from './e2e.ts'
 import { closeSession } from '../close.ts'
 import { advance } from '../reactions.ts'
 import { announceTerminated, inTopic, onSessionRegistered, sendTarget } from '../topics.ts'
+import { notifyCrash } from './resume.ts'
 import { detachedSession, markNotification, markPrompt, markStop, notificationText, permissionPromptText, permissionRedacted, shouldDeliverReply, stopForwardText, SPAWN_FLUSH_DELAY_MS, validSessionId, type PermissionDetails, type Session } from '../state.ts'
 import type { RecentPerm } from '../shared.ts'
 import type { Router } from '../core.ts'
@@ -88,10 +89,13 @@ export function onSocketClose(router: Router, conn: SocketConn): void {
   const key = detachAny(router, conn)
   if (s && key !== null) s.connected = false
   // The sweep would find a dead session later; this check is for speed, and it only acts on a process that is gone.
-  if (s?.pendingTg) {
+  // A pi session has no pid to check here: its host is gone when it is not connected (a crash, see notifyCrash).
+  if (s && (s.pendingTg || s.agent === 'pi')) {
     router.clock.setTimer(() => {
-      if (s.pid === null || router.platform.pidAlive(s.pid) || router.agentFor(s.key).isConnected(s.key)) return
+      if (router.agentFor(s.key).isConnected(s.key)) return
+      if (s.pid === null ? s.agent !== 'pi' : router.platform.pidAlive(s.pid)) return
       announceTerminated(router, s)
+      notifyCrash(router, s)
     }, TERMINATED_CHECK_MS)
   }
 }

@@ -28,7 +28,7 @@ const raw = (over: Record<string, unknown> = {}) => JSON.stringify({ ...good, ..
 
 test('parsePiSpec accepts a complete spec and fills apiKeyEnv with null', () => {
   const s = parsePiSpec(raw())
-  assert.deepEqual(s, good)
+  assert.deepEqual(s, { ...good, resume: false })
   const s2 = parsePiSpec(JSON.stringify({ ...good, pi: { ...good.pi, apiKeyEnv: undefined } }))
   assert.equal(s2.pi.apiKeyEnv, null)
 })

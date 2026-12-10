@@ -8,6 +8,7 @@ import type { MessageId } from '../../brain/chat-types.ts'
 import { announceTerminated, inTopic, sendTarget } from '../topics.ts'
 import type { Session } from '../state.ts'
 import { releaseSessionBackend } from '../spawn.ts'
+import { notifyCrash } from './resume.ts'
 import { expireRoute } from './route.ts'
 import { errMsg } from '../log.ts'
 import { ASK_BACK_TEXT, lastMessageId, type PendingPerm, type PendingAsk } from '../shared.ts'
@@ -128,6 +129,7 @@ export function sweep(router: Router): void {
   for (const s of router.registry.sweep(now, alive)) {
     releaseSessionBackend(router, s)
     announceTerminated(router, s)
+    notifyCrash(router, s)
   }
   // After the registry sweep, so a session that just died is not warned or closed.
   sweepIdle(router, now)

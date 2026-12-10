@@ -14,6 +14,8 @@ export type PiSpec = {
   stateFile: string
   model: string
   readOnly: boolean
+  // True when the host reopens an existing state file to continue unfinished work (no new submit).
+  resume: boolean
   pi: { baseUrl: string; contextWindow: number; maxTokens: number; apiKeyEnv: string | null }
   instructions: string
 }
@@ -35,6 +37,7 @@ export function parsePiSpec(raw: string | undefined): PiSpec {
   if (typeof v.stateFile !== 'string' || !v.stateFile) fail('stateFile')
   if (typeof v.model !== 'string' || !v.model) fail('model')
   if (typeof v.readOnly !== 'boolean') fail('readOnly')
+  if (v.resume !== undefined && typeof v.resume !== 'boolean') fail('resume')
   if (typeof v.instructions !== 'string') fail('instructions')
   const p = v.pi
   if (!p || typeof p !== 'object') fail('pi')
@@ -47,6 +50,7 @@ export function parsePiSpec(raw: string | undefined): PiSpec {
     stateFile: v.stateFile,
     model: v.model,
     readOnly: v.readOnly,
+    resume: v.resume === true,
     pi: { baseUrl: p.baseUrl, contextWindow: p.contextWindow, maxTokens: p.maxTokens, apiKeyEnv: p.apiKeyEnv ?? null },
     instructions: v.instructions,
   }

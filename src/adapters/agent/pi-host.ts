@@ -145,6 +145,11 @@ async function main(): Promise<void> {
   const root = await harness.root(ctx, {
     agent: { model: { provider: 'stolik', modelId: spec.model }, cwd: spec.cwd, instructions: spec.instructions },
   })
+  // Resumed session: continue the unfinished work in the state file. Nothing is submitted.
+  if (spec.resume) {
+    harness.resume()
+    log('resumed unfinished work')
+  }
 
   // Busy state: sent to the router on every change, and again on each reconnect.
   let lastBusy: boolean | null = null

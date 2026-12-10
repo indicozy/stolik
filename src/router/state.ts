@@ -364,6 +364,8 @@ export type RouteCallback =
   | { kind: 'm'; pendingId: string; mode: RouteMode }
   | { kind: 'q'; pendingId: string }
   | { kind: 'l'; pendingId: string; readOnly: boolean; profile: LaunchProfile }
+  // The [Resume] button of a pi crash notice: pendingId is a resume list entry (`rt:u:<8 hex>`), not a route.
+  | { kind: 'u'; pendingId: string }
 
 // The profile a launch button names: the default (autoStartProfile), a position in the profile list, or a name (old
 // `ofull`/`oro` buttons name opencode).
@@ -380,6 +382,8 @@ export function parseRouteCallback(data: string): RouteCallback | null {
   if (c) return { kind: 'm', pendingId: c[1], mode: c[2] as RouteMode }
   const q = /^rt:q:([0-9a-f]{8})$/.exec(data)
   if (q) return { kind: 'q', pendingId: q[1] }
+  const u = /^rt:u:([0-9a-f]{8})$/.exec(data)
+  if (u) return { kind: 'u', pendingId: u[1] }
   const d = /^rt:l:([0-9a-f]{8}):(ro|full|oro|ofull)$/.exec(data)
   if (d) {
     const old = d[2].startsWith('o')
