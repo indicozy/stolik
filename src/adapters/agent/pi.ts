@@ -64,6 +64,35 @@ type PiSession = {
 // A state id is a file name: letters, digits, dot, dash, underscore.
 const STATE_ID_RE = /^[A-Za-z0-9._-]+$/
 
+// A sidecar that names a spawn token and a tmux session, with its state file present (the fields a record needs).
+type Sidecar = { id: string; project: string; dir: string; profile: string; readOnly: boolean; token: string; name: string }
+
+// The valid sidecars of a pi state folder, read synchronously. Whether the tmux session is alive is the caller's check.
+function readSidecars(dir: string): Sidecar[] {
+  if (!existsSync(dir)) return []
+  const out: Sidecar[] = []
+  for (const f of readdirSync(dir)) {
+    if (!f.endsWith('.json')) continue
+    const id = f.slice(0, -'.json'.length)
+    if (!STATE_ID_RE.test(id) || !existsSync(join(dir, `${id}.sqlite`))) continue
+    let meta: { project?: unknown; dir?: unknown; profile?: unknown; readOnly?: unknown; token?: unknown; name?: unknown }
+    try {
+      meta = JSON.parse(readFileSync(join(dir, f), 'utf8'))
+    } catch {
+      continue
+    }
+    const { project, dir: cwd, profile, token, name } = meta
+    if (typeof project !== 'string' || typeof cwd !== 'string' || typeof profile !== 'string' || typeof token !== 'string' || typeof name !== 'string' || name === '') continue
+    out.push({ id, project, dir: cwd, profile, readOnly: meta.readOnly !== false, token, name })
+  }
+  return out
+}
+
+// The record of a sidecar: no pid and no key yet; the host binds to it when it registers.
+function recordOf(s: Sidecar): PiSession {
+  return { name: s.name, token: s.token, key: null, pid: null, activity: null, project: s.project, dir: s.dir, profile: s.profile, stateId: s.id, readOnly: s.readOnly, closing: false }
+}
+
 // A wait that does not keep the process alive on its own (the router has its own handles).
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -155,8 +184,14 @@ export class PiBackend implements AgentBackend {
   }
 
   bindToken(key: SessionKey, spawnToken: string): void {
-    const rec = this.records.get(spawnToken)
-    if (!rec) return
+    let rec = this.records.get(spawnToken)
+    if (!rec) {
+      // A host can register before restore() reaches its sidecar. The host is alive, so no tmux check here.
+      const s = readSidecars(join(this.stateDir, 'pi')).find((x) => x.token === spawnToken)
+      if (!s) return
+      rec = recordOf(s)
+      this.records.set(spawnToken, rec)
+    }
     rec.key = key
     this.bindings.set(key, rec)
   }
@@ -352,24 +387,13 @@ export class PiBackend implements AgentBackend {
   // file exists and whose tmux session is still alive. The record has no pid yet; the host binds to it when it registers again.
   // A sidecar whose tmux session is gone is not reloaded: its session stays an ended transcript for /resume.
   private async restore(): Promise<void> {
-    const dir = join(this.stateDir, 'pi')
-    if (!existsSync(dir)) return
-    for (const f of readdirSync(dir)) {
-      if (!f.endsWith('.json')) continue
-      const id = f.slice(0, -'.json'.length)
-      if (!STATE_ID_RE.test(id) || !existsSync(join(dir, `${id}.sqlite`))) continue
-      let meta: { project?: unknown; dir?: unknown; profile?: unknown; readOnly?: unknown; token?: unknown; name?: unknown }
-      try {
-        meta = JSON.parse(readFileSync(join(dir, f), 'utf8'))
-      } catch {
-        continue
-      }
-      const { project, dir: cwd, profile, token, name } = meta
-      if (typeof project !== 'string' || typeof cwd !== 'string' || typeof profile !== 'string' || typeof token !== 'string' || typeof name !== 'string' || name === '') continue
-      if (this.records.has(token)) continue
-      const probe = await this.tmux('tmux', ['has-session', '-t', `=${name}`]).catch(() => null)
+    for (const s of readSidecars(join(this.stateDir, 'pi'))) {
+      if (this.records.has(s.token)) continue
+      const probe = await this.tmux('tmux', ['has-session', '-t', `=${s.name}`]).catch(() => null)
       if (probe?.code !== 0) continue
-      this.records.set(token, { name, token, key: null, pid: null, activity: null, project, dir: cwd, profile, stateId: id, readOnly: meta.readOnly !== false, closing: false })
+      // A host may have bound its token while the probe ran (bindToken makes the record then): keep that one.
+      if (this.records.has(s.token)) continue
+      this.records.set(s.token, recordOf(s))
     }
   }
 
