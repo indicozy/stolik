@@ -58,7 +58,8 @@ const crashNotified = new WeakSet<Session>()
 // A pi session whose host went away without a close (a crash): resumed at once when its profile says autoResume,
 // else one notice with a [Resume] button. Never for a session that was closed (the backend reports no crash then).
 export function notifyCrash(router: Router, s: Session): void {
-  if (s.agent !== 'pi' || !router.hasAgent('pi') || crashNotified.has(s)) return
+  // A session the router is closing (/close, idle close) is not a crash, whichever path stopped its host.
+  if (s.agent !== 'pi' || !router.hasAgent('pi') || crashNotified.has(s) || router.closing.has(s.key)) return
   const crash = router.agentOf('pi').crashed?.(s.key) ?? null
   if (!crash) return
   crashNotified.add(s)
