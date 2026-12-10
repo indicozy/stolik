@@ -1,0 +1,286 @@
+// pi agent backend (stage 6a2): one pi host per session, in its own tmux session (`pi-<project>`). The host (pi-host.js, built
+// from pi-host.ts) runs the pi-durable agent against the model server of the profile, loads the stolik skill as its
+// instructions and reports to the router socket with the spawn token this backend gives it. Chat messages go in as inbound
+// messages on that connection. Trust, transcripts and permissions stay with the Claude backend, so this one has none of them.
+// The session state is one SQLite file per session in <stateDir>/pi/. The host gets its whole spec in STOLIK_PI_SPEC (JSON).
+import { mkdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { createRequire } from 'node:module'
+import { REPO_DIR } from '../../config.ts'
+import type { SessionKey } from '../../brain/sessions.ts'
+import type { TranscriptMeta } from '../../brain/resume.ts'
+import type { AgentBackend, AgentEvent, SocketConn, SocketHandler, StartSpec } from '../../ports.ts'
+import { pidAlive, signal } from '../platform/process.ts'
+import { exactTarget, killTmuxSession, paneTail as tmuxPaneTail, paneTailLines, runTmux, startTmux, tmuxPanePid, type ServerLauncher, type StartupOutcome, type TmuxRun } from '../tmux.ts'
+import { skillBody } from './opencode.ts'
+
+// The built host script (dist/adapters/agent/pi-host.js, see pi-host.ts).
+export const PI_HOST_PATH = join(REPO_DIR, 'dist', 'adapters', 'agent', 'pi-host.js')
+// The stolik skill: the same SKILL.md the opencode sessions load; its body is the pi session's instructions.
+const SKILL_PATH = join(REPO_DIR, 'opencode', 'skills', 'stolik', 'SKILL.md')
+// pi-durable needs this Node or later.
+const NODE_MIN = '22.19.0'
+// After SIGTERM the host gets this long to stop (its state file is closed on the way out), polled this often.
+const STOP_WAIT_MS = 10_000
+const STOP_POLL_MS = 250
+// A watched startup looks at the pane this often.
+const WATCH_POLL_MS = 500
+
+export type PiBackendOptions = {
+  // The state folder (per-session state files live in <stateDir>/pi/).
+  stateDir: string
+  // The router socket the session's host reports to.
+  socketPath: string
+  tmux?: TmuxRun
+  // How the tmux server is started (default: the same launcher as the Claude sessions). Tests pass a plain one.
+  launcher?: ServerLauncher
+  now?: () => number
+  // Test seams: sending a signal, checking a pid, and waiting.
+  signal?: (pid: number, sig: 'SIGTERM' | 'SIGKILL') => boolean
+  alive?: (pid: number) => boolean
+  sleep?: (ms: number) => Promise<void>
+  // How long a stop waits for the host to exit after SIGTERM (default 10 s).
+  stopWaitMs?: number
+}
+
+// One pi session: its tmux name, its spawn token, the host pid once it registers, and the turn state its turns reported.
+type PiSession = {
+  name: string
+  token: string
+  key: SessionKey | null
+  pid: number | null
+  activity: { busy: boolean; lastActiveAt: number } | null
+}
+
+// A wait that does not keep the process alive on its own (the router has its own handles).
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms).unref()
+  })
+}
+
+// Whether this Node runs pi-durable: the Node version is new enough and the package resolves.
+function piRuntimeOk(): boolean {
+  const [maj, min, pat] = process.versions.node.split('.').map(Number)
+  const [wMaj, wMin, wPat] = NODE_MIN.split('.').map(Number)
+  const newEnough = maj > wMaj || (maj === wMaj && (min > wMin || (min === wMin && pat >= wPat)))
+  if (!newEnough) return false
+  try {
+    createRequire(import.meta.url).resolve('@earendil-works/pi-durable')
+    return true
+  } catch {
+    return false
+  }
+}
+
+export class PiBackend implements AgentBackend {
+  private readonly stateDir: string
+  private readonly socketPath: string
+  private readonly tmux: TmuxRun
+  private readonly launcher: ServerLauncher | undefined
+  private readonly now: () => number
+  private readonly signal: (pid: number, sig: 'SIGTERM' | 'SIGKILL') => boolean
+  private readonly alive: (pid: number) => boolean
+  private readonly sleep: (ms: number) => Promise<void>
+  private readonly stopWaitMs: number
+  // Every session this backend started, by token.
+  private readonly records = new Map<string, PiSession>()
+  // Session key -> its session, from bindToken (the spawn token the session registered with).
+  private readonly bindings = new Map<SessionKey, PiSession>()
+  // Session key -> the socket its host registered on (isConnected).
+  private readonly connections = new Map<SessionKey, SocketConn>()
+
+  constructor(opts: PiBackendOptions) {
+    this.stateDir = opts.stateDir
+    this.socketPath = opts.socketPath
+    this.tmux = opts.tmux ?? runTmux
+    this.launcher = opts.launcher
+    this.now = opts.now ?? Date.now
+    this.signal = opts.signal ?? signal
+    this.alive = opts.alive ?? pidAlive
+    this.sleep = opts.sleep ?? sleep
+    this.stopWaitMs = opts.stopWaitMs ?? STOP_WAIT_MS
+  }
+
+  // Whether the pi backend can run here: pi-durable is installed and this Node is new enough. Static: no state is read.
+  static available(): boolean {
+    return piRuntimeOk()
+  }
+
+  // The pi backend has no socket of its own: its hosts connect to the router socket.
+  async start(_handler: SocketHandler): Promise<void> {}
+
+  async stop(): Promise<void> {}
+
+  onEvent(_fn: (e: AgentEvent) => void): void {}
+
+  // A pid here is the pi host process, so a live one is interactive.
+  isInteractive(pid: number | null): boolean {
+    return pid === null || this.alive(pid)
+  }
+
+  sweep(): void {}
+
+  attachSession(key: SessionKey, conn: SocketConn): void {
+    this.connections.set(key, conn)
+  }
+
+  detachSession(conn: SocketConn): SessionKey | null {
+    for (const [key, c] of this.connections) {
+      if (c === conn) {
+        this.connections.delete(key)
+        return key
+      }
+    }
+    return null
+  }
+
+  dropSession(key: SessionKey): void {
+    this.connections.delete(key)
+  }
+
+  bindToken(key: SessionKey, spawnToken: string): void {
+    const rec = this.records.get(spawnToken)
+    if (!rec) return
+    rec.key = key
+    this.bindings.set(key, rec)
+  }
+
+  // The pid of the host process of a session (from its register message). Killing a session needs it.
+  notePid(key: SessionKey, pid: number): void {
+    const rec = this.bindings.get(key)
+    if (rec) rec.pid = pid
+  }
+
+  // A turn started (busy true) or ended (busy false), as the host reports it. `at` is the epoch ms of that change.
+  noteTurn(key: SessionKey, busy: boolean, at: number): void {
+    const rec = this.bindings.get(key)
+    if (rec) rec.activity = { busy, lastActiveAt: at }
+  }
+
+  // The turn state of a session, from its host's turn messages (null until the first one).
+  activity(key: SessionKey): { busy: boolean; lastActiveAt: number } | null {
+    return this.bindings.get(key)?.activity ?? null
+  }
+
+  isConnected(key: SessionKey): boolean {
+    return this.connections.has(key)
+  }
+
+  // True when the tmux session is one this backend started.
+  ownsTmux(name: string): boolean {
+    return this.find(name) !== undefined
+  }
+
+  // Sends the owner's chat message to the host, which puts its reply header in front of it.
+  sendToSession(key: SessionKey, content: string, meta: Record<string, string>): boolean {
+    const conn = this.connections.get(key)
+    if (!conn) return false
+    conn.send({ t: 'inbound', content, meta })
+    return true
+  }
+
+  // pi has no tool approvals: a permission is never answered here.
+  answerPermission(): boolean {
+    return false
+  }
+
+  respondToAsk(): void {}
+
+  // Starts a pi host in a new tmux session and returns its name. The host registers with the router when it runs.
+  async startSession(spec: StartSpec): Promise<string> {
+    if (spec.profile.model === null) throw new Error(`profile ${spec.profile.name} has no model`)
+    if (spec.profile.pi === null) throw new Error(`profile ${spec.profile.name} has no pi block`)
+    const token = spec.spawnToken
+    const stateDir = join(this.stateDir, 'pi')
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+    const pi = spec.profile.pi
+    const piSpec = {
+      cwd: spec.dir,
+      stateFile: join(stateDir, `${spec.project}-${token.slice(0, 8)}.sqlite`),
+      model: spec.profile.model,
+      readOnly: spec.readOnly,
+      pi: { baseUrl: pi.baseUrl, contextWindow: pi.contextWindow, maxTokens: pi.maxTokens, apiKeyEnv: pi.apiKeyEnv },
+      instructions: skillBody(readFileSync(SKILL_PATH, 'utf8')),
+    }
+    const name = await startTmux(spec.project, spec.dir, [], this.tmux, token, this.launcher, {
+      prefix: 'pi-',
+      socket: this.socketPath,
+      command: [process.execPath, PI_HOST_PATH],
+      env: [`STOLIK_PI_SPEC=${JSON.stringify(piSpec)}`],
+    })
+    this.records.set(token, { name, token, key: null, pid: null, activity: null })
+    return name
+  }
+
+  // The command a start runs, for forensics: the host script (the spec is not shown).
+  startCommand(): string[] {
+    return [process.execPath, PI_HOST_PATH]
+  }
+
+  // Stops the host: SIGTERM when its pid is known, wait up to the stop limit for it to exit, then end the tmux session.
+  // The record is forgotten either way.
+  async killSession(name: string): Promise<void> {
+    const rec = this.find(name)
+    const pid = rec?.pid ?? null
+    if (pid !== null && this.alive(pid)) {
+      this.signal(pid, 'SIGTERM')
+      const deadline = this.now() + this.stopWaitMs
+      while (this.alive(pid) && this.now() < deadline) await this.sleep(STOP_POLL_MS)
+    }
+    await killTmuxSession(name, this.tmux)
+    if (rec) this.forget(rec)
+  }
+
+  panePid(name: string): Promise<number | null> {
+    return tmuxPanePid(name, this.tmux)
+  }
+
+  paneTail(name: string): Promise<string[]> {
+    return tmuxPaneTail(name, this.tmux)
+  }
+
+  // Polls until the router sees the session register (done), the tmux session is gone (gone), or the time is up (timeout).
+  async watchStartup(name: string, timeoutMs: number, isRegistered: () => boolean): Promise<StartupOutcome> {
+    const deadline = this.now() + timeoutMs
+    let pane: string[] = []
+    while (this.now() < deadline) {
+      await this.sleep(WATCH_POLL_MS)
+      if (isRegistered()) return { kind: 'done' }
+      const cap = await this.tmux('tmux', ['capture-pane', '-p', '-t', exactTarget(name)])
+      if (cap.code !== 0) return { kind: 'gone', pane }
+      pane = paneTailLines(cap.stdout)
+    }
+    return { kind: 'timeout', pane }
+  }
+
+  liveSessionIds(): Map<string, number> {
+    return new Map()
+  }
+
+  async listTranscripts(): Promise<TranscriptMeta[]> {
+    return []
+  }
+
+  isTrusted(): boolean {
+    return false
+  }
+
+  trustedFolders(): string[] {
+    return []
+  }
+
+  private find(name: string): PiSession | undefined {
+    for (const rec of this.records.values()) if (rec.name === name) return rec
+    return undefined
+  }
+
+  // Drops a session's records (its token, its key binding and its connection).
+  private forget(rec: PiSession): void {
+    this.records.delete(rec.token)
+    if (rec.key !== null) {
+      if (this.bindings.get(rec.key) === rec) this.bindings.delete(rec.key)
+      this.connections.delete(rec.key)
+    }
+  }
+}

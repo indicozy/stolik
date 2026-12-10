@@ -12,6 +12,7 @@ import { AddonHost } from './addons-host/host.ts'
 import { DbAddonSettings } from './addons-host/settings.ts'
 import { ClaudeCodeBackend } from './adapters/agent/claude-code.ts'
 import { OpencodeBackend, resolveOpencodeBin } from './adapters/agent/opencode.ts'
+import { PiBackend } from './adapters/agent/pi.ts'
 import { FilesChatLog, readChatDays } from './adapters/files.ts'
 import { SqliteStore } from './adapters/store-sqlite.ts'
 import { Stt } from './adapters/stt.ts'
@@ -195,6 +196,10 @@ export async function buildRouter(cfg: Config): Promise<Router> {
     opencodeBin: resolveOpencodeBin(process.env, home, existsSync),
     onDeliveryError: (key, reason) => void router.reportDeliveryError(key, reason).catch(() => {}),
   })
+  // The pi backend: one pi host per session. Registered only where pi-durable runs here; otherwise a pi profile is refused.
+  const piAvailable = PiBackend.available()
+  log(piAvailable ? 'pi backend: available' : 'pi backend: not available here (pi-durable missing or Node too old)')
+  const pi = piAvailable ? new PiBackend({ stateDir: STATE_DIR, socketPath: SOCKET_PATH }) : null
   const profiles = resolveProfiles(tg)
   const platform = createPlatform(tg)
   // The backend registry (stage 4b): the profiles' backends, started and stopped by the router, with real I/O.
@@ -227,7 +232,7 @@ export async function buildRouter(cfg: Config): Promise<Router> {
     store,
     platform,
     agent: new ClaudeCodeBackend(home),
-    agents: { opencode },
+    agents: pi ? { opencode, pi } : { opencode },
     ml: new Stt(),
     clock: systemClock,
     audit: { event: audit },
@@ -276,8 +281,13 @@ export async function buildRouter(cfg: Config): Promise<Router> {
     // The gate before the router starts anything by itself. The router passes { retry: true }: a quota still unknown after
     // the retries lets the start go on (warned), so a failed read at startup does not drop the owner's message.
     quotaRefusal: (opts) => bridge.quotaRefusal(opts),
-    // An opencode session is stopped by its backend (its server is interrupted and its record forgotten); others by tmux.
+    // An opencode session is stopped by its backend (its server is interrupted and its record forgotten), a pi session by
+    // its backend (SIGTERM, then its tmux session); others by tmux.
     stopSession: async (name) => {
+      if (pi?.ownsTmux(name)) {
+        await pi.killSession(name)
+        return true
+      }
       if (opencode.ownsTmux(name)) {
         await opencode.killSession(name)
         return true

@@ -1,0 +1,173 @@
+// The pi backend (stage 6a2): one pi host per session in its own tmux session (`pi-<project>`). The host gets its whole spec in
+// STOLIK_PI_SPEC; killing a session signals the host first (when its pid is known) and then ends the tmux session. A fake tmux
+// runner records the commands and fake signal/alive seams stand in for the processes. No real tmux, pi or network.
+import './helpers/isolate.ts'
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { existsSync, mkdtempSync } from 'node:fs'
+import { join } from 'node:path'
+import { ISOLATED_ROOT } from './helpers/isolate.ts'
+import type { StartSpec } from '../src/ports.ts'
+import { resolveProfiles } from '../src/brain/profiles.ts'
+import { PI_HOST_PATH, PiBackend } from '../src/adapters/agent/pi.ts'
+import type { Run, ServerLauncher, TmuxRun } from '../src/adapters/tmux.ts'
+import type { SessionKey } from '../src/brain/sessions.ts'
+import { configureLog } from '../src/router/log.ts'
+
+const SOCK = '/run/user/1000/stolik-test.sock'
+const TOKEN = 'token-pi-1'
+const KEY = 'key-pi-1' as unknown as SessionKey
+
+configureLog({ level: 'error', file: false, sink: () => {} })
+
+// Records every tmux command; has-session reports no session, display-message a pid, the rest succeed.
+function fakeTmux(order: string[] = []): { calls: Array<{ args: string[] }>; run: TmuxRun } {
+  const calls: Array<{ args: string[] }> = []
+  const run: TmuxRun = async (_cmd, args) => {
+    calls.push({ args: [...args] })
+    order.push(args[0])
+    const ok = (stdout = ''): Run => ({ code: 0, stdout, stderr: '' })
+    if (args[0] === 'has-session') return { code: 1, stdout: '', stderr: "can't find session" }
+    if (args[0] === 'display-message') return ok('4242\n')
+    return ok()
+  }
+  return { calls, run }
+}
+
+const plainLauncher: ServerLauncher = async (tmuxArgs) => ({ file: 'tmux', args: tmuxArgs })
+
+// The `-e NAME=VALUE` pairs of a tmux argv.
+function envPairs(args: string[]): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] !== '-e') continue
+    const pair = args[i + 1]
+    const eq = pair.indexOf('=')
+    out[pair.slice(0, eq)] = pair.slice(eq + 1)
+  }
+  return out
+}
+
+const PI_PROFILE = resolveProfiles({
+  defaultAgent: 'claude',
+  profiles: {
+    pi: { engine: 'pi', model: 'qwen coder 7b', pi: { baseUrl: 'http://127.0.0.1:9/v1', contextWindow: 32768, maxTokens: 4096, apiKeyEnv: null, autoResume: false } },
+  },
+}).profiles.get('pi')!
+
+function specOf(project: string, dir: string, readOnly = false, token = TOKEN): StartSpec {
+  return { project, dir, profile: PI_PROFILE, readOnly, spawnToken: token }
+}
+
+function setup(opts: { stateDir?: string; order?: string[]; signals?: Array<[number, string]>; alive?: Set<number>; ignoreTerm?: boolean; stopWaitMs?: number; now?: () => number } = {}) {
+  const tmux = fakeTmux(opts.order)
+  const stateDir = opts.stateDir ?? mkdtempSync(join(ISOLATED_ROOT, 'pi-state-'))
+  const alive = opts.alive ?? new Set<number>()
+  const backend = new PiBackend({
+    stateDir,
+    socketPath: SOCK,
+    tmux: tmux.run,
+    launcher: plainLauncher,
+    signal: (pid, sig) => {
+      opts.signals?.push([pid, sig])
+      opts.order?.push('signal')
+      if (sig === 'SIGTERM' && !opts.ignoreTerm) alive.delete(pid)
+      return true
+    },
+    alive: (pid) => alive.has(pid),
+    sleep: async () => {},
+    stopWaitMs: opts.stopWaitMs ?? 10_000,
+    now: opts.now ?? (() => 0),
+  })
+  return { backend, tmux, stateDir, alive }
+}
+
+// The spec the host gets, parsed from the new-session env.
+function specFrom(calls: Array<{ args: string[] }>): any {
+  const ns = calls.find((c) => c.args[0] === 'new-session')!
+  return JSON.parse(envPairs(ns.args).STOLIK_PI_SPEC)
+}
+
+test('startSession runs the pi host in tmux as pi-<project> with its spec in STOLIK_PI_SPEC', async () => {
+  const { backend, tmux, stateDir } = setup()
+  const name = await backend.startSession(specOf('stolik', '/home/u/stolik'))
+  assert.equal(name, 'pi-stolik')
+  const ns = tmux.calls.find((c) => c.args[0] === 'new-session')!
+  assert.deepEqual(ns.args.slice(0, 6), ['new-session', '-d', '-s', 'pi-stolik', '-c', '/home/u/stolik'])
+  assert.ok(ns.args.includes(PI_HOST_PATH), 'the host script is the command')
+  assert.match(PI_HOST_PATH, /dist\/adapters\/agent\/pi-host\.js$/)
+  assert.equal(envPairs(ns.args).STOLIK_SOCKET, SOCK)
+  const spec = specFrom(tmux.calls)
+  assert.equal(spec.cwd, '/home/u/stolik')
+  assert.equal(spec.stateFile, join(stateDir, 'pi', 'stolik-token-pi.sqlite'))
+  assert.equal(spec.model, 'qwen coder 7b', 'a model with spaces is kept whole')
+  assert.equal(spec.readOnly, false)
+  assert.deepEqual(spec.pi, { baseUrl: 'http://127.0.0.1:9/v1', contextWindow: 32768, maxTokens: 4096, apiKeyEnv: null })
+  assert.ok(spec.instructions.length > 0, 'the skill body is the instructions')
+  assert.ok(!spec.instructions.startsWith('---'), 'the frontmatter is stripped')
+})
+
+test('startSession passes readOnly through and creates the per-session state folder', async () => {
+  const { backend, tmux, stateDir } = setup()
+  await backend.startSession(specOf('stolik', '/home/u/stolik', true))
+  assert.equal(specFrom(tmux.calls).readOnly, true)
+  assert.ok(existsSync(join(stateDir, 'pi')), 'the state folder is made')
+})
+
+test('startSession refuses a profile without a model or without a pi block', async () => {
+  const { backend, tmux } = setup()
+  const noModel = { ...PI_PROFILE, model: null }
+  await assert.rejects(backend.startSession({ ...specOf('a', '/x'), profile: noModel }), /has no model/)
+  const noPi = { ...PI_PROFILE, pi: null }
+  await assert.rejects(backend.startSession({ ...specOf('a', '/x'), profile: noPi }), /has no pi block/)
+  assert.equal(tmux.calls.some((c) => c.args[0] === 'new-session'), false, 'nothing is started')
+})
+
+test('killSession signals the host first and ends the tmux session after it exits', async () => {
+  const order: string[] = []
+  const signals: Array<[number, string]> = []
+  const alive = new Set<number>([777])
+  const { backend, tmux } = setup({ order, signals, alive })
+  const name = await backend.startSession(specOf('stolik', '/home/u/stolik'))
+  backend.bindToken(KEY, TOKEN)
+  backend.notePid(KEY, 777)
+  await backend.killSession(name)
+  assert.deepEqual(signals, [[777, 'SIGTERM']])
+  assert.ok(order.indexOf('signal') < order.indexOf('kill-session'), 'the host is signalled before the tmux session is killed')
+  assert.ok(tmux.calls.some((c) => c.args[0] === 'kill-session'), 'the tmux session is ended')
+  assert.equal(backend.ownsTmux(name), false, 'the record is forgotten')
+})
+
+test('killSession with an unknown host pid skips the signal and still ends the tmux session', async () => {
+  const signals: Array<[number, string]> = []
+  const { backend, tmux } = setup({ signals })
+  const name = await backend.startSession(specOf('stolik', '/home/u/stolik'))
+  await backend.killSession(name)
+  assert.deepEqual(signals, [])
+  assert.ok(tmux.calls.some((c) => c.args[0] === 'kill-session'))
+})
+
+test('killSession gives up waiting after the stop limit and still ends the tmux session', async () => {
+  const signals: Array<[number, string]> = []
+  const alive = new Set<number>([888])
+  // The host ignores SIGTERM and never exits; the clock moves 600 ms per read, so the 1 s limit is reached.
+  let t = 0
+  const { backend, tmux } = setup({ signals, alive, ignoreTerm: true, stopWaitMs: 1000, now: () => (t += 600) })
+  const name = await backend.startSession(specOf('stolik', '/home/u/stolik'))
+  backend.bindToken(KEY, TOKEN)
+  backend.notePid(KEY, 888)
+  await backend.killSession(name)
+  assert.deepEqual(signals, [[888, 'SIGTERM']])
+  assert.ok(tmux.calls.some((c) => c.args[0] === 'kill-session'))
+})
+
+test('activity is null until a turn is reported, then follows busy and the time of the change', async () => {
+  const { backend } = setup()
+  await backend.startSession(specOf('stolik', '/home/u/stolik'))
+  backend.bindToken(KEY, TOKEN)
+  assert.equal(backend.activity(KEY), null)
+  backend.noteTurn(KEY, true, 1000)
+  assert.deepEqual(backend.activity(KEY), { busy: true, lastActiveAt: 1000 })
+  backend.noteTurn(KEY, false, 2000)
+  assert.deepEqual(backend.activity(KEY), { busy: false, lastActiveAt: 2000 })
+})
