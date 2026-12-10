@@ -120,16 +120,24 @@ export class Backends {
     for (const [name, value] of Object.entries(raw)) {
       const b = this.deps.backends.get(name)
       const entry = value as { pid?: unknown; startedAt?: unknown }
-      if (!b || typeof entry?.pid !== 'number' || !signalable(entry.pid) || typeof entry.startedAt !== 'string') {
+      if (
+        !b ||
+        typeof entry?.pid !== 'number' ||
+        !Number.isInteger(entry.pid) ||
+        entry.pid <= 1 ||
+        typeof entry.startedAt !== 'string'
+      ) {
         this.deps.log(`${name}: dropped a bad state entry`)
         continue
       }
       const pid = entry.pid
-      if (!this.isAlive(pid)) {
+      // Start time first, before any kill probe: a changed start time means another process owns this pid.
+      const now = this.deps.processStart(pid)
+      if (now === null) {
         this.deps.log(`${name}: pid ${pid} is gone, dropped`)
         continue
       }
-      if (this.deps.processStart(pid) !== entry.startedAt) {
+      if (now !== entry.startedAt) {
         this.deps.log(`${name}: pid ${pid} start time changed (not the process stolik started), dropped`)
         continue
       }

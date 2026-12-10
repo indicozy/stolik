@@ -530,3 +530,160 @@ it('an unreadable resource mode is treated as desk and refuses a desk-refused ba
   assert.deepEqual(await b.acquire('big', 'k1'), { ok: false, reason: 'big is off and the PC is in desk mode.' })
   assert.equal(h.st.spawns.length, 0)
 })
+
+// Review regressions (research/stolik-profiles-review-fable.md). H2 may already pass before the fix: the crash runs the
+// exit handler, which cancels the grace; the assertions state the fixed behaviour anyway.
+
+it('H2: a grace timer left by an earlier release does not kill a backend that a later acquire started', async t => {
+  const h = await harness()
+  t.after(() => h.close())
+  const b = h.open(h.cfg({ graceMinutes: 1 }))
+  await h.drive(b.acquire('big', 'k1'))
+  const p1 = h.st.procs[0].pid
+  b.release('big', 'k1')
+  h.crash(p1)
+  await h.advance(10_000)
+  assert.deepEqual(await h.drive(b.acquire('big', 'k2')), { ok: true })
+  assert.equal(h.st.spawns.length, 2)
+  await h.advance(60_000)
+  assert.deepEqual(sigs(h), [], 'the old grace timer must not signal the new process')
+})
+
+it('H3a: a live pid whose start time changed is not adopted and is not signalled', async t => {
+  const h = await harness()
+  t.after(() => h.close())
+  h.st.up = true
+  const pid = h.addLive()
+  h.writeState({ big: { pid, startedAt: 'start-OLD' } })
+  const b = h.open(h.cfg())
+  await b.restore()
+  assert.equal(b.status('big').startedByStolik, false)
+  assert.ok(h.st.logs.some(l => l.includes('start time changed')))
+  assert.deepEqual(h.readState(), {})
+  assert.equal(h.st.calls.length, 0)
+})
+
+it('H3b: state entries with a bad pid or a missing start time are dropped before any kill probe', async t => {
+  const h = await harness()
+  t.after(() => h.close())
+  h.st.up = true
+  const live = h.addLive()
+  const entries: unknown[] = [
+    { pid: 0, startedAt: 'start-X' },
+    { pid: 1, startedAt: 'start-X' },
+    { pid: -7, startedAt: 'start-X' },
+    { pid: 1.5, startedAt: 'start-X' },
+    { pid: '12', startedAt: 'start-X' },
+    { pid: live, startedAt: null },
+  ]
+  for (const entry of entries) {
+    h.writeState({ big: entry })
+    const b = h.open(h.cfg())
+    await b.restore()
+    assert.equal(b.status('big').startedByStolik, false)
+    assert.deepEqual(h.readState(), {})
+  }
+  assert.equal(h.st.calls.length, 0, 'no kill or signal-0 probe for a bad entry')
+  assert.equal(h.st.logs.filter(l => l.includes('dropped a bad state entry')).length, 6)
+})
+
+it('M2a: an acquire that finds a running process which is not answering yet joins it without a second spawn', async t => {
+  const h = await harness()
+  t.after(() => h.close())
+  const b = h.open(h.cfg())
+  assert.deepEqual(await h.drive(b.acquire('big', 'k1')), { ok: true })
+  h.st.up = false
+  const second = b.acquire('big', 'k2')
+  await h.settle()
+  h.st.up = true
+  assert.deepEqual(await h.drive(second), { ok: true })
+  assert.equal(h.st.spawns.length, 1, 'no second spawn')
+  assert.equal(b.status('big').sessions, 2)
+})
+
+it('M2b: a running process that never answers is refused, not killed, and not spawned again', async t => {
+  const h = await harness()
+  t.after(() => h.close())
+  const b = h.open(h.cfg({ startTimeoutSec: 10 }))
+  assert.deepEqual(await h.drive(b.acquire('big', 'k1')), { ok: true })
+  b.release('big', 'k1')
+  h.st.up = false
+  assert.deepEqual(await h.drive(b.acquire('big', 'k2')), {
+    ok: false,
+    reason: 'big is running but not answering.',
+  })
+  assert.equal(h.st.spawns.length, 1)
+  assert.equal(h.st.kills.length, 0)
+})
+
+it('M3: a health probe that resolves after a stop does not report a backend that the stop already took down', async t => {
+  const h = await harness()
+  t.after(() => h.close())
+  const b = h.open(h.cfg({ graceMinutes: 1 }))
+  await h.drive(b.acquire('big', 'k1'))
+  const p1 = h.st.procs[0].pid
+  let open!: () => void
+  h.st.gate = new Promise<void>(resolve => (open = resolve))
+  const p2 = b.acquire('big', 'k2')
+  await h.settle()
+  b.release('big', 'k1')
+  await h.advance(60_000)
+  open()
+  assert.deepEqual(await h.drive(p2), { ok: true })
+  assert.equal(h.st.spawns.length, 2)
+  assert.deepEqual(sigs(h), [[-p1, 'SIGTERM']])
+})
+
+it('M10a: the stop takes down the whole group, including a child that ignores SIGTERM', async t => {
+  const h = await harness()
+  t.after(() => h.close())
+  h.st.orphan = true
+  const b = h.open(h.cfg())
+  await h.drive(b.acquire('big', 'k1'))
+  const pid = h.st.procs[0].pid
+  b.release('big', 'k1')
+  assert.deepEqual(await h.drive(b.stopNow('big')), { ok: true })
+  assert.deepEqual(sigs(h), [
+    [-pid, 'SIGTERM'],
+    [-pid, 'SIGKILL'],
+  ])
+  const child = h.st.procs.find(p => p.kind === 'child')
+  assert.ok(child)
+  assert.equal(child.alive, false)
+})
+
+it('M10b: a stop argv that leaves the process running is followed by TERM and then KILL on the group', async t => {
+  const h = await harness()
+  t.after(() => h.close())
+  h.st.ignoreTerm = true
+  h.st.stopArgv = ['stopctl', 'big']
+  h.st.stopKills = false
+  const b = h.open(h.cfg({ stop: ['stopctl', 'big'], graceMinutes: 1 }))
+  await h.drive(b.acquire('big', 'k1'))
+  const pid = h.st.procs[0].pid
+  b.release('big', 'k1')
+  await h.advance(60_000)
+  await h.advance(30_000)
+  assert.deepEqual(sigs(h), [
+    [-pid, 'SIGTERM'],
+    [-pid, 'SIGKILL'],
+  ])
+})
+
+it('M10c: a start that times out and ignores SIGTERM is killed before a retry spawns again', async t => {
+  const h = await harness()
+  t.after(() => h.close())
+  h.st.ignoreTerm = true
+  h.st.startMode = 'hang'
+  const b = h.open(h.cfg())
+  assert.deepEqual(await h.drive(b.acquire('big', 'k1')), { ok: false, reason: 'big did not answer within 10s.' })
+  const p1 = h.st.procs[0].pid
+  h.st.startMode = 'healthy'
+  assert.deepEqual(await h.drive(b.acquire('big', 'k2')), { ok: true })
+  assert.equal(h.st.spawns.length, 2)
+  assert.equal(h.st.spawns[1].aliveAtSpawn, 0, 'the first group was dead before the retry spawned')
+  assert.deepEqual(sigs(h), [
+    [-p1, 'SIGTERM'],
+    [-p1, 'SIGKILL'],
+  ])
+})
