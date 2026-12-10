@@ -21,11 +21,12 @@ const KEY = 'key-pi-1' as unknown as SessionKey
 configureLog({ level: 'error', file: false, sink: () => {} })
 
 // Records every tmux command; has-session reports no session, display-message a pid, the rest succeed.
-function fakeTmux(order: string[] = []): { calls: Array<{ args: string[] }>; run: TmuxRun } {
+function fakeTmux(order: string[] = [], onCall: (args: string[]) => void = () => {}): { calls: Array<{ args: string[] }>; run: TmuxRun } {
   const calls: Array<{ args: string[] }> = []
   const run: TmuxRun = async (_cmd, args) => {
     calls.push({ args: [...args] })
     order.push(args[0])
+    onCall(args)
     const ok = (stdout = ''): Run => ({ code: 0, stdout, stderr: '' })
     if (args[0] === 'has-session') return { code: 1, stdout: '', stderr: "can't find session" }
     if (args[0] === 'display-message') return ok('4242\n')
@@ -59,8 +60,8 @@ function specOf(project: string, dir: string, readOnly = false, token = TOKEN): 
   return { project, dir, profile: PI_PROFILE, readOnly, spawnToken: token }
 }
 
-function setup(opts: { stateDir?: string; order?: string[]; signals?: Array<[number, string]>; alive?: Set<number>; ignoreTerm?: boolean; stopWaitMs?: number; now?: () => number } = {}) {
-  const tmux = fakeTmux(opts.order)
+function setup(opts: { stateDir?: string; order?: string[]; signals?: Array<[number, string]>; alive?: Set<number>; ignoreTerm?: boolean; stopWaitMs?: number; now?: () => number; onCall?: (args: string[]) => void } = {}) {
+  const tmux = fakeTmux(opts.order, opts.onCall)
   const stateDir = opts.stateDir ?? mkdtempSync(join(ISOLATED_ROOT, 'pi-state-'))
   const alive = opts.alive ?? new Set<number>()
   const backend = new PiBackend({
@@ -331,4 +332,49 @@ test('after a resume the newest host record wins: /close signals the new pid, no
   await backend.killSession(name)
   assert.deepEqual(signals, [[222, 'SIGTERM']], 'only the new host is signalled')
   assert.equal(backend.crashed(KEY2), null, 'the new host is closing, so no crash')
+})
+
+test('the state id of a project name with a space or non-ASCII letters is a valid file name', async () => {
+  const a = setup()
+  await a.backend.startSession(specOf('my app', '/home/u/my-app'))
+  assert.equal(specFrom(a.tmux.calls).stateFile, join(a.stateDir, 'pi', 'my_app-token-pi.sqlite'))
+  const b = setup()
+  await b.backend.startSession(specOf('проект', '/home/u/proekt'))
+  const spec = specFrom(b.tmux.calls)
+  assert.match(spec.stateFile, /\/_{6}-token-pi\.sqlite$/, 'each non-ASCII letter is one underscore')
+  assert.ok(existsSync(join(b.stateDir, 'pi', '______-token-pi.json')))
+})
+
+test('the record exists while the tmux start is pending: a bind and a pid made then are kept, and killSession signals them', async () => {
+  const signals: Array<[number, string]> = []
+  const alive = new Set<number>([777])
+  let pendingRecord = false
+  let backend!: PiBackend
+  const s = setup({
+    signals,
+    alive,
+    onCall: (args) => {
+      if (args[0] !== 'new-session') return
+      pendingRecord = (backend as unknown as { records: Map<string, unknown> }).records.has(TOKEN)
+      backend.bindToken(KEY, TOKEN)
+      backend.notePid(KEY, 777)
+    },
+  })
+  backend = s.backend
+  const name = await backend.startSession(specOf('stolik', '/home/u/stolik'))
+  assert.equal(pendingRecord, true, 'the record is stored before the tmux start')
+  assert.equal(backend.ownsTmux(name), true)
+  await backend.killSession(name)
+  assert.deepEqual(signals, [[777, 'SIGTERM']], 'the pid noted during the start reached the record')
+})
+
+test('a tmux start that throws leaves no record behind', async () => {
+  const s = setup({
+    onCall: (args) => {
+      if (args[0] === 'new-session') throw new Error('tmux refused')
+    },
+  })
+  await assert.rejects(s.backend.startSession(specOf('stolik', '/home/u/stolik')), /tmux refused/)
+  assert.equal((s.backend as unknown as { records: Map<string, unknown> }).records.size, 0)
+  assert.equal(s.backend.ownsTmux('pi-stolik'), false)
 })

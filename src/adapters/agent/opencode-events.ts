@@ -96,6 +96,8 @@ export class OcEventStream {
   private state: OcActivityState | null = null
   private backoff: number
   private stopped = false
+  // True from the first failed connect until a connect succeeds: a long outage warns once, not on every retry.
+  private warned = false
   private controller: AbortController | null = null
   private timer: ReturnType<typeof setTimeout> | null = null
   private wake: (() => void) | null = null
@@ -139,7 +141,10 @@ export class OcEventStream {
         await this.connectOnce()
       } catch (e) {
         if (this.stopped) return
-        this.onError(redactText(e, this.endpoint.password))
+        if (!this.warned) {
+          this.warned = true
+          this.onError(redactText(e, this.endpoint.password))
+        }
       }
       if (this.stopped) return
       await this.pause(this.backoff)
@@ -161,6 +166,7 @@ export class OcEventStream {
       if (res.status < 200 || res.status >= 300 || res.body === null) throw new Error(`event stream: HTTP ${res.status}`)
       await this.resync()
       this.backoff = this.minBackoff
+      this.warned = false
       const reader = res.body.getReader()
       const decoder = new TextDecoder()
       const parser = new SseParser()

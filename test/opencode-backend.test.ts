@@ -33,12 +33,14 @@ type Call = { args: string[] }
 
 // Records every tmux command. `new-session` records the serve's password under its port (the password is the basic-auth
 // check of the fake serve for requests from that port). The password is read from the env file the script sources.
-function fakeTmux(passwords: Map<string, string>): { calls: Call[]; run: TmuxRun } {
+function fakeTmux(passwords: Map<string, string>): { calls: Call[]; run: TmuxRun; alive: { value: boolean } } {
   const calls: Call[] = []
+  // has-session answers 0 only while `alive.value` is set (a session that exists); the default is a session that is gone.
+  const alive = { value: false }
   const run: TmuxRun = async (_cmd, args) => {
     calls.push({ args: [...args] })
     const ok = (stdout = ''): Run => ({ code: 0, stdout, stderr: '' })
-    if (args[0] === 'has-session') return { code: 1, stdout: '', stderr: "can't find session" }
+    if (args[0] === 'has-session') return alive.value ? ok() : { code: 1, stdout: '', stderr: "can't find session" }
     if (args[0] === 'display-message') return ok('4242\n')
     if (args[0] === 'capture-pane') return ok('serve listening\n')
     if (args[0] === 'new-session') {
@@ -47,7 +49,7 @@ function fakeTmux(passwords: Map<string, string>): { calls: Call[]; run: TmuxRun
     }
     return ok()
   }
-  return { calls, run }
+  return { calls, run, alive }
 }
 
 // The password in the env file a window script sources (`. <file> && exec ...`).
@@ -477,4 +479,52 @@ test('resolveOpencodeBin: OPENCODE_BIN wins; then the first PATH hit; then ~/.op
   // nowhere: the bare name, so the spawn fails with the familiar error
   assert.equal(resolveOpencodeBin({ PATH: '/usr/bin' }, home, onlyAt()), 'opencode')
   assert.equal(resolveOpencodeBin({}, home, onlyAt()), 'opencode')
+})
+
+test('sweep: a record whose tmux session is gone is forgotten; its stream stops, its binding goes and the file is saved empty', async (t) => {
+  const { backend, tmux, stateDir, name } = await started(t, 'stolik', '/home/u/stolik')
+  backend.bindToken('k-dead', TOKEN)
+  const streams = (backend as unknown as { streams: Map<unknown, { stop(): void }> }).streams
+  assert.equal(streams.size, 1)
+  assert.equal(tmux.alive.value, false)
+  backend.sweep()
+  await waitFor(() => !backend.ownsTmux(name), 'the dead record to be forgotten')
+  assert.equal(streams.size, 0)
+  assert.equal(backend.sendToSession('k-dead', 'gone', {}), false)
+  assert.deepEqual(JSON.parse(readFileSync(join(stateDir, SERVERS_FILE), 'utf8')), [])
+})
+
+test('reapDeadSessions keeps a record whose tmux session is alive', async (t) => {
+  const { backend, tmux, name } = await started(t, 'stolik', '/home/u/stolik')
+  tmux.alive.value = true
+  await backend.reapDeadSessions()
+  assert.equal(backend.ownsTmux(name), true)
+})
+
+test('dropSession forgets a bound record whose tmux session is gone', async (t) => {
+  const { backend, name } = await started(t, 'stolik', '/home/u/stolik')
+  backend.bindToken('k-drop', TOKEN)
+  backend.dropSession('k-drop')
+  await waitFor(() => !backend.ownsTmux(name), 'the record to be forgotten')
+  assert.equal(backend.sendToSession('k-drop', 'gone', {}), false)
+})
+
+test('a record loaded at start gets its event stream again', async (t) => {
+  const first = await started(t, 'stolik', '/home/u/stolik')
+  const second = new OpencodeBackend({
+    stateDir: first.stateDir,
+    model: null,
+    socketPath: SOCK,
+    channelScript: CHANNEL,
+    tmux: first.tmux.run,
+    launcher: plainLauncher,
+    fetchImpl: routedFetch(first.fake.port),
+    onDeliveryError: () => {},
+  })
+  const streams = (second as unknown as { streams: Map<unknown, { stop(): void }> }).streams
+  t.after(() => {
+    for (const s of streams.values()) s.stop()
+  })
+  assert.equal(streams.size, 1, 'the loaded record has a stream at once')
+  await waitFor(() => first.fake.seen.some((x) => x.path === '/api/event'), 'the stream request of the loaded record')
 })

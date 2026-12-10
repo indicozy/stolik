@@ -11,7 +11,7 @@ import type { SessionKey } from '../../brain/sessions.ts'
 import type { TranscriptMeta } from '../../brain/resume.ts'
 import type { AgentBackend, AgentEvent, CrashedSession, SocketConn, SocketHandler, StartSpec } from '../../ports.ts'
 import { pidAlive, signal } from '../platform/process.ts'
-import { exactTarget, killTmuxSession, paneTail as tmuxPaneTail, paneTailLines, runTmux, startTmux, tmuxPanePid, type ServerLauncher, type StartupOutcome, type TmuxRun } from '../tmux.ts'
+import { exactTarget, killTmuxSession, paneTail as tmuxPaneTail, paneTailLines, runTmux, startTmux, tmuxNameFor, tmuxPanePid, type ServerLauncher, type StartupOutcome, type TmuxRun } from '../tmux.ts'
 import { skillBody } from './opencode.ts'
 
 // The built host script (dist/adapters/agent/pi-host.js, see pi-host.ts).
@@ -206,7 +206,8 @@ export class PiBackend implements AgentBackend {
     const token = spec.spawnToken
     const stateDir = join(this.stateDir, 'pi')
     mkdirSync(stateDir, { recursive: true, mode: 0o700 })
-    const stateId = spec.resumeId ?? `${spec.project}-${token.slice(0, 8)}`
+    // The project name is sanitised like the tmux name (a space or a non-ASCII letter is not a file-name character here).
+    const stateId = spec.resumeId ?? `${tmuxNameFor(spec.project, '')}-${token.slice(0, 8)}`
     if (!STATE_ID_RE.test(stateId)) throw new Error('pi state id is not a file name')
     const stateFile = join(stateDir, `${stateId}.sqlite`)
     if (spec.resumeId !== undefined && !existsSync(stateFile)) throw new Error(`no pi state for ${stateId}`)
@@ -221,15 +222,25 @@ export class PiBackend implements AgentBackend {
       pi: { baseUrl: pi.baseUrl, contextWindow: pi.contextWindow, maxTokens: pi.maxTokens, apiKeyEnv: pi.apiKeyEnv },
       instructions: skillBody(readFileSync(SKILL_PATH, 'utf8')),
     }
-    const name = await startTmux(spec.project, spec.dir, [], this.tmux, token, this.launcher, {
-      prefix: 'pi-',
-      socket: this.socketPath,
-      command: [process.execPath, PI_HOST_PATH],
-      env: [`STOLIK_PI_SPEC=${JSON.stringify(piSpec)}`],
-    })
+    // The record is stored before the tmux start: the host registers during that start and must find its token. The name is
+    // filled in once startTmux returns; a failed start drops the record.
+    const rec: PiSession = { name: '', token, key: null, pid: null, activity: null, project: spec.project, dir: spec.dir, profile: spec.profile.name, stateId, readOnly: spec.readOnly, closing: false }
+    this.records.set(token, rec)
+    let name: string
+    try {
+      name = await startTmux(spec.project, spec.dir, [], this.tmux, token, this.launcher, {
+        prefix: 'pi-',
+        socket: this.socketPath,
+        command: [process.execPath, PI_HOST_PATH],
+        env: [`STOLIK_PI_SPEC=${JSON.stringify(piSpec)}`],
+      })
+    } catch (e) {
+      this.forget(rec)
+      throw e
+    }
+    rec.name = name
     // A start under a name or state id an older record has is a resume of it: the old record is dropped, so /close and the crash check see only the new host.
-    for (const old of [...this.records.values()]) if (old.name === name || old.stateId === stateId) this.forget(old)
-    this.records.set(token, { name, token, key: null, pid: null, activity: null, project: spec.project, dir: spec.dir, profile: spec.profile.name, stateId, readOnly: spec.readOnly, closing: false })
+    for (const old of [...this.records.values()]) if (old !== rec && (old.name === name || old.stateId === stateId)) this.forget(old)
     return name
   }
 
