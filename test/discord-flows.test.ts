@@ -96,7 +96,7 @@ test('reply: an owner reply to a session message goes to that session, with the 
   await flush()
   const got = agent.sent[agent.sent.length - 1]
   assert.ok(got, 'the reply reached the session')
-  assert.equal(got.content, `[reply to #${answer.id}: "Which file do you mean?"]\nthe one in the docs folder`, 'a live session gets one reply quote, then the text')
+  assert.equal(got.content, `[reply to #${answer.id} (your message): "Which file do you mean?"]\nthe one in the docs folder`, 'a live session gets one reply quote (short, its own message), then the text')
   assert.equal(got.meta.message_id, dcMsg(topicChannel, 3), 'message_id is the opaque Discord id, not a number')
   assert.equal(got.meta.user_id, DISCORD_OWNER)
 })

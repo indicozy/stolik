@@ -84,7 +84,7 @@ export function loadMsgMap(json: string, cap: number = MSG_MAP_CAP): MsgMap {
         typeof entry.name !== 'string' ||
         typeof entry.cwd !== 'string'
       ) continue
-      const base = { key: entry.key as SessionKey, name: entry.name, cwd: entry.cwd }
+      const base = { key: entry.key as SessionKey, name: entry.name, cwd: entry.cwd, ...(typeof entry.ctx === 'string' ? { ctx: entry.ctx } : {}) }
       const thread = storedId(entry.thread, legacyMsgId)
       map.record(id as MessageId, thread === null ? base : { ...base, thread: thread as ThreadId })
     }

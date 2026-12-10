@@ -56,9 +56,10 @@ const PLUGIN_HOOKS: Array<{ event: string; matcher?: string; timeout: number; sc
     timeout: 5,
     script: 'bin/tg-posttool-hook bin/tg-plugin-node dist/hook.js',
   },
+  { event: 'SessionStart', matcher: 'compact|clear', timeout: 5, script: 'bin/tg-plugin-node dist/hook.js SessionStart' },
 ]
 
-test('hooks/hooks.json: the plugin registers the five events with their matchers, timeouts and commands', () => {
+test('hooks/hooks.json: the plugin registers the six events with their matchers, timeouts and commands', () => {
   const plugin = readJson(join(PLUGIN, 'hooks', 'hooks.json')).hooks as Record<string, any[]>
   assert.deepEqual(Object.keys(plugin).sort(), PLUGIN_HOOKS.map((w) => w.event).sort())
   for (const w of PLUGIN_HOOKS) {
