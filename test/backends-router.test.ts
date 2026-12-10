@@ -9,9 +9,11 @@ import { resolveProfiles } from '../src/brain/profiles.ts'
 import { NULL_PID_TTL_MS } from '../src/brain/sessions.ts'
 import { releaseSessionBackend } from '../src/router/spawn.ts'
 import { sweep } from '../src/router/handlers/timers.ts'
-import { tgChat, tgThread } from '../src/adapters/chat/tg-ids.ts'
+import { tgChat, tgMsg, tgThread } from '../src/adapters/chat/tg-ids.ts'
 import { newTopic } from '../src/brain/topics.ts'
-import { FakeAgent, HOME, flush, harness, textFrom } from './helpers/fakes.ts'
+import { newRouteId, type RoutePending } from '../src/router/shared.ts'
+import { putRoutePending } from '../src/router/handlers/route.ts'
+import { FakeAgent, HOME, OWNER, flush, harness, textFrom } from './helpers/fakes.ts'
 
 const STOLIK = `${HOME}/stolik`
 const GROUP = -1001234567890
@@ -144,6 +146,28 @@ test('a profile without a backend never calls acquire', async () => {
   assert.deepEqual(backends!.releases, [])
 })
 
+test('Stop it on a started backend session releases its slot with the spawn token, once', async () => {
+  const { h, backends } = await dm()
+  // The state a router start leaves behind: a folder picker that knows its started session, and the start queue holding the token.
+  const id = newRouteId()
+  putRoutePending(h.router, id, {
+    mode: 'folder', tmuxName: 'T', folder: STOLIK, folders: [], messageId: tgMsg(20), page: 0,
+  } as unknown as RoutePending)
+  h.router.spawns.set(STOLIK, {
+    project: 'stolik', real: STOLIK, agent: 'opencode', tmuxName: 'T', items: [], timer: null, token: 'tok-1', panePid: null,
+    spec: {} as never, profile: 'gpu',
+  } as never)
+
+  await h.chat.callback({ pressId: 'k1', data: `rt:k:${id}`, message: tgMsg(20), from: OWNER })
+  await flush()
+  assert.deepEqual(backends!.releases, [{ name: 'gpu', key: 'tok-1' }])
+  assert.equal(h.router.spawns.has(STOLIK), false, 'the start queue is dropped')
+
+  await h.chat.callback({ pressId: 'k2', data: `rt:k:${id}`, message: tgMsg(20), from: OWNER })
+  await flush()
+  assert.equal(backends!.releases.length, 1, 'a second Stop it releases nothing')
+})
+
 // Quota gate: a plain message in a folder topic with no live session starts the default profile, if the router may.
 async function topicRouter(defaultProfile: string | undefined, quota: () => Promise<string | null>) {
   const opencodeAgent = new FakeAgent()
@@ -172,5 +196,23 @@ test('quota gate: a default profile with quota claude still applies the check', 
   assert.equal(asked, 1)
   assert.equal(h.agent.startedSessions.length, 0)
   assert.equal(opencodeAgent.startedSessions.length, 0)
+  assert.ok(h.chat.texts().some((t) => t.includes('quota low')))
+})
+
+test('quota gate: a default profile with quota none but no pi agent starts claude, so the Claude quota gate is asked', async () => {
+  let asked = 0
+  const profiles = resolveProfiles({
+    defaultAgent: 'claude',
+    defaultProfile: 'pi-local',
+    profiles: { 'pi-local': { engine: 'pi', model: 'qwen', quota: 'none', pi: { baseUrl: 'http://127.0.0.1:9/v1', contextWindow: 32768, maxTokens: 4096, apiKeyEnv: null, autoResume: false } } },
+  })
+  const h = harness({ profiles, startWhenNoSession: true, quotaRefusal: async () => { asked++; return 'quota low' } })
+  await h.router.start()
+  h.agent.trusted.add(STOLIK)
+  h.platform.dirs.add(STOLIK)
+  await h.chat.inbound(textFrom('stolik: hello there', { messageId: tgMsg(21) }))
+  await flush()
+  assert.equal(asked, 1, 'the claude fallback is gated by the Claude quota')
+  assert.equal(h.agent.startedSessions.length, 0)
   assert.ok(h.chat.texts().some((t) => t.includes('quota low')))
 })

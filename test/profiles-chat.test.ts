@@ -87,6 +87,42 @@ test('/new @nope in a folder topic replies with the unknown-profile text and sta
   assert.deepEqual(h.agent.startedSessions, [])
 })
 
+// A group router with the STOLIK folder topic and no user profiles: only the built-in claude profile exists.
+async function claudeOnlyTopicRouter() {
+  const h = harness({ groupId: tgChat(GROUP), profiles: resolveProfiles({ defaultAgent: 'claude' }), quotaRefusal: async () => null })
+  await h.router.start()
+  h.agent.trusted.add(STOLIK)
+  h.platform.dirs.add(STOLIK)
+  h.router.topics.push(newTopic(tgThread(THREAD), 'stolik', 'stolik', STOLIK))
+  return h
+}
+
+test('no user profiles: /new @src/app.ts fix in a folder topic starts claude and the text keeps the @word', async () => {
+  const h = await claudeOnlyTopicRouter()
+  await h.chat.inbound(textFrom('/new @src/app.ts fix', { chat: topicChat, messageId: tgMsg(5) }))
+  await flush()
+  assert.equal(h.agent.startedSessions.length, 1)
+  const delivered = h.router.spawns.get(STOLIK)?.items.map((i) => i.content) ?? []
+  assert.ok(delivered.some((t) => t.includes('@src/app.ts fix')), `delivered: ${JSON.stringify(delivered)}`)
+})
+
+test('no user profiles: /new @someone hi in a folder topic starts the claude session', async () => {
+  const h = await claudeOnlyTopicRouter()
+  await h.chat.inbound(textFrom('/new @someone hi', { chat: topicChat, messageId: tgMsg(6) }))
+  await flush()
+  assert.equal(h.agent.startedSessions.length, 1)
+  assert.equal(h.chat.texts().some((t) => t.startsWith('No profile named')), false)
+})
+
+test('a user profile is configured: /new @someone hi replies that the profile is unknown and starts nothing', async () => {
+  const { h, opencodeAgent } = await topicRouter()
+  await h.chat.inbound(textFrom('/new @someone hi', { chat: topicChat, messageId: tgMsg(7) }))
+  await flush()
+  assert.deepEqual(h.chat.texts(), ['No profile named someone. /profiles lists them.'])
+  assert.deepEqual(opencodeAgent.startedSessions, [])
+  assert.deepEqual(h.agent.startedSessions, [])
+})
+
 test('alias qw <project>: text starts qwen-local; oc <project>: text still starts the opencode profile', async () => {
   const { h, opencodeAgent } = await started()
   await h.chat.inbound(textFrom('qw stolik: hi', { messageId: tgMsg(5) }))
