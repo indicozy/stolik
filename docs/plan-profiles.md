@@ -149,3 +149,30 @@ backend stop, profiles for addons (modes, digest), Codex and raw endpoints.
   `session.execution.started` (turn start), `session.execution.succeeded|failed|interrupted` (turn end), `session.idle`,
   `session.status {status: {type: "idle"|"retry"}}`. Spec at `GET /openapi.json`.
 - Channel reconnect after a router restart works (see Stage 6 note).
+
+## Stage 6 design (decided 2026-12-10, API facts in docs/pi-durable-notes.md)
+
+- 6a1 host. `package.json` optionalDependencies, exact: `@earendil-works/pi-durable`, `pi-ai`, `chord`, `pi-schema`
+  all `1.8.0`; `engines.node` unchanged (the pi engine checks `process.versions.node >= 22.19` itself).
+  `src/adapters/agent/pi-host.ts` is a node entry script. Input: env `STOLIK_SPAWN_TOKEN` and `STOLIK_PI_SPEC` (JSON:
+  `{ cwd, stateFile, model, readOnly, pi: {baseUrl, contextWindow, maxTokens, apiKeyEnv}, instructions }`). It loads
+  pi-durable with dynamic `import()` (a missing package prints one clear line and exits 3), opens the SQLite file, builds
+  the provider (`run.ts:23-51` shape, provider id `stolik`), installs read-only or coding tools plus a `stolik` extension
+  with `reply`, `read_message`, `close_session` (replay unsafe). It connects to the router socket like the channel script
+  (`src/adapters/channel/channel.ts:147-172`: same socket path helper, backoff 1 s → 15 s, fresh `register` on every
+  connect) with `{ t: 'register', claudePid: null, agent: 'pi', agentPid: process.pid, cwd, spawnToken }`. Each
+  `{ t: 'inbound', content, meta }` becomes `root.submit({ type: 'input', content: <header + content>, whenBusy: 'steer' })`
+  (header text as opencode's, `src/adapters/agent/opencode.ts:297-308`). A watch on `pi.live` sends
+  `{ t: 'turn', busy, at }` on every busy change. SIGTERM / a `close`: `root.abort`, `harness.close`, exit 0.
+  The pure parts (spec parsing, header, tool handlers given a send function, busy diffing) live in
+  `src/adapters/agent/pi-core.ts` so they test without pi-durable.
+- 6a2 engine. `src/adapters/agent/pi.ts` `PiBackend implements AgentBackend`: `startSession(spec)` runs tmux `pi-<project>`
+  with `node <dist>/adapters/agent/pi-host.js` and the env above (`stateFile = <stateDir>/pi/<project>-<token8>.sqlite`);
+  `killSession` sends SIGTERM to the host (then tmux kill); `activity(key)` from the `turn` messages; `answerPermission`
+  false; `available()` = node version ok and `import.meta.resolve('@earendil-works/pi-durable')` works. `src/app.ts`
+  registers it as `agents.pi` only when available. Router socket handler accepts `agent: 'pi'` like opencode and routes
+  `{ t: 'turn' }` to the backend. Profile instructions text = `opencode/skills/stolik/SKILL.md`.
+- 6b lifecycle. Close and idle-close = SIGTERM (abort). Crash: the sweep finds a pi session's host pid gone without a
+  close → post "pi run in <project> was interrupted." with `[Resume]` (or resume at once with `pi.autoResume`); a resume
+  starts a host on the same `stateFile` with `resumeId` set (the host calls `harness.resume()` and does not submit).
+  `/resume` lists `<stateDir>/pi/*.sqlite` newest first next to Claude transcripts.
