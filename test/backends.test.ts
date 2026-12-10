@@ -12,7 +12,7 @@ import type { ResolvedBackend } from '../src/brain/profiles.ts'
 import { Backends, type BackendDeps, type SpawnHandle } from '../src/router/backends.ts'
 
 type Exit = (code: number | null, signal: string | null) => void
-type Proc = { pid: number; kind: 'start' | 'stop'; alive: boolean; ignoreTerm: boolean; exits: Exit[] }
+type Proc = { pid: number; kind: 'start' | 'stop' | 'child'; alive: boolean; ignoreTerm: boolean; exits: Exit[]; group?: number }
 type Timer = { at: number; id: number; cb: () => void }
 type StartMode = 'healthy' | 'hang' | 'fail' | 'throw'
 
@@ -27,8 +27,16 @@ async function harness(opts: { mode?: 'desk' | 'away'; modeThrows?: boolean } = 
     mode: opts.mode ?? ('away' as 'desk' | 'away'),
     nextPid: 40000,
     procs: [] as Proc[],
-    spawns: [] as { argv: string[]; logPath: string }[],
+    spawns: [] as { argv: string[]; logPath: string; aliveAtSpawn: number }[],
     kills: [] as { pid: number; sig: string; at: number }[],
+    // Every kill call, signal 0 included.
+    calls: [] as { pid: number; sig: 0 | NodeJS.Signals }[],
+    // When set, a started process also leaves a child in its group that ignores SIGTERM (an orphan).
+    orphan: false,
+    // When false, the stop argv does not take the started processes down.
+    stopKills: true,
+    // One-shot: the next health probe waits for this gate (outside the in-flight count), then answers 200.
+    gate: null as Promise<void> | null,
     timers: [] as Timer[],
     timerId: 1,
     startMode: 'healthy' as StartMode,
@@ -85,6 +93,12 @@ async function harness(opts: { mode?: 'desk' | 'away'; modeThrows?: boolean } = 
   }
 
   const fetchFn = (async (url: string, init?: RequestInit) => {
+    const gate = st.gate
+    if (gate) {
+      st.gate = null
+      await gate
+      return new Response('ok', { status: 200 })
+    }
     st.inflight++
     try {
       return await fetch(url, init)
@@ -106,12 +120,13 @@ async function harness(opts: { mode?: 'desk' | 'away'; modeThrows?: boolean } = 
   }
 
   const spawn = (argv: string[], o: { logPath: string }): SpawnHandle => {
-    st.spawns.push({ argv, logPath: o.logPath })
+    const aliveAtSpawn = st.procs.filter(x => x.kind === 'start' && x.alive).length
+    st.spawns.push({ argv, logPath: o.logPath, aliveAtSpawn })
     if (st.stopArgv && JSON.stringify(argv) === JSON.stringify(st.stopArgv)) {
       // A stop command: it takes the started processes and the server down, then exits.
       const stopProc = newProc('stop', false)
       setImmediate(() => {
-        for (const p of st.procs) if (p.kind === 'start') die(p, null, 'SIGTERM')
+        if (st.stopKills) for (const p of st.procs) if (p.kind === 'start') die(p, null, 'SIGTERM')
         st.up = false
         die(stopProc, 0, null)
       })
@@ -122,6 +137,10 @@ async function harness(opts: { mode?: 'desk' | 'away'; modeThrows?: boolean } = 
       throw new Error('spawn EACCES')
     }
     const p = newProc('start', st.ignoreTerm)
+    if (st.orphan) {
+      const child = newProc('child', true)
+      child.group = p.pid
+    }
     if (st.startMode === 'healthy') setImmediate(() => (st.up = true))
     if (st.startMode === 'fail') {
       appendFileSync(o.logPath, Array.from({ length: 7 }, (_, i) => `line${i + 1}`).join('\n') + '\n')
@@ -131,13 +150,19 @@ async function harness(opts: { mode?: 'desk' | 'away'; modeThrows?: boolean } = 
   }
 
   const kill = (pid: number, sig: 0 | NodeJS.Signals): void => {
-    const p = st.procs.find(x => x.pid === Math.abs(pid))
-    if (!p || !p.alive) throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' })
+    st.calls.push({ pid, sig })
+    // A negative pid addresses the group -pid: its leader and every process that has that group.
+    const members = pid < 0
+      ? st.procs.filter(x => x.alive && (x.pid === -pid || x.group === -pid))
+      : st.procs.filter(x => x.alive && x.pid === pid)
+    if (members.length === 0) throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' })
     if (sig === 0) return
     st.kills.push({ pid, sig, at: st.t })
-    if (sig === 'SIGTERM' && p.ignoreTerm) return
-    if (p.kind === 'start') st.up = false
-    die(p, null, sig)
+    for (const p of members) {
+      if (sig === 'SIGTERM' && p.ignoreTerm) continue
+      if (p.kind === 'start') st.up = false
+      die(p, null, sig)
+    }
   }
 
   const deps = {
@@ -191,6 +216,12 @@ async function harness(opts: { mode?: 'desk' | 'away'; modeThrows?: boolean } = 
     addLive: (): number => {
       const p = newProc('start', false)
       return p.pid
+    },
+    // The process dies on its own (its exit handlers run, no kill call is made).
+    crash: (pid: number): void => {
+      st.up = false
+      const p = st.procs.find(x => x.pid === pid)
+      if (p) die(p, 1, null)
     },
     writeState: (obj: unknown): void => {
       mkdirSync(join(stateDir, 'backends'), { recursive: true })
