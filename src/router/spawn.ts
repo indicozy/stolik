@@ -198,8 +198,8 @@ export function releaseQueueBackend(router: Router, q: SpawnQueue): void {
 // Gives back the backend slot of a session that is gone (called where the registry drops it). Idempotent.
 export function releaseSessionBackend(router: Router, s: Session): void {
   if (s.backendKey === undefined) return
-  const backend = router.profiles.profiles.get(s.profile)?.backend
-  if (backend) router.backendPool?.release(backend, s.backendKey)
+  // By the key alone: a restored hold may have no profile left, but the backend still holds the key.
+  router.backendPool?.releaseKey(s.backendKey)
   s.backendKey = undefined
 }
 

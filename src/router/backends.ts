@@ -82,6 +82,13 @@ export class Backends {
     this.maybeGrace(name)
   }
 
+  // Releases the slot a key holds on whichever backend holds it (no profile needed). Idempotent.
+  releaseKey(key: string): void {
+    for (const [name, set] of this.sessions) {
+      if (set.has(key)) return this.release(name, key)
+    }
+  }
+
   // The status of a backend as the router last saw it. `up` is the last health answer (undefined before any check).
   status(name: string): BackendStatus {
     return {

@@ -13,7 +13,7 @@ import { tgChat, tgMsg, tgThread } from '../src/adapters/chat/tg-ids.ts'
 import { newTopic } from '../src/brain/topics.ts'
 import { newRouteId, type RoutePending } from '../src/router/shared.ts'
 import { putRoutePending } from '../src/router/handlers/route.ts'
-import { FakeAgent, HOME, OWNER, flush, harness, textFrom } from './helpers/fakes.ts'
+import { FakeAgent, FakeConn, HOME, OWNER, flush, harness, textFrom } from './helpers/fakes.ts'
 
 const STOLIK = `${HOME}/stolik`
 const GROUP = -1001234567890
@@ -24,17 +24,31 @@ const topicChat = { kind: 'home' as const, id: tgChat(GROUP), thread: tgThread(T
 class FakeBackends {
   acquires: Array<{ name: string; key: string }> = []
   releases: Array<{ name: string; key: string }> = []
+  // Keys a router restart left behind (restored holds) and the backend each key holds on.
+  restored = new Map<string, { backend: string; profile: string }>()
+  holds = new Map<string, string>()
   up = true
   result: AcquireResult = { ok: true }
   async acquire(name: string, key: string): Promise<AcquireResult> {
     this.acquires.push({ name, key })
+    if (this.result.ok) this.holds.set(key, name)
     return this.result
   }
   release(name: string, key: string): void {
     this.releases.push({ name, key })
   }
-  claimRestored(_key: string): null {
-    return null
+  releaseKey(key: string): void {
+    const name = this.holds.get(key)
+    if (name === undefined) return
+    this.holds.delete(key)
+    this.releases.push({ name, key })
+  }
+  claimRestored(key: string): { backend: string; profile: string } | null {
+    const hold = this.restored.get(key)
+    if (hold === undefined) return null
+    this.restored.delete(key)
+    this.holds.set(key, hold.backend)
+    return hold
   }
   status(name: string) {
     return { up: this.up, sessions: 0, startedByStolik: false, stopping: false, graceEndsAt: null, name }
@@ -129,6 +143,7 @@ test('a failed spawn gives the backend slot back once', async () => {
 test('a session removed by the sweep releases its slot exactly once (idempotent)', async () => {
   const backends = new FakeBackends()
   const { h } = await dm({ backends })
+  backends.holds.set('tok-1', 'gpu')
   const s = h.router.registry.upsertFromHook(null, STOLIK, h.clock.now())
   s.profile = 'gpu'
   s.backendKey = 'tok-1'
@@ -218,4 +233,43 @@ test('quota gate: a default profile with quota none but no pi agent starts claud
   assert.equal(asked, 1, 'the claude fallback is gated by the Claude quota')
   assert.equal(h.agent.startedSessions.length, 0)
   assert.ok(h.chat.texts().some((t) => t.includes('quota low')))
+})
+
+// A session that ran before a router restart: its spawn token has a restored hold. The register gives it the hold's
+// backend and profile, and its close releases the slot once.
+test('a register with a restored token gives the session its backend and profile; its close releases the backend once', async () => {
+  const backends = new FakeBackends()
+  backends.restored.set('restored-tok', { backend: 'gpu', profile: 'gpu' })
+  const { h, opencodeAgent } = await dm({ backends })
+  opencodeAgent.receive(new FakeConn(), { t: 'register', claudePid: null, agent: 'opencode', agentPid: 6161, cwd: STOLIK, spawnToken: 'restored-tok' })
+  await flush()
+
+  const [s] = h.router.registry.list()
+  assert.equal(s.backendKey, 'restored-tok')
+  assert.equal(s.profile, 'gpu')
+  assert.deepEqual(backends.releases, [], 'a held session keeps its slot')
+
+  h.platform.dead.add(6161)
+  sweep(h.router)
+  assert.equal(h.router.registry.get(s.key), undefined, 'the session was closed')
+  assert.deepEqual(backends.releases, [{ name: 'gpu', key: 'restored-tok' }])
+  sweep(h.router)
+  assert.equal(backends.releases.length, 1, 'a second close releases nothing')
+})
+
+// A restored hold whose profile is gone still releases: the session's end goes by the key, not the profile.
+test('a restored hold whose profile no longer exists still releases on close', async () => {
+  const backends = new FakeBackends()
+  backends.restored.set('gone-tok', { backend: 'retired', profile: 'gone' })
+  const { h, opencodeAgent } = await dm({ backends })
+  opencodeAgent.receive(new FakeConn(), { t: 'register', claudePid: null, agent: 'opencode', agentPid: 6161, cwd: STOLIK, spawnToken: 'gone-tok' })
+  await flush()
+
+  const [s] = h.router.registry.list()
+  assert.equal(s.backendKey, 'gone-tok')
+  assert.equal(h.router.profiles.profiles.has(s.profile), true, 'the session falls back to a profile that exists')
+
+  h.platform.dead.add(6161)
+  sweep(h.router)
+  assert.deepEqual(backends.releases, [{ name: 'retired', key: 'gone-tok' }])
 })
