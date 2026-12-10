@@ -1,7 +1,7 @@
 stolik commands (send them in General):
 /list: live sessions, and the folders you can start one in
 /to <name> <text>: send to a session, or start one in a trusted folder
-/resume: continue an ended session (live ones are listed too)
+/resume: continue an ended session (live ones are listed too); in a topic: that folder only
 /close: close a session (in its topic, as a swipe-reply, or /close <name>); /resume brings it back
 /usage: mode runs and cost today and this week, with the quota pace
 /model [name|default]: the model new sessions start with (running ones keep theirs)

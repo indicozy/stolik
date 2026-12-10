@@ -1,6 +1,6 @@
 // Shared router types, constants and small helpers (moved out of core.ts; behaviour unchanged).
 import { randomBytes } from 'node:crypto'
-import type { Inbound } from '../brain/chat-types.ts'
+import type { Inbound, SendTarget } from '../brain/chat-types.ts'
 import type { ResumeItem } from '../brain/resume.ts'
 import type { AgentKind, SocketConn } from '../ports.ts'
 import type { CallKey } from '../brain/posttool.ts'
@@ -77,7 +77,8 @@ export type RecentPerm = {
 }
 
 // The /resume buttons of one list: the items, by button index. Expires after RESUME_PENDING_TTL_MS.
-export type PendingResume = { items: ResumeItem[]; createdAt: number }
+// `to` is where the picker was sent (a folder topic, or General when unset): the resume's messages go there too.
+export type PendingResume = { items: ResumeItem[]; createdAt: number; to?: SendTarget }
 
 export type SpawnQueue = {
   project: string

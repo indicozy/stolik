@@ -157,6 +157,7 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
       if (silentCmd !== null) return silentInTopic(router, m, topicThread, silentCmd)
       const closeArg = parseCloseArg(m.text)
       if (closeArg !== null) return closeInTopic(router, m, topicThread, closeArg)
+      if (isResumeCommand(m.text)) return resumeInTopic(router, m, topicThread)
     }
     if (m.kind === 'text' && m.text.trim() !== '' && !isCommandText(m.text)) {
       // Group mode: a plain General message is not an answer to a pending ask; only a reply to the ask or a message in
@@ -331,6 +332,18 @@ export async function runCommand(router: Router, cmd: string, m: Inbound, now: n
     case 'close':
       return closeInGeneral(router, m, arg)
   }
+}
+
+// `/resume` (also `/resume@bot`) in a folder topic: the picker of that folder's sessions, sent into the topic.
+function isResumeCommand(text: string): boolean {
+  const c = parseCommandWord(text)
+  return c !== null && c.word.toLowerCase() === 'resume'
+}
+
+async function resumeInTopic(router: Router, m: Inbound, threadId: ThreadId): Promise<void> {
+  const rec = topicForThread(router, threadId)
+  if (!rec || rec.cwd === null) return say(router, NO_FOLDER_TOPIC_TEXT, m.messageId, inboundTarget(router, m))
+  return sendResumeList(router, m.messageId, { cwd: rec.cwd, to: inboundTarget(router, m) })
 }
 
 // `/close [name]` in a folder topic: the arg is the name of a live session of that folder. Null for any other text.

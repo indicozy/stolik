@@ -193,6 +193,8 @@ Attachments: files received or sent in chat go to `~/Documents/notes/telegram/at
 
 Sessions without a channel (Remote Control) never register with the bot, so they get no topic. `/resume` shows them with the Remote Control hint (decided 2026-11-14, coordinator).
 
+`/resume` typed in a folder topic shows that folder's sessions in the topic; in General it shows all of them in the picker.
+
 ### 4.2 Where things go
 
 | Destination | Content |

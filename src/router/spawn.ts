@@ -9,6 +9,7 @@ import { randomBytes } from 'node:crypto'
 import { basename } from 'node:path'
 import type { Inbound } from '../brain/chat-types.ts'
 import type { AgentKind } from '../ports.ts'
+import type { SendTarget } from '../brain/chat-types.ts'
 import { isResumeId, type ResumeItem } from '../brain/resume.ts'
 import { deliver, send } from './deliver.ts'
 import { errMsg } from './log.ts'
@@ -232,20 +233,20 @@ export async function spawnTimeout(router: Router, real: string, armed: SpawnQue
 
 // Starts `claude --resume <id>` in tmux, after the same checks /to makes (folder, trust, spawn cap). The session
 // is then watched for the development-channels dialog, like a new spawn.
-export async function resumeEnded(router: Router, it: ResumeItem): Promise<void> {
+export async function resumeEnded(router: Router, it: ResumeItem, to: SendTarget = {}): Promise<void> {
   const title = it.title
-  if (!isResumeId(it.id)) return say(router, `Can't resume ${title}: its session id is not valid.`)
-  if (router.resumingIds.has(it.id)) return say(router, `${title} is already being resumed.`)
-  if (router.platform.fileInfo(it.path) === null) return say(router, `Can't resume ${title}: its transcript is gone.`)
+  if (!isResumeId(it.id)) return say(router, `Can't resume ${title}: its session id is not valid.`, undefined, to)
+  if (router.resumingIds.has(it.id)) return say(router, `${title} is already being resumed.`, undefined, to)
+  if (router.platform.fileInfo(it.path) === null) return say(router, `Can't resume ${title}: its transcript is gone.`, undefined, to)
   const real = router.platform.realpath(it.cwd)
-  if (real === null || !router.platform.isDirectory(real)) return say(router, `Can't resume ${title}: its folder ${it.cwd} no longer exists.`)
+  if (real === null || !router.platform.isDirectory(real)) return say(router, `Can't resume ${title}: its folder ${it.cwd} no longer exists.`, undefined, to)
   const folder = basename(real)
   if (!router.agent.isTrusted(real)) {
-    return say(router, `${folder} hasn't been trusted yet — open it once at the desk to trust it`)
+    return say(router, `${folder} hasn't been trusted yet — open it once at the desk to trust it`, undefined, to)
   }
-  if (router.spawns.has(real)) return say(router, `${folder} is still starting; try again in a moment.`)
+  if (router.spawns.has(real)) return say(router, `${folder} is still starting; try again in a moment.`, undefined, to)
   if (runningSpawns(router) >= router.maxSpawnedSessions) {
-    return say(router, `Not resuming ${title}: ${router.maxSpawnedSessions} router-started sessions are already running.`)
+    return say(router, `Not resuming ${title}: ${router.maxSpawnedSessions} router-started sessions are already running.`, undefined, to)
   }
   // The transcript id and the queue entry are reserved before the start (no await in between), as spawnFor does. Both
   // are released when the session registers or the start fails (failSpawn, flushSpawn).
@@ -265,5 +266,5 @@ export async function resumeEnded(router: Router, it: ResumeItem): Promise<void>
   }
   router.audit.event({ event: 'resume', project: folder })
   watchStart(router, real, q)
-  await sayStatus(router, `🔁 Resuming ${title} as ${tmuxName} (${folder})…`)
+  await sayStatus(router, `🔁 Resuming ${title} as ${tmuxName} (${folder})…`, undefined, to)
 }

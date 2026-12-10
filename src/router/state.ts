@@ -544,7 +544,7 @@ export function helpText(w: Words): string {
     `stolik commands (send them in ${w.lobby}):`,
     `${s}list: live sessions, and the folders you can start one in`,
     `${s}to <name> <text>: send to a session, or start one in a trusted folder`,
-    `${s}resume: continue an ended session (live ones are listed too)`,
+    `${s}resume: continue an ended session (live ones are listed too); in a topic: that folder only`,
     `${s}close: close a session (in its ${w.thread}, as a swipe-reply, or ${s}close <name>); ${s}resume brings it back`,
     `${s}usage: mode runs and cost today and this week, with the quota pace`,
     `${s}model [name|default]: the model new sessions start with (running ones keep theirs)`,
