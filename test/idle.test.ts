@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { idleVerdict, isBashToolArgv, lastActivityAt, pendingSchedule, type IdleInput } from '../src/brain/idle.ts'
+import { activityVerdict, idleVerdict, isBashToolArgv, lastActivityAt, pendingSchedule, type IdleInput } from '../src/brain/idle.ts'
 import { latestTranscriptMtime } from '../src/adapters/transcripts.ts'
 
 const SNAP = '/home/u/.claude/shell-snapshots/snapshot-zsh-1794985561732-5auxiy.sh'
@@ -127,4 +127,14 @@ test('latestTranscriptMtime: the newest of the session file and its subagent tra
   } finally {
     rmSync(home, { recursive: true, force: true })
   }
+})
+
+test('activityVerdict: a turn feed says busy, unknown, recent or idle', () => {
+  const act = { now: NOW, idleMs: IDLE_MS, lastActive: NOW - 3 * IDLE_MS, lastSentAt: NOW - 3 * IDLE_MS, lastActiveAt: NOW - 3 * IDLE_MS }
+  assert.deepEqual(activityVerdict({ ...act, busy: true }), { idle: false, reason: 'in turn' })
+  assert.deepEqual(activityVerdict({ ...act, busy: null }), { idle: false, reason: 'activity unknown' })
+  assert.deepEqual(activityVerdict({ ...act, busy: false, lastActiveAt: NOW - 1000 }), { idle: false, reason: 'recent activity' })
+  assert.deepEqual(activityVerdict({ ...act, busy: false, lastActive: NOW - 10 }), { idle: false, reason: 'recent activity' })
+  assert.deepEqual(activityVerdict({ ...act, busy: false }), { idle: true })
+  assert.deepEqual(activityVerdict({ ...act, busy: false, lastActiveAt: null }), { idle: true })
 })

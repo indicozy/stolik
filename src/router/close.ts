@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { latestTranscriptMtime, transcriptPath } from '../adapters/transcripts.ts'
 import { ChatError, type ButtonPress } from '../brain/chat-types.ts'
 import { MINUTE } from '../brain/common.ts'
-import { idleVerdict, type IdleVerdict } from '../brain/idle.ts'
+import { activityVerdict, idleVerdict, type IdleVerdict } from '../brain/idle.ts'
 import { logSessionOut } from './approvals.ts'
 import { errMsg } from './log.ts'
 import type { Router } from './core.ts'
@@ -109,6 +109,19 @@ export function sweepIdle(router: Router, now: number): void {
 // A session kept busy by a pending wake-up stays so for as long as its transcript does not change: its verdict is kept
 // per mtime, so the sweep (every 30 s) does not read the same file again.
 function idleCheck(router: Router, s: Session, pid: number, now: number, idleMs: number): IdleVerdict {
+  // A backend with a turn feed (opencode) says busy or idle itself; a session of another kind has no transcript to read.
+  const backend = router.agentFor(s.key)
+  if (s.agent !== 'claude' && backend.activity) {
+    const act = backend.activity(s.key)
+    return activityVerdict({
+      busy: act?.busy ?? null,
+      lastActiveAt: act?.lastActiveAt ?? null,
+      lastActive: s.lastActive,
+      lastSentAt: s.lastSentAt,
+      now,
+      idleMs,
+    })
+  }
   const base = {
     // The raw flag, not turnBusy: a turn whose Stop hook never came is busy until its idle_prompt, not after 15 minutes.
     inTurn: s.inTurn,

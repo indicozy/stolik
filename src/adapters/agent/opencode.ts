@@ -18,6 +18,7 @@ import { errMsg, warn } from '../../router/log.ts'
 import { pidAlive } from '../platform/process.ts'
 import { exactTarget, killTmuxSession, paneTail as tmuxPaneTail, paneTailLines, runTmux, startTmux, tmuxPanePid, type ServerLauncher, type StartupOutcome, type TmuxRun } from '../tmux.ts'
 import { ocFetch, redact, type OcEndpoint } from './opencode-http.ts'
+import { OcEventStream } from './opencode-events.ts'
 
 // The file of the running servers, in the state folder.
 export const SERVERS_FILE = 'opencode-servers.json'
@@ -213,6 +214,8 @@ export class OpencodeBackend implements AgentBackend {
   private readonly sessions = new Map<SessionKey, SocketConn>()
   // A server whose boot is running -> the messages held for it. An entry is removed when the boot posts them or gives up.
   private readonly booting = new Map<OcServer, Queued[]>()
+  // A server -> the event stream of its session (started once the session exists, stopped when the server is forgotten).
+  private readonly streams = new Map<OcServer, OcEventStream>()
 
   constructor(opts: OpencodeBackendOptions) {
     this.stateDir = opts.stateDir
@@ -267,6 +270,13 @@ export class OpencodeBackend implements AgentBackend {
 
   isConnected(key: SessionKey): boolean {
     return this.sessions.has(key)
+  }
+
+  // The turn state of a session, from its server's event stream (null until the first sync, or when it has no session).
+  activity(key: SessionKey): { busy: boolean; lastActiveAt: number } | null {
+    const rec = this.bindings.get(key)
+    const stream = rec ? this.streams.get(rec) : undefined
+    return stream?.snapshot() ?? null
   }
 
   // True when the server's tmux session is one this backend started (its record is kept here).
@@ -379,6 +389,7 @@ export class OpencodeBackend implements AgentBackend {
         warn(`opencode session ${rec.tmuxName} runs without the stolik skill: ${redact(errMsg(e), rec.password)}`, 'opencode')
       }
       if (!this.servers.includes(rec)) return
+      this.watch(rec, id)
       this.flushHeld(rec)
       await this.openTui(rec)
     } catch (e) {
@@ -433,7 +444,22 @@ export class OpencodeBackend implements AgentBackend {
     if (rec) this.forget(rec)
   }
 
+  // Follows the session's turn state: its server's event stream (a failure is logged, and the stream reconnects).
+  private watch(rec: OcServer, sessionId: string): void {
+    const stream = new OcEventStream({
+      endpoint: rec,
+      sessionId,
+      fetchImpl: this.fetchImpl,
+      now: this.now,
+      onError: (text) => warn(`opencode session ${rec.tmuxName} event stream: ${text}`, 'opencode'),
+    })
+    this.streams.set(rec, stream)
+    void stream.start()
+  }
+
   private forget(rec: OcServer): void {
+    this.streams.get(rec)?.stop()
+    this.streams.delete(rec)
     this.removeEnv(rec.token)
     this.servers = this.servers.filter((r) => r !== rec)
     for (const [key, bound] of this.bindings) if (bound === rec) this.bindings.delete(key)

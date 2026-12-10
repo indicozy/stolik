@@ -33,7 +33,7 @@ export async function ocFetch(
   }
 }
 
-function basicAuth(password: string): string {
+export function basicAuth(password: string): string {
   return 'Basic ' + Buffer.from(`opencode:${password}`).toString('base64')
 }
 

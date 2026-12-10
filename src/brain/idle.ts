@@ -80,3 +80,25 @@ export function idleVerdict(input: IdleInput): IdleVerdict {
   if (pendingSchedule(input.transcriptText)) return { idle: false, reason: 'scheduled wake-up' }
   return { idle: true }
 }
+
+export interface ActivityInput {
+  // The backend's turn state: busy is null when it is not known (no sync yet), lastActiveAt null when no event was seen.
+  busy: boolean | null
+  lastActiveAt: number | null
+  // The router's own clock marks for the session: its last activity and the last message sent to it.
+  lastActive: number
+  lastSentAt: number
+  now: number
+  // The idle threshold in milliseconds.
+  idleMs: number
+}
+
+// The idle verdict for a session whose turn state comes from its backend (opencode: the event stream), not a transcript.
+// Unknown state counts as busy, like every other check that cannot run.
+export function activityVerdict(input: ActivityInput): IdleVerdict {
+  if (input.busy === null) return { idle: false, reason: 'activity unknown' }
+  if (input.busy) return { idle: false, reason: 'in turn' }
+  const last = Math.max(input.lastActive, input.lastSentAt, input.lastActiveAt ?? 0)
+  if (input.now - last < input.idleMs) return { idle: false, reason: 'recent activity' }
+  return { idle: true }
+}

@@ -87,6 +87,9 @@ export interface AgentBackend {
   // Gives a session's spawn token to the backend that started it (optional: only a backend with router-started sessions
   // that register with a token needs it). Called right after attachSession when the register carries a token.
   bindToken?(key: SessionKey, spawnToken: string): void
+  // The session's turn state, for idle close (optional: a backend without a turn feed omits it). `busy` is true while a turn
+  // runs; `lastActiveAt` is the epoch ms of the last event seen. Null when the state is not known yet.
+  activity?(sessionKey: SessionKey): { busy: boolean; lastActiveAt: number } | null
   isConnected(key: SessionKey): boolean
   // Delivers an inbound user message to a connected session. Returns false when the session is not connected.
   sendToSession(key: SessionKey, content: string, meta: Record<string, string>): boolean
