@@ -80,6 +80,8 @@ export function resolveProfiles(cfg: ConfigInput): ResolvedProfiles {
   const userProfiles = cfg.profiles ?? {}
   const profiles = new Map<string, ResolvedProfile>()
   for (const [name, p] of Object.entries(userProfiles)) {
+    // The built-in names keep their engine: /resume and the defaults look them up by name.
+    if ((name === 'claude' || name === 'opencode') && p.engine !== name) throw new Error(`profile "${name}" must use engine ${name}`)
     if (p.backend !== undefined && !backends.has(p.backend)) {
       throw new Error(`profile "${name}": backend "${p.backend}" is not defined in backends`)
     }

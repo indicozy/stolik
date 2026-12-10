@@ -294,3 +294,11 @@ test('profiles: readOnly is accepted, defaults to false, and resolves onto the p
   assert.equal(r.profiles.get('claude')!.readOnly, false, 'the implicit claude profile is writable')
   assert.throws(() => parseTgConfig({ profiles: { p: { engine: 'claude', model: 'x', readOnly: 'yes' } } }))
 })
+
+test('profiles: a profile named claude or opencode must keep its engine', () => {
+  assert.throws(() => parseTgConfig({ profiles: { claude: { engine: 'pi', model: 'x' } } }), /profile "claude" must use engine claude/)
+  assert.throws(() => parseTgConfig({ profiles: { opencode: { engine: 'claude', model: 'x' } } }), /profile "opencode" must use engine opencode/)
+  const r = resolveProfiles(parseTgConfig({ profiles: { claude: { engine: 'claude', model: 'x' } } }))
+  assert.equal(r.profiles.get('claude')!.engine, 'claude')
+  assert.equal(r.profiles.get('claude')!.implicit, false)
+})

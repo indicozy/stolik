@@ -2,7 +2,7 @@
 // that profiles point at (`ResolvedBackend`, src/brain/profiles.ts). Everything that touches the OS comes in through
 // `BackendDeps`, so the tests run it with a fake clock, a fake spawn and a real local HTTP server.
 import { spawn as cpSpawn } from 'node:child_process'
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, truncateSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { ResolvedBackend } from '../brain/profiles.ts'
 
@@ -33,6 +33,10 @@ const POLL_MS = 2000
 const STOP_WAIT_MS = 15000
 const STOP_STEP_MS = 1000
 const TAIL_LINES = 5
+// The tail of a failed start reads only this many bytes from the end of the log.
+const TAIL_BYTES = 4096
+// A backend log over this size is cut to nothing at the next start.
+const LOG_MAX_BYTES = 1024 * 1024
 // A session that is restored from state.json must register again within this long, or its hold is dropped.
 const RESTORED_CLAIM_MS = 5 * 60_000
 // state.json: `backends` (the pids) and `holds` (session key -> backend and profile). Files without a version are the old pid-only map.
@@ -517,10 +521,21 @@ export class Backends {
 
   private tail(logPath: string): string {
     let text: string
+    let fd: number
     try {
-      text = readFileSync(logPath, 'utf8')
+      fd = openSync(logPath, 'r')
     } catch {
       return ''
+    }
+    try {
+      const start = Math.max(0, statSync(logPath).size - TAIL_BYTES)
+      const buf = Buffer.alloc(TAIL_BYTES)
+      const n = readSync(fd, buf, 0, TAIL_BYTES, start)
+      text = buf.subarray(0, n).toString('utf8')
+    } catch {
+      return ''
+    } finally {
+      closeSync(fd)
     }
     return text.replace(/\n+$/, '').split('\n').slice(-TAIL_LINES).join('\n')
   }
@@ -549,6 +564,12 @@ export class Backends {
 
 // The real spawn for the router: detached (its own process group), output appended to the log file.
 export function nodeSpawn(argv: string[], opts: { logPath: string }): SpawnHandle {
+  // A log that grew past LOG_MAX_BYTES is cut to nothing at each start: it keeps only the current run.
+  try {
+    if (statSync(opts.logPath).size > LOG_MAX_BYTES) truncateSync(opts.logPath)
+  } catch {
+    // no log yet
+  }
   const fd = openSync(opts.logPath, 'a')
   try {
     const child = cpSpawn(argv[0], argv.slice(1), { detached: true, stdio: ['ignore', fd, fd] })

@@ -3,13 +3,13 @@
 // node:http server on 127.0.0.1 that the test brings up and down. Import the isolation helper first.
 import './helpers/isolate.ts'
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { it } from 'node:test'
 import type { ResolvedBackend } from '../src/brain/profiles.ts'
-import { Backends, type BackendDeps, type SpawnHandle } from '../src/router/backends.ts'
+import { Backends, type BackendDeps, nodeSpawn, type SpawnHandle } from '../src/router/backends.ts'
 
 type Exit = (code: number | null, signal: string | null) => void
 type Proc = { pid: number; kind: 'start' | 'stop' | 'child'; alive: boolean; ignoreTerm: boolean; exits: Exit[]; group?: number }
@@ -729,4 +729,35 @@ it('M10c: a start that times out and ignores SIGTERM is killed before a retry sp
     [-p1, 'SIGTERM'],
     [-p1, 'SIGKILL'],
   ])
+})
+
+it('a failed start quotes only the end of a large log, not the whole file', async t => {
+  const h = await harness()
+  t.after(() => h.close())
+  const logPath = join(h.stateDir, 'backends', 'big.log')
+  mkdirSync(join(h.stateDir, 'backends'), { recursive: true })
+  writeFileSync(logPath, 'EARLY\n' + 'filler\n'.repeat(300000))
+  h.st.startMode = 'throw'
+  const b = h.open(h.cfg())
+  const r = await b.acquire('big', 'k1')
+  assert.equal(r.ok, false)
+  const reason = (r as { reason: string }).reason
+  assert.ok(reason.length < 4200, `reason is ${reason.length} chars`)
+  assert.ok(reason.endsWith('boom'))
+  assert.ok(!reason.includes('EARLY'))
+})
+
+it('nodeSpawn cuts a log over 1 MB to nothing at start and keeps a smaller one', async t => {
+  const dir = mkdtempSync(join(import.meta.dirname, '.tmp-nodespawn-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const big = join(dir, 'big.log')
+  writeFileSync(big, 'x'.repeat(1024 * 1024 + 1))
+  const h1 = nodeSpawn([process.execPath, '-e', ''], { logPath: big })
+  assert.equal(statSync(big).size, 0)
+  await new Promise<void>(resolve => h1.onExit(() => resolve()))
+  const small = join(dir, 'small.log')
+  writeFileSync(small, 'y'.repeat(1000))
+  const h2 = nodeSpawn([process.execPath, '-e', ''], { logPath: small })
+  assert.equal(statSync(small).size, 1000)
+  await new Promise<void>(resolve => h2.onExit(() => resolve()))
 })
