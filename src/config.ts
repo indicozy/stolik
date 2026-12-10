@@ -243,9 +243,17 @@ const profileName = z
   .string()
   .regex(PROFILE_NAME_RE, 'must be 1 to 32 characters: lower-case letters, digits and dashes, starting with a letter or digit')
 const argv = z.array(z.string().min(1))
+// A URL the router or a pi host calls: http or https only (ftp and file URLs load but never work).
+const HTTP_URL = z.string().url().refine((u) => /^https?:\/\//.test(u), 'must be an http:// or https:// URL')
+// An env key a profile may pass to the claude process: a shell name, not STOLIK_* (those are stolik's own).
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+const EnvKey = z
+  .string()
+  .regex(ENV_KEY_RE, 'must be an environment variable name (letters, digits, underscore; not starting with a digit)')
+  .refine((k) => !k.startsWith('STOLIK_'), 'must not start with STOLIK_ (stolik sets those)')
 const PiSchema = z
   .object({
-    baseUrl: z.string().url(),
+    baseUrl: HTTP_URL,
     contextWindow: z.number().int().positive(),
     maxTokens: z.number().int().positive(),
     apiKeyEnv: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'must be an environment variable name').nullable().default(null),
@@ -264,17 +272,27 @@ export const ProfileSchema = z
     backend: profileName.optional(),
     aliases: z.array(profileName).optional(),
     quota: z.enum(['claude', 'none']).optional(),
-    env: z.record(z.string(), z.string()).optional(),
+    env: z.record(EnvKey, z.string()).optional(),
     pi: PiSchema.optional(),
   })
   .strict()
+  .superRefine((p, ctx) => {
+    // The model must suit the engine: a claude model is an alias or id after --model; an opencode model is provider/model.
+    if (p.model === undefined) return
+    if (p.engine === 'claude' && !MODEL_RE.test(p.model)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['model'], message: 'a claude model must be an alias or id such as sonnet (no leading dash)' })
+    }
+    if (p.engine === 'opencode' && !OPENCODE_MODEL_RE.test(p.model)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['model'], message: 'an opencode model must be provider/model' })
+    }
+  })
 export const BackendSchema = z
   .object({
     // argv, never a shell string. Null: stolik does not start this backend.
     start: argv.min(1).nullable().default(null),
     // Null: stolik SIGTERMs the process group it started.
     stop: argv.min(1).nullable().default(null),
-    health: z.string().url().nullable().default(null),
+    health: HTTP_URL.nullable().default(null),
     launchPrefix: argv.default([]),
     desk: z.enum(['refuse', 'allow']).default('refuse'),
     maxSessions: z.number().int().min(1).max(50).default(2),
@@ -282,6 +300,7 @@ export const BackendSchema = z
     startTimeoutSec: z.number().int().min(1).max(3600).default(180),
   })
   .strict()
+  .refine((b) => b.start === null || b.health !== null, { message: 'a backend with start needs a health URL to tell when it is up', path: ['health'] })
 
 export const TgConfigSchema = z
   .object({

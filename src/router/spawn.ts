@@ -190,7 +190,7 @@ async function admitBackend(router: Router, backend: string, q: SpawnQueue, repl
 }
 
 // Gives back the backend slot a queued start holds. Idempotent (Backends.release).
-function releaseQueueBackend(router: Router, q: SpawnQueue): void {
+export function releaseQueueBackend(router: Router, q: SpawnQueue): void {
   const backend = router.profiles.profiles.get(q.profile)?.backend
   if (backend) router.backendPool?.release(backend, q.token)
 }

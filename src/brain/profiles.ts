@@ -63,6 +63,12 @@ export function profileByWord(resolved: Pick<ResolvedProfiles, 'profiles'>, word
   return null
 }
 
+// True when the config defines a profile of its own (the implicit claude and opencode ones do not count).
+export function hasUserProfiles(resolved: Pick<ResolvedProfiles, 'profiles'>): boolean {
+  for (const p of resolved.profiles.values()) if (!p.implicit) return true
+  return false
+}
+
 // Resolves the profile and backend sets of a validated config. Throws an Error naming the profile, backend or alias at fault.
 export function resolveProfiles(cfg: ConfigInput): ResolvedProfiles {
   const backends = new Map<string, ResolvedBackend>()

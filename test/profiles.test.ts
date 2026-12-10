@@ -248,3 +248,34 @@ test('profiles: docs/example-profiles.jsonc parses through the schema and resolv
   assert.equal(r.backends.get('basalt-qwen4')!.startTimeoutSec, 180)
   assert.equal(r.backends.get('basalt-qwen4')!.desk, 'refuse')
 })
+
+test('profiles: a backend with start and no health URL is rejected (the router cannot tell when it is up)', () => {
+  assert.throws(() => parseTgConfig({ backends: { b: { start: ['/bin/run.sh'] } } }), /needs a health URL/)
+  assert.doesNotThrow(() => parseTgConfig({ backends: { b: { start: ['/bin/run.sh'], health: 'http://127.0.0.1:8081/v1/models' } } }))
+  assert.doesNotThrow(() => parseTgConfig({ backends: { b: { health: null } } }))
+})
+
+test('profiles: a health URL or a pi baseUrl that is not http or https is rejected', () => {
+  assert.throws(() => parseTgConfig({ backends: { b: { health: 'ftp://127.0.0.1/x' } } }), /backends\.b\.health/)
+  assert.throws(() => parseTgConfig({ backends: { b: { health: 'file:///etc/passwd' } } }), /backends\.b\.health/)
+  const pi = { contextWindow: 1, maxTokens: 1 }
+  assert.throws(() => parseTgConfig({ profiles: { p: { engine: 'pi', model: 'x', pi: { ...pi, baseUrl: 'file:///x' } } } }), /baseUrl/)
+  assert.doesNotThrow(() => parseTgConfig({ profiles: { p: { engine: 'pi', model: 'x', pi: { ...pi, baseUrl: 'https://h.example/v1' } } } }))
+})
+
+test('profiles: a claude model that starts with a dash is rejected (it would read as a flag)', () => {
+  assert.throws(() => parseTgConfig({ profiles: { p: { engine: 'claude', model: '--dangerously-skip' } } }), /a claude model must be an alias or id/)
+  assert.doesNotThrow(() => parseTgConfig({ profiles: { p: { engine: 'claude', model: 'claude-sonnet-4-5' } } }))
+})
+
+test('profiles: an opencode model without a slash is rejected; spaces after the slash are accepted', () => {
+  assert.throws(() => parseTgConfig({ profiles: { p: { engine: 'opencode', model: 'qwen' } } }), /an opencode model must be provider\/model/)
+  assert.doesNotThrow(() => parseTgConfig({ profiles: { p: { engine: 'opencode', model: 'basalt-qwen4/Qwen4 35B A3B' } } }))
+})
+
+test('profiles: an env key that is not a shell name, or is a STOLIK_ key, is rejected', () => {
+  assert.throws(() => parseTgConfig({ profiles: { p: { engine: 'claude', model: 'x', env: { 'A=B': 'x' } } } }), /environment variable name/)
+  assert.throws(() => parseTgConfig({ profiles: { p: { engine: 'claude', model: 'x', env: { 'bad-key': 'x' } } } }), /environment variable name/)
+  assert.throws(() => parseTgConfig({ profiles: { p: { engine: 'claude', model: 'x', env: { STOLIK_SOCKET: 'x' } } } }), /must not start with STOLIK_/)
+  assert.doesNotThrow(() => parseTgConfig({ profiles: { p: { engine: 'claude', model: 'x', env: { ANTHROPIC_LOG: 'debug' } } } }))
+})

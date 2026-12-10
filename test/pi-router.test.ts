@@ -140,3 +140,29 @@ test('a turn message from a claude session is ignored (no backend call, no activ
   assert.equal(pi.turn, null)
   assert.equal(s.lastActive, before)
 })
+
+// A pid from a pi host that is not a real process (0, -1 address groups; fractions and strings are not pids) is not kept.
+test('a pi register with a pid that is not a process id (0, 1, -5, 1.5, "12") keeps no pid', async () => {
+  for (const bad of [0, 1, -5, 1.5, '12' as unknown as number]) {
+    const pi = new PiFeedAgent()
+    const h = harness({ piAgent: pi, profiles: PROFILES })
+    await h.router.start()
+    h.platform.dirs.add(PI_PROJ)
+    pi.receive(new FakeConn(), { t: 'register', claudePid: null, agent: 'pi', agentPid: bad, cwd: PI_PROJ })
+    await flush()
+    const s = h.router.registry.list().find((x) => x.agent === 'pi')
+    assert.ok(s, `the session is registered with agentPid ${String(bad)}`)
+    assert.equal(s.pid, null, `agentPid ${String(bad)} is treated as unknown`)
+  }
+})
+
+// A turn stamped in the future (a host clock ahead) is clamped to now, so the session still goes idle and closes.
+test('a pi turn with a future timestamp is clamped to now, so the idle close still happens', async () => {
+  const h = await piSession()
+  const future = h.clock.now() + 10 * 60 * MINUTE
+  h.pi.receive(h.conn, { t: 'turn', busy: false, at: future })
+  await flush()
+  assert.equal(h.pi.turn?.lastActiveAt, h.clock.now(), 'the turn is recorded at now, not in the future')
+  await run(h, 60)
+  assert.deepEqual(signalsTo(h, PI_PID).map((x) => x.sig), ['SIGTERM'], 'closed 60 minutes after the turn')
+})

@@ -12,7 +12,8 @@ import { basename, join } from 'node:path'
 import type { ButtonPress, Inbound } from '../../brain/chat-types.ts'
 import type { MessageId } from '../../brain/chat-types.ts'
 import { autoStartAllowed, folderPage, lastActivity, orderFolders, plainTarget } from '../../brain/route.ts'
-import { profileByWord } from '../../brain/profiles.ts'
+import { hasUserProfiles, profileByWord } from '../../brain/profiles.ts'
+import { PROFILE_NAME_RE } from '../../config.ts'
 import { nameHit, quoteData } from '../../brain/route-match.ts'
 import type { RoutePayload } from '../../ports.ts'
 import { startableDirs, prepare, send, deliverable } from '../deliver.ts'
@@ -20,7 +21,7 @@ import { errMsg } from '../log.ts'
 import { recordMsg, logRouteDecision, say } from '../send.ts'
 import { inboundTarget } from '../topics.ts'
 import { newRouteId, type Answer, type Prepared, type RoutePending } from '../shared.ts'
-import { spawnFor, startingProfile, startingText } from '../spawn.ts'
+import { releaseQueueBackend, spawnFor, startingProfile, startingText } from '../spawn.ts'
 import { tmuxNameFor } from '../../adapters/tmux.ts'
 import {
   FORWARD_PREFIX, askOrder, folderLabels, folderPageRows, idleRows, launchRows, pickerRows, profileRows, resolveProject, routeRows, sendRows, startRows, availableProfiles, type LaunchProfile,
@@ -129,16 +130,17 @@ async function routeByName(router: Router, live: Session[], alive: Session[], m:
 // Why an auto-start may not happen now: the quota gate first (a refusal, or an unknown quota, gives its reason), then the
 // one-per-5-minutes cap. Null when the auto-start may go ahead.
 async function autoStartBlock(router: Router): Promise<string | null> {
-  const quota = await quotaBlock(router)
+  const quota = await quotaBlock(router, autoStartProfile(router))
   if (quota !== null) return quota
   if (!autoStartAllowed(router.lastAutoStartAt, router.clock.now())) return 'one auto-start every 5 minutes'
   return null
 }
 
 // The quota gate alone (an explicit folder, such as a topic, has no 5-minute cap): the refusal reason, or null.
-export async function quotaBlock(router: Router): Promise<string | null> {
-  // The gate is for a start on the claude quota: a default profile with quota none starts without it.
-  if (router.profiles.profiles.get(router.profiles.defaultName)?.quota !== 'claude') return null
+// `profile` is the profile that will actually start (after any claude fallback), not necessarily the configured default.
+export async function quotaBlock(router: Router, profile: string): Promise<string | null> {
+  // The gate is for a start on the claude quota: a profile with quota none starts without it.
+  if (router.profiles.profiles.get(profile)?.quota !== 'claude') return null
   const refusal = await router.quotaRefusal({ retry: true }).catch(() => 'the quota is not known')
   if (refusal !== null) return refusal || 'the quota refused'
   return null
@@ -321,8 +323,12 @@ export async function askWhich(router: Router, sessions: Session[], m: Inbound, 
 // The text after the prefix is the new session's first message.
 export async function startNewFromPrefix(router: Router, name: string | undefined, body: string, m: Inbound, prepared?: Prepared): Promise<void> {
   // "new <project> @profile:" starts that folder with the named profile, at once (no buttons).
-  const mention = name === undefined ? null : /^(.*?)\s+@([^\s@]+)$/.exec(name)
-  if (mention) return startProfileFromPrefix(router, mention[2], mention[1], body, m, prepared)
+  const found = name === undefined ? null : /^(.*?)\s+@([^\s@]+)$/.exec(name)
+  // An unknown word is plain text (the project name) unless the config has profiles of its own, then it is refused.
+  const mention = found && PROFILE_NAME_RE.test(found[2].toLowerCase()) ? found : null
+  if (mention && (profileByWord(router.profiles, mention[2]) !== null || hasUserProfiles(router.profiles))) {
+    return startProfileFromPrefix(router, mention[2], mention[1], body, m, prepared)
+  }
   const ready: Prepared | null = prepared ? { body, meta: prepared.meta } : await prepare(router, m, body)
   if (!ready) return
   const target = inboundTarget(router, m)
@@ -505,6 +511,7 @@ export async function stopStarted(router: Router, id: string, p: RoutePending, a
   const q = router.spawns.get(folder)
   if (q && q.tmuxName === tmuxName) {
     if (q.timer !== null) router.clock.clearTimer(q.timer)
+    releaseQueueBackend(router, q)
     router.spawns.delete(folder)
   }
   p.tmuxName = undefined

@@ -109,9 +109,11 @@ export function bind(router: Router, conn: SocketConn, s: Session): void {
 export function onTurn(router: Router, conn: SocketConn, msg: ChTurn): void {
   const s = router.connSession.get(conn)
   if (!s || s.agent !== 'pi' || typeof msg.busy !== 'boolean' || !router.hasAgent('pi')) return
-  const at = typeof msg.at === 'number' ? msg.at : router.clock.now()
+  // The host's clock is not trusted past now: a future `at` would keep the session "recently active" forever.
+  const now = router.clock.now()
+  const at = typeof msg.at === 'number' && Number.isFinite(msg.at) ? Math.min(msg.at, now) : now
   router.agentOf('pi').noteTurn?.(s.key, msg.busy, at)
-  s.lastActive = router.clock.now()
+  s.lastActive = now
   s.lastActiveBy = 'turn'
 }
 
@@ -124,8 +126,10 @@ export function onRegister(router: Router, conn: SocketConn, msg: ChRegister): v
     router.audit.event({ event: 'register_ignored', reason: `no-${backend}-backend` })
     return
   }
-  const pidField = backend !== 'claude' ? msg.agentPid : msg.claudePid
-  const pid = typeof pidField === 'number' ? pidField : null
+  // A pid from a non-claude host is signalled later (kill, pidAlive): only an integer above 1 is kept (0 and -1 address groups).
+  const pid = backend !== 'claude'
+    ? (Number.isInteger(msg.agentPid) && msg.agentPid! > 1 ? msg.agentPid! : null)
+    : (typeof msg.claudePid === 'number' ? msg.claudePid : null)
   // A non-claude session has no claude process to check.
   if (backend === 'claude' && !router.agent.isInteractive(pid)) {
     // Non-interactive claude (print mode): no session, no routing, no /list entry.

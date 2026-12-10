@@ -24,7 +24,7 @@ import { quotaBlock, routeByContent } from './route.ts'
 import { debugCommand, traceCommand } from './debug.ts'
 import { setLocked } from './socket.ts'
 import { parseGeneral, type Prefix } from '../../brain/prefixes.ts'
-import { profileByWord, profilesText } from '../../brain/profiles.ts'
+import { hasUserProfiles, profileByWord, profilesText } from '../../brain/profiles.ts'
 import { backendStates, backendsCommand } from './backends.ts'
 import { newChatLine } from '../../brain/chatlog.ts'
 import { say, sayStatus } from '../send.ts'
@@ -32,7 +32,7 @@ import { muteOf, setMute } from '../mute.ts'
 import { voiceRawTranscript } from '../voice.ts'
 import { LOCK_TEXT, type Prepared, type SpawnQueue } from '../shared.ts'
 import { effectiveModel, spawnFor, type SpawnOptions, type StartChoice } from '../spawn.ts'
-import { MODEL_RE } from '../../config.ts'
+import { MODEL_RE, PROFILE_NAME_RE } from '../../config.ts'
 import { helpText, INBOUND_RATE_LIMIT, formatList, permissionRefusal, permissionVerdict, resolveMsgRef, resolveProject, chunkText, textLimit, routeInbound, isCommandText, isOwnerUser, liveSummary, type ReplyRef } from '../state.ts'
 import { currentTrace, isTraceCommand } from '../../brain/observe.ts'
 import { log } from '../log.ts'
@@ -260,7 +260,7 @@ async function routeToTopic(router: Router, m: Inbound, threadId: ThreadId, prep
   const s = topicSessionFor(router, rec, m, live)
   if (!s) {
     if (router.startWhenNoSession) {
-      const block = await quotaBlock(router)
+      const block = await quotaBlock(router, router.profiles.defaultName)
       if (block === null) {
         router.audit.event({ event: 'topic_start', reason: 'no live session' })
         // The replied-to text is added when the session gets the message (send), the first prompt included.
@@ -284,12 +284,16 @@ async function routeToTopic(router: Router, m: Inbound, threadId: ThreadId, prep
 async function startInTopic(router: Router, m: Inbound, threadId: ThreadId, text: string): Promise<void> {
   const rec = topicForThread(router, threadId)
   if (!rec || rec.cwd === null) return say(router, NO_FOLDER_TOPIC_TEXT, m.messageId, inboundTarget(router, m))
-  const mention = /^@([^\s@]+)(?:\s+([\s\S]*))?$/.exec(text)
-  const body = mention ? (mention[2] ?? '') : text
+  // `@word` is a profile only when the word is a whole profile name (or alias) shape; `@src/app.ts` stays plain text.
+  const found = /^@([^\s@]+)(?:\s+([\s\S]*))?$/.exec(text)
+  // With no profile of the config's own, an unknown word is plain text too: Claude-only users never see the refusal.
+  const mention = found && PROFILE_NAME_RE.test(found[1].toLowerCase()) ? found : null
+  const profile = mention ? profileByWord(router.profiles, mention[1]) : null
+  if (mention && !profile && hasUserProfiles(router.profiles)) return say(router, `No profile named ${mention[1]}. /profiles lists them.`, m.messageId, inboundTarget(router, m))
+  let body = text
   let start: StartChoice = {}
-  if (mention) {
-    const profile = profileByWord(router.profiles, mention[1])
-    if (!profile) return say(router, `No profile named ${mention[1]}. /profiles lists them.`, m.messageId, inboundTarget(router, m))
+  if (mention && profile) {
+    body = mention[2] ?? ''
     start = { profile: profile.name }
   }
   router.topicNext.delete(threadId)
