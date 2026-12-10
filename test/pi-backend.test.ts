@@ -4,7 +4,7 @@
 import './helpers/isolate.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ISOLATED_ROOT } from './helpers/isolate.ts'
 import type { StartSpec } from '../src/ports.ts'
@@ -170,4 +170,118 @@ test('activity is null until a turn is reported, then follows busy and the time 
   assert.deepEqual(backend.activity(KEY), { busy: true, lastActiveAt: 1000 })
   backend.noteTurn(KEY, false, 2000)
   assert.deepEqual(backend.activity(KEY), { busy: false, lastActiveAt: 2000 })
+})
+
+// The state file of a state id, as the backend names it.
+function stateFileOf(stateDir: string, id: string): string {
+  return join(stateDir, 'pi', `${id}.sqlite`)
+}
+
+// A fake socket: the backend only compares it by identity and sends to it.
+function fakeConn(): any {
+  return { send: () => {} }
+}
+
+test('startSession with a resumeId reuses its state file and tells the host to resume', async () => {
+  const { backend, tmux, stateDir } = setup()
+  mkdirSync(join(stateDir, 'pi'), { recursive: true })
+  writeFileSync(stateFileOf(stateDir, 'stolik-old'), '')
+  await backend.startSession({ ...specOf('stolik', '/home/u/stolik'), resumeId: 'stolik-old' })
+  const spec = specFrom(tmux.calls)
+  assert.equal(spec.stateFile, stateFileOf(stateDir, 'stolik-old'))
+  assert.equal(spec.resume, true)
+})
+
+test('startSession with a resumeId refuses when that state file is missing', async () => {
+  const { backend, tmux, stateDir } = setup()
+  mkdirSync(join(stateDir, 'pi'), { recursive: true })
+  await assert.rejects(backend.startSession({ ...specOf('stolik', '/home/u/stolik'), resumeId: 'stolik-gone' }), /no pi state for stolik-gone/)
+  assert.equal(tmux.calls.some((c) => c.args[0] === 'new-session'), false, 'nothing is started')
+})
+
+test('a fresh startSession is not a resume and gets a new state id', async () => {
+  const { backend, tmux, stateDir } = setup()
+  await backend.startSession(specOf('stolik', '/home/u/stolik'))
+  const spec = specFrom(tmux.calls)
+  assert.equal(spec.resume, false)
+  assert.equal(spec.stateFile, stateFileOf(stateDir, 'stolik-token-pi'))
+})
+
+test('startSession writes the sidecar {project, dir, profile} next to the state file', async () => {
+  const { backend, stateDir } = setup()
+  await backend.startSession(specOf('stolik', '/home/u/stolik'))
+  const sidecar = JSON.parse(readFileSync(join(stateDir, 'pi', 'stolik-token-pi.json'), 'utf8'))
+  assert.deepEqual(sidecar, { project: 'stolik', dir: '/home/u/stolik', profile: 'pi' })
+})
+
+test('crashed is null while the session is connected', async () => {
+  const { backend } = setup()
+  await backend.startSession(specOf('stolik', '/home/u/stolik'))
+  backend.bindToken(KEY, TOKEN)
+  backend.attachSession(KEY, fakeConn())
+  assert.equal(backend.crashed(KEY), null)
+})
+
+test('crashed is null after killSession, which marks the session as closing', async () => {
+  const { backend } = setup()
+  const name = await backend.startSession(specOf('stolik', '/home/u/stolik'))
+  backend.bindToken(KEY, TOKEN)
+  const conn = fakeConn()
+  backend.attachSession(KEY, conn)
+  await backend.killSession(name)
+  assert.equal(backend.crashed(KEY), null)
+})
+
+test('crashed reports the session after the host disconnected without killSession', async () => {
+  const { backend, stateDir } = setup()
+  await backend.startSession(specOf('stolik', '/home/u/stolik'))
+  backend.bindToken(KEY, TOKEN)
+  const conn = fakeConn()
+  backend.attachSession(KEY, conn)
+  assert.equal(backend.detachSession(conn), KEY)
+  assert.deepEqual(backend.crashed(KEY), {
+    project: 'stolik',
+    dir: '/home/u/stolik',
+    profile: 'pi',
+    stateId: 'stolik-token-pi',
+    path: stateFileOf(stateDir, 'stolik-token-pi'),
+  })
+})
+
+test('listTranscripts lists state files newest first with title, cwd and profile from the sidecars', async () => {
+  const stateDir = mkdtempSync(join(ISOLATED_ROOT, 'pi-list-'))
+  try {
+    const dir = join(stateDir, 'pi')
+    mkdirSync(dir, { recursive: true })
+    const sidecar = (id: string, meta: unknown) => writeFileSync(join(dir, `${id}.json`), typeof meta === 'string' ? meta : JSON.stringify(meta))
+    for (const id of ['a', 'b', 'c', 'd', 'e']) writeFileSync(join(dir, `${id}.sqlite`), '')
+    sidecar('a', { project: 'alpha', dir: '/home/u/alpha', profile: 'pi' })
+    sidecar('b', { project: 'beta', dir: '/home/u/beta', profile: 'pi-big' })
+    sidecar('d', '{not json')
+    sidecar('e', { project: 'no-dir', profile: 'pi' })
+    // c has no sidecar at all.
+    utimesSync(join(dir, 'a.sqlite'), 1000, 1000)
+    utimesSync(join(dir, 'b.sqlite'), 2000, 2000)
+    const { backend } = setup({ stateDir })
+    const list = await backend.listTranscripts()
+    assert.deepEqual(
+      list.map((t) => ({ id: t.id, title: t.title, cwd: t.cwd, profile: t.profile, path: t.path })),
+      [
+        { id: 'b', title: 'beta', cwd: '/home/u/beta', profile: 'pi-big', path: join(dir, 'b.sqlite') },
+        { id: 'a', title: 'alpha', cwd: '/home/u/alpha', profile: 'pi', path: join(dir, 'a.sqlite') },
+      ],
+    )
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+})
+
+test('listTranscripts is empty when no pi state folder exists', async () => {
+  const stateDir = mkdtempSync(join(ISOLATED_ROOT, 'pi-none-'))
+  try {
+    const { backend } = setup({ stateDir })
+    assert.deepEqual(await backend.listTranscripts(), [])
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
 })

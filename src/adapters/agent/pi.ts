@@ -250,10 +250,10 @@ export class PiBackend implements AgentBackend {
     if (rec) this.forget(rec)
   }
 
-  // The session under a key when it died without a stop: it is still recorded and not closing. Pure: nothing is forgotten.
+  // The session under a key when it died without a stop: it is still recorded, not closing and not connected. Pure: nothing is forgotten.
   crashed(key: SessionKey): CrashedSession | null {
     const rec = this.bindings.get(key)
-    if (!rec || rec.closing) return null
+    if (!rec || rec.closing || this.connections.has(key)) return null
     return { project: rec.project, dir: rec.dir, profile: rec.profile, stateId: rec.stateId, path: join(this.stateDir, 'pi', `${rec.stateId}.sqlite`) }
   }
 
