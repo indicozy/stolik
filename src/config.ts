@@ -259,7 +259,8 @@ export const ProfileSchema = z
       .string()
       .min(1)
       .max(200)
-      .regex(NO_CONTROL_RE, 'must be 1 to 200 characters with no control characters'),
+      .regex(NO_CONTROL_RE, 'must be 1 to 200 characters with no control characters')
+      .optional(),
     backend: profileName.optional(),
     aliases: z.array(profileName).optional(),
     quota: z.enum(['claude', 'none']).optional(),

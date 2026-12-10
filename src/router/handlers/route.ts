@@ -19,7 +19,7 @@ import { errMsg } from '../log.ts'
 import { recordMsg, logRouteDecision, say } from '../send.ts'
 import { inboundTarget } from '../topics.ts'
 import { newRouteId, type Answer, type Prepared, type RoutePending } from '../shared.ts'
-import { effectiveModel, spawnFor, startingText } from '../spawn.ts'
+import { spawnFor, startingProfile, startingText } from '../spawn.ts'
 import { tmuxNameFor } from '../../adapters/tmux.ts'
 import {
   FORWARD_PREFIX, askOrder, folderLabels, folderPageRows, idleRows, launchRows, pickerRows, resolveProject, routeRows, sendRows, startRows,
@@ -27,14 +27,6 @@ import {
 } from '../state.ts'
 import type { Router } from '../core.ts'
 
-// Args for a Read-only session: claude starts in plan mode, opencode with its plan agent.
-export const READ_ONLY_ARGS: readonly string[] = ['--permission-mode', 'plan']
-export const OPENCODE_READ_ONLY_ARGS: readonly string[] = ['--agent', 'plan']
-// The args of a start of the harness `agent`, Read-only or full.
-export function startArgs(agent: AgentKind, readOnly: boolean): readonly string[] {
-  if (!readOnly) return []
-  return agent === 'opencode' ? OPENCODE_READ_ONLY_ARGS : READ_ONLY_ARGS
-}
 export const OC_UNAVAILABLE_TEXT = 'opencode is not available here.'
 export const OC_USAGE = 'Usage: oc <name>: <text>. <name> is a trusted folder (see /list).'
 export const ASK_TEXT = 'Which one?'
@@ -245,8 +237,9 @@ async function askStart(
 // offers Stop it and the folder picker.
 async function startRouted(router: Router, dir: string, m: Inbound, prepared: Prepared): Promise<void> {
   const project = basename(dir)
-  const agent = autoStartAgent(router)
-  const model = agent === 'claude' ? effectiveModel(router).model : null
+  const profileName = autoStartProfile(router)
+  const profile = router.profiles.profiles.get(profileName)
+  const model = profile && profile.engine === 'claude' ? startingProfile(router, profile).model : null
   const text = startingText(tmuxNameFor(project), project, model)
   const id = newRouteId()
   router.lastAutoStartAt = router.clock.now()
@@ -261,7 +254,7 @@ async function startRouted(router: Router, dir: string, m: Inbound, prepared: Pr
       m, prepared, mode: 'started', messageId, text, candidates: [], folders: [], folder: dir, createdAt: router.clock.now(),
     })
   }
-  const tmuxName = await spawnFor(router, project, dir, m, prepared.body, prepared, [], { announce: false, agent })
+  const tmuxName = await spawnFor(router, project, dir, m, prepared.body, prepared, { profile: profileName }, { announce: false })
   const p = router.routePending.get(id)
   if (tmuxName !== null && p) p.tmuxName = tmuxName
   // The name was taken (a -2 suffix), so the start message names the instance that really runs. Its buttons stay.
@@ -271,9 +264,11 @@ async function startRouted(router: Router, dir: string, m: Inbound, prepared: Pr
   }
 }
 
-// The harness of the bot's own starts: config defaultAgent, or claude when this router does not run it.
-export function autoStartAgent(router: Router): AgentKind {
-  return router.hasAgent(router.defaultAgent) ? router.defaultAgent : 'claude'
+// The profile of the bot's own starts: the default profile (config defaultProfile, else defaultAgent), or claude when this
+// router does not run its engine.
+export function autoStartProfile(router: Router): string {
+  const p = router.profiles.profiles.get(router.profiles.defaultName)
+  return p && router.hasAgent(p.engine) ? p.name : 'claude'
 }
 
 // The "wrong one?" button under a start or a delivery confirmation.
@@ -345,7 +340,7 @@ export async function startOpencodeFromPrefix(router: Router, name: string, body
   const r = resolveProject(name, startableDirs(router))
   if (r.status === 'none') return say(router, `No trusted folder named "${name}". See /list for the folders.`, m.messageId, target)
   if (r.status === 'ambiguous') return say(router, r.error, m.messageId, target)
-  await spawnFor(router, basename(r.dir), r.dir, m, ready.body, ready, [], { agent: 'opencode' })
+  await spawnFor(router, basename(r.dir), r.dir, m, ready.body, ready, { profile: 'opencode' })
 }
 
 // The folder picker (page 0), as a new message replying to `m`.
@@ -602,7 +597,7 @@ export async function startFolder(router: Router, id: string, p: RoutePending, i
   router.routePending.delete(id)
   const project = basename(dir)
   void router.chat.editRows(p.messageId, `→ starting ${project} (${readOnly ? 'read-only' : 'full'})`, []).catch(() => {})
-  await spawnFor(router, project, dir, p.m, p.prepared.body, p.prepared, readOnly ? READ_ONLY_ARGS : [])
+  await spawnFor(router, project, dir, p.m, p.prepared.body, p.prepared, { profile: 'claude', readOnly })
   return answer()
 }
 
@@ -619,6 +614,6 @@ export async function launch(router: Router, id: string, p: RoutePending, agent:
   }
   const how = agent === 'opencode' ? `opencode, ${readOnly ? 'read-only' : 'full'}` : readOnly ? 'read-only' : 'full'
   await router.chat.editRows(p.messageId, `→ starting ${project} (${how})`, []).catch(() => {})
-  await spawnFor(router, project, dir, p.m, p.prepared.body, p.prepared, startArgs(agent, readOnly), { agent })
+  await spawnFor(router, project, dir, p.m, p.prepared.body, p.prepared, { profile: agent === 'opencode' ? 'opencode' : 'claude', readOnly })
   return answer()
 }

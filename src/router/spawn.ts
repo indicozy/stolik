@@ -8,7 +8,8 @@
 import { randomBytes } from 'node:crypto'
 import { basename } from 'node:path'
 import type { Inbound } from '../brain/chat-types.ts'
-import type { AgentKind } from '../ports.ts'
+import type { AgentKind, StartSpec } from '../ports.ts'
+import type { ResolvedProfile } from '../brain/profiles.ts'
 import { isResumeId, type ResumeItem } from '../brain/resume.ts'
 import { deliver, send } from './deliver.ts'
 import { errMsg } from './log.ts'
@@ -38,10 +39,11 @@ export function effectiveModel(router: Router): { model: string | null; source: 
   return { model: null, source: 'default' }
 }
 
-// The value of `--model` in a start's arguments, or null when there is none.
-export function modelArg(args: readonly string[]): string | null {
-  const i = args.indexOf('--model')
-  return i >= 0 ? (args[i + 1] ?? null) : null
+// The profile a start runs with: a Claude start takes the store's `/model` setting over the profile's model.
+export function startingProfile(router: Router, profile: ResolvedProfile): ResolvedProfile {
+  if (profile.engine !== 'claude') return profile
+  const bot = router.store.defaultModel()
+  return bot === null ? profile : { ...profile, model: bot }
 }
 
 // The announcement of a new session. It is always a new message (never an edit), so each start names its own instance.
@@ -87,13 +89,14 @@ function retire(router: Router, token: string, real: string): void {
 
 // Options of a start. `announce: false` leaves the start message to the caller (startRouted sends its own, with buttons).
 // `onQueued` is called with the queue of a new start, synchronously, before the start (the tmux call) begins: a message
-// that arrives during the start can then already find the queue. `agent` is the harness the start runs (default claude).
-export type SpawnOptions = { announce?: boolean; onQueued?: (q: SpawnQueue) => void; agent?: AgentKind }
+// that arrives during the start can then already find the queue.
+export type SpawnOptions = { announce?: boolean; onQueued?: (q: SpawnQueue) => void }
 
-// `real` is the resolved project folder (a realpath, see resolveProject). `extraArgs` go to the agent's command in tmux
-// (New with Read-only passes --permission-mode plan, opencode's plan agent is --agent plan). A new Claude start also gets
-// `--model` when a model is set and the arguments do not already name one (opencode's model is not set here).
-// Returns the tmux session name when one was started, else null.
+// What a start runs: a profile by name (default: the router's default profile) and whether it is read-only.
+export type StartChoice = { profile?: string; readOnly?: boolean }
+
+// `real` is the resolved project folder (a realpath, see resolveProject). The profile names the engine (claude, opencode)
+// and its model; a read-only start runs the engine's plan mode. Returns the tmux session name when one was started, else null.
 export async function spawnFor(
   router: Router,
   project: string,
@@ -101,7 +104,7 @@ export async function spawnFor(
   m: Inbound,
   content: string,
   prepared?: Prepared,
-  extraArgs: readonly string[] = [],
+  start: StartChoice = {},
   options: SpawnOptions = {},
 ): Promise<string | null> {
   const queued = router.spawns.get(real)
@@ -118,19 +121,26 @@ export async function spawnFor(
     await say(router, `Not starting ${project}: ${router.maxSpawnedSessions} router-started sessions are already running.`, m.messageId, inboundTarget(router, m))
     return null
   }
-  // The model flag is added to new Claude starts only (a resumed session keeps its own model), and not twice.
-  const agent: AgentKind = options.agent ?? 'claude'
-  const model = agent === 'claude' ? effectiveModel(router).model : null
-  const hasModel = extraArgs.some((a) => a === '--model' || a.startsWith('--model='))
-  const args = model !== null && !hasModel ? ['--model', model, ...extraArgs] : [...extraArgs]
+  const profileName = start.profile ?? router.profiles.defaultName
+  const profile = router.profiles.profiles.get(profileName)
+  if (!profile) {
+    await say(router, `No profile named ${profileName}.`, m.messageId, inboundTarget(router, m))
+    return null
+  }
+  if (!router.hasAgent(profile.engine)) {
+    await say(router, `The ${profile.engine} engine is not available yet.`, m.messageId, inboundTarget(router, m))
+    return null
+  }
   // The queue entry is set before the start (no await in between), so a second message for this folder joins it
   // instead of starting a second session, and the entry counts toward the cap while the start is pending.
-  const q: SpawnQueue = { project, real, agent, tmuxName: '', items: [{ m, content, prepared }], timer: null, token: newSpawnToken(), panePid: null, extraArgs: args }
+  const token = newSpawnToken()
+  const spec: StartSpec = { project, dir: real, profile: startingProfile(router, profile), readOnly: start.readOnly ?? false, spawnToken: token }
+  const q: SpawnQueue = { project, real, agent: profile.engine, tmuxName: '', items: [{ m, content, prepared }], timer: null, token, panePid: null, spec, profile: profile.name }
   router.spawns.set(real, q)
   options.onQueued?.(q)
   let tmuxName: string
   try {
-    tmuxName = await router.agentOf(q.agent).startSession(project, real, args, q.token)
+    tmuxName = await router.agentOf(q.agent).startSession(spec)
   } catch (e) {
     await failSpawn(router, real, q, errMsg(e), [])
     return null
@@ -144,7 +154,8 @@ export async function spawnFor(
   router.audit.event({ event: 'spawn', project })
   watchStart(router, real, q)
   if (options.announce !== false) {
-    await sayStatus(router, startingText(tmuxName, project, modelArg(args)), m.messageId, inboundTarget(router, m))
+    const model = q.agent === 'claude' ? spec.profile.model : null
+    await sayStatus(router, startingText(tmuxName, project, model), m.messageId, inboundTarget(router, m))
   }
   return tmuxName
 }
@@ -195,8 +206,8 @@ async function failSpawn(
 }
 
 // The command line a start of this queue used (the backend builds it; empty when it has none to show).
-function startArgv(router: Router, q: SpawnQueue, real: string): string[] {
-  return router.agentOf(q.agent).startCommand?.(q.project, real, q.extraArgs ?? []) ?? []
+function startArgv(router: Router, q: SpawnQueue, _real: string): string[] {
+  return router.agentOf(q.agent).startCommand?.(q.spec) ?? []
 }
 
 // Router-started sessions: starting ones plus registered ones that the router spawned.
@@ -213,6 +224,7 @@ export async function flushSpawn(router: Router, s: Session, q: SpawnQueue): Pro
   router.spawns.delete(q.real)
   if (q.resumeOf !== undefined) router.resumingIds.delete(q.resumeOf)
   s.spawned = true
+  s.profile = q.profile
   if (q.tmuxName) router.tmuxBySession.set(s.key, q.tmuxName)
   for (const it of q.items) {
     if (!hasDeliverableBody(it)) continue
@@ -249,12 +261,16 @@ export async function resumeEnded(router: Router, it: ResumeItem): Promise<void>
   }
   // The transcript id and the queue entry are reserved before the start (no await in between), as spawnFor does. Both
   // are released when the session registers or the start fails (failSpawn, flushSpawn).
+  const profile = router.profiles.profiles.get('claude')
+  if (!profile) return say(router, `Can't resume ${title}: there is no claude profile.`)
   router.resumingIds.add(it.id)
-  const q: SpawnQueue = { project: folder, real, agent: 'claude', tmuxName: '', items: [], timer: null, resumeOf: it.id, token: newSpawnToken(), panePid: null, extraArgs: ['--resume', it.id] }
+  const token = newSpawnToken()
+  const spec: StartSpec = { project: folder, dir: real, profile, readOnly: false, resumeId: it.id, spawnToken: token }
+  const q: SpawnQueue = { project: folder, real, agent: 'claude', tmuxName: '', items: [], timer: null, resumeOf: it.id, token, panePid: null, spec, profile: 'claude' }
   router.spawns.set(real, q)
   let tmuxName: string
   try {
-    tmuxName = await router.agentOf('claude').startSession(folder, real, ['--resume', it.id], q.token)
+    tmuxName = await router.agentOf('claude').startSession(spec)
   } catch (e) {
     return failSpawn(router, real, q, errMsg(e), [], title)
   }

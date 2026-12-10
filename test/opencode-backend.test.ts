@@ -10,6 +10,8 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFile
 import { join } from 'node:path'
 import { ISOLATED_ROOT } from './helpers/isolate.ts'
 import { harness } from './helpers/fakes.ts'
+import type { StartSpec } from '../src/ports.ts'
+import { resolveProfiles } from '../src/brain/profiles.ts'
 import { REPO_DIR } from '../src/config.ts'
 import { configureLog } from '../src/router/log.ts'
 import { OpencodeBackend, OC_HEADER, SERVERS_FILE, agentOfArgs, attachments, resolveOpencodeBin, shQuote, skillBody, splitModel } from '../src/adapters/agent/opencode.ts'
@@ -174,9 +176,15 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, opt
 }
 
 // Starts a session and waits until its TUI window is open (the boot is done by then).
-async function started(t: Parameters<typeof setup>[0], project: string, dir: string, args: string[] = [], token = TOKEN, opts: Parameters<typeof setup>[1] = {}) {
+// The start spec of an opencode session: the opencode profile (its model when given), plan mode when read-only.
+const OC_PROFILE = resolveProfiles({ claudeModel: null, opencodeModel: null, defaultAgent: 'claude' }).profiles.get('opencode')!
+function specOf(project: string, dir: string, token: string, readOnly = false, model: string | null = null): StartSpec {
+  return { project, dir, profile: { ...OC_PROFILE, model }, readOnly, spawnToken: token }
+}
+
+async function started(t: Parameters<typeof setup>[0], project: string, dir: string, readOnly = false, token = TOKEN, model: string | null = null, opts: Parameters<typeof setup>[1] = {}) {
   const s = await setup(t, opts)
-  const name = await s.backend.startSession(project, dir, args, token)
+  const name = await s.backend.startSession(specOf(project, dir, token, readOnly, model))
   await waitFor(() => s.tmux.calls.some((c) => c.args[0] === 'new-window'), 'the TUI window')
   return { ...s, name }
 }
@@ -203,7 +211,7 @@ test('startSession runs serve in tmux with its env; the start command shows no p
 })
 
 test('after health: creates the session, loads the skill, opens the TUI in a second window', async (t) => {
-  const { fake, tmux } = await started(t, 'stolik', '/home/u/stolik', ['--agent', 'plan'], TOKEN, { model: 'openrouter/qwen/qwen3-coder' })
+  const { fake, tmux } = await started(t, 'stolik', '/home/u/stolik', true, TOKEN, 'openrouter/qwen/qwen3-coder')
   const [ns] = sessionsOf(tmux.calls)
   const port = String(ns.port)
   const seen = fake.seen
@@ -282,8 +290,8 @@ test('a refused prompt reports once with the status, and a closed server reports
 
 test('two servers route separately: each key reaches its own serve', async (t) => {
   const s = await setup(t)
-  await s.backend.startSession('alpha', '/home/u/alpha', [], 'token-alpha')
-  await s.backend.startSession('beta', '/home/u/beta', [], 'token-beta')
+  await s.backend.startSession(specOf('alpha', '/home/u/alpha', 'token-alpha'))
+  await s.backend.startSession(specOf('beta', '/home/u/beta', 'token-beta'))
   await waitFor(() => s.tmux.calls.filter((c) => c.args[0] === 'new-window').length === 2, 'two TUI windows')
   const [na, nb] = sessionsOf(s.tmux.calls)
   s.backend.bindToken('k-alpha', 'token-alpha')
@@ -322,7 +330,7 @@ test('the records survive a restart: a new backend on the same folder routes a b
 test('an unbound key gets false; a bound one whose session is booting is queued, then goes straight through', async (t) => {
   const s = await setup(t)
   assert.equal(s.backend.sendToSession('nobody', 'hi', {}), false)
-  await s.backend.startSession('stolik', '/home/u/stolik', [], TOKEN)
+  await s.backend.startSession(specOf('stolik', '/home/u/stolik', TOKEN))
   s.backend.bindToken('k-early', TOKEN)
   assert.equal(s.backend.sendToSession('k-early', 'too early', {}), true, 'queued until the session exists')
   await waitFor(() => s.tmux.calls.some((c) => c.args[0] === 'new-window'), 'the TUI window')
@@ -331,7 +339,7 @@ test('an unbound key gets false; a bound one whose session is booting is queued,
 
 test('a message bound before the session exists is posted after the create, in order', async (t) => {
   const s = await setup(t)
-  await s.backend.startSession('stolik', '/home/u/stolik', [], TOKEN)
+  await s.backend.startSession(specOf('stolik', '/home/u/stolik', TOKEN))
   s.backend.bindToken('k-queue', TOKEN)
   assert.equal(s.backend.sendToSession('k-queue', 'first', {}), true, 'queued while the session boots')
   assert.equal(s.backend.sendToSession('k-queue', 'second', {}), true)
@@ -347,7 +355,7 @@ test('a message bound before the session exists is posted after the create, in o
 test('a failed session create drops the queued messages: their key is reported once and no prompt is posted', async (t) => {
   const s = await setup(t)
   s.fake.createStatus = 500
-  await s.backend.startSession('stolik', '/home/u/stolik', [], TOKEN)
+  await s.backend.startSession(specOf('stolik', '/home/u/stolik', TOKEN))
   s.backend.bindToken('k-dead', TOKEN)
   assert.equal(s.backend.sendToSession('k-dead', 'one', {}), true)
   assert.equal(s.backend.sendToSession('k-dead', 'two', {}), true)
@@ -382,7 +390,7 @@ test('killSession interrupts the session, kills its tmux session and forgets its
 test('the skill PUT failing (500) is logged and the TUI still opens; prompts still go', async (t) => {
   const s = await setup(t)
   s.fake.putStatus = 500
-  await s.backend.startSession('stolik', '/home/u/stolik', [], TOKEN)
+  await s.backend.startSession(specOf('stolik', '/home/u/stolik', TOKEN))
   await waitFor(() => s.tmux.calls.some((c) => c.args[0] === 'new-window'), 'the TUI window despite the skill failure')
   const port = sessionsOf(s.tmux.calls)[0].port
   assert.ok(logged.some((l) => l.includes('runs without the stolik skill')), 'the skill failure is logged')
@@ -424,7 +432,7 @@ test('a records file that does not parse is moved aside, and a later save keeps 
   const bad = readdirSync(stateDir).filter((f) => f.startsWith(SERVERS_FILE + '.bad-'))
   assert.equal(bad.length, 1)
   assert.equal(readFileSync(join(stateDir, bad[0]), 'utf8'), '[{"token": "x", "password": "keep-me"')
-  await s.backend.startSession('stolik', '/home/u/stolik', [], TOKEN)
+  await s.backend.startSession(specOf('stolik', '/home/u/stolik', TOKEN))
   await waitFor(() => s.tmux.calls.some((c) => c.args[0] === 'new-window'), 'the TUI window')
   assert.equal(statSync(file).mode & 0o777, 0o600)
   assert.equal(readFileSync(join(stateDir, bad[0]), 'utf8'), '[{"token": "x", "password": "keep-me"', 'the moved copy is untouched')

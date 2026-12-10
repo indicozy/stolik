@@ -198,7 +198,7 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
     case 'session':
       return deliver(router, route.session, m, route.content, prepared)
     case 'spawn':
-      await spawnFor(router, route.project, route.dir, m, route.content, prepared)
+      await spawnFor(router, route.project, route.dir, m, route.content, prepared, { profile: 'claude' })
       return
     case 'general':
       return routeByContent(router, route.candidates, m, route.content, prepared)
@@ -241,7 +241,7 @@ async function routeToTopic(router: Router, m: Inbound, threadId: ThreadId, prep
   const next = m.replyToId === null ? router.topicNext.get(threadId) : undefined
   if (next !== undefined) {
     if (router.spawns.get(next.real) === next.q) {
-      await spawnFor(router, basename(next.real), next.real, m, m.text, prepared)
+      await spawnFor(router, basename(next.real), next.real, m, m.text, prepared, { profile: 'claude' })
       return
     }
     router.topicNext.delete(threadId)
@@ -290,7 +290,7 @@ async function spawnInTopic(router: Router, cwd: string, m: Inbound, body: strin
     await say(router, `Can't start a session here: the folder ${cwd} no longer exists.`, m.messageId, inboundTarget(router, m))
     return null
   }
-  return spawnFor(router, basename(real), real, m, body, prepared, [], options)
+  return spawnFor(router, basename(real), real, m, body, prepared, { profile: 'claude' }, options)
 }
 
 export async function runCommand(router: Router, cmd: string, m: Inbound, now: number, arg = ''): Promise<void> {

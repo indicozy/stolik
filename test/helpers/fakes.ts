@@ -8,7 +8,8 @@ import { ChatError, type ChatErrorKind, type ButtonPress, type Capabilities, typ
 import type { StartupOutcome } from '../../src/adapters/tmux.ts'
 import type { IdleAlert, IdleState } from '../../src/brain/away.ts'
 import type { Rows, SessionKey } from '../../src/router/state.ts'
-import type { AgentBackend, Audit, Clock, LedgerRecord, Logger, MlPort, PlatformPort, ResourceMode, SocketConn, SocketHandler, StorePort } from '../../src/ports.ts'
+import type { AgentBackend, Audit, Clock, LedgerRecord, Logger, MlPort, PlatformPort, ResourceMode, SocketConn, SocketHandler, StartSpec, StorePort } from '../../src/ports.ts'
+import { claudeArgs } from '../../src/adapters/agent/claude-code.ts'
 import type { ChatPort } from '../../src/brain/chat-types.ts'
 import { tgGroupLink, tgMsg, tgNum, tgThread } from '../../src/adapters/chat/tg-ids.ts'
 import type { ChatId, ThreadId } from '../../src/brain/chat-types.ts'
@@ -673,10 +674,12 @@ export class FakeAgent implements AgentBackend {
     conn.end()
   }
 
-  async startSession(project: string, dir: string, extra: readonly string[] = [], spawnToken?: string): Promise<string> {
-    this.startedSessions.push({ project, dir, extra })
-    if (spawnToken !== undefined) this.spawnTokens.push(spawnToken)
-    return `tg-${project}`
+  async startSession(spec: StartSpec): Promise<string> {
+    // The argv the engine would get: Claude's flags, or opencode's plan agent (the fake stands in for either backend).
+    const extra = spec.profile.engine === 'opencode' ? (spec.readOnly ? ['--agent', 'plan'] : []) : claudeArgs(spec)
+    this.startedSessions.push({ project: spec.project, dir: spec.dir, extra })
+    this.spawnTokens.push(spec.spawnToken)
+    return `tg-${spec.project}`
   }
 
   // Stopped (killed) tmux sessions, in order. `panes` maps a session name to its pane pid (default null).

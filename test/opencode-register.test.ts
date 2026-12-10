@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { FakeAgent, FakeConn, HOME, flush, harness, textFrom } from './helpers/fakes.ts'
 import { channelCapabilities } from '../src/adapters/channel/capabilities.ts'
 import { SPAWN_FLUSH_DELAY_MS } from '../src/router/state.ts'
+import { resolveProfiles } from '../src/brain/profiles.ts'
 
 const PROJ = `${HOME}/proj`
 const TOKEN = 'opencode-token-1'
@@ -21,6 +22,8 @@ async function started() {
 
 // A queued opencode start for PROJ, as a spawn of that kind would leave it (the start itself is the backend's).
 function queueOpencodeStart(h: { router: { spawns: Map<string, unknown> } }, token = TOKEN): void {
+  const profile = resolveProfiles({ claudeModel: null, opencodeModel: null, defaultAgent: 'claude' }).profiles.get('opencode')
+  if (!profile) throw new Error('no opencode profile')
   h.router.spawns.set(PROJ, {
     project: 'proj',
     real: PROJ,
@@ -30,7 +33,8 @@ function queueOpencodeStart(h: { router: { spawns: Map<string, unknown> } }, tok
     timer: null,
     token,
     panePid: null,
-    extraArgs: [],
+    spec: { project: 'proj', dir: PROJ, profile, readOnly: false, spawnToken: token },
+    profile: 'opencode',
   })
 }
 

@@ -19,6 +19,7 @@ import { Telegram } from './adapters/chat/telegram.ts'
 import { checkTelegramPrivacy, telegramFor } from './adapters/chat/telegram-doctor.ts'
 import { QueuedChat } from './adapters/chat/queued.ts'
 import { OutboundQueues } from './brain/outbound-queue.ts'
+import { resolveProfiles } from './brain/profiles.ts'
 import { createPlatform } from './adapters/platform/index.ts'
 import type { Clock } from './ports.ts'
 import { AddonBridge } from './router/addon-bridge.ts'
@@ -188,7 +189,6 @@ export async function buildRouter(cfg: Config): Promise<Router> {
   // The opencode backend: one `opencode serve` per session. A message it cannot deliver is reported in the session's topic.
   const opencode = new OpencodeBackend({
     stateDir: STATE_DIR,
-    model: tg.opencodeModel,
     socketPath: SOCKET_PATH,
     channelScript: join(REPO_DIR, 'dist', 'channel.js'),
     opencodeBin: resolveOpencodeBin(process.env, home, existsSync),
@@ -252,6 +252,7 @@ export async function buildRouter(cfg: Config): Promise<Router> {
     askDelay: tg.askDelay,
     claudeModel: tg.claudeModel,
     defaultAgent: tg.defaultAgent,
+    profiles: resolveProfiles(tg),
     // The gate before the router starts anything by itself. The router passes { retry: true }: a quota still unknown after
     // the retries lets the start go on (warned), so a failed read at startup does not drop the owner's message.
     quotaRefusal: (opts) => bridge.quotaRefusal(opts),

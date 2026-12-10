@@ -81,7 +81,7 @@ export function resolveProfiles(cfg: ConfigInput): ResolvedProfiles {
     profiles.set(name, {
       name,
       engine: p.engine,
-      model: p.model,
+      model: p.model ?? null,
       backend: p.backend ?? null,
       aliases: [...(p.aliases ?? [])],
       quota: p.quota ?? (p.engine === 'claude' ? 'claude' : 'none'),

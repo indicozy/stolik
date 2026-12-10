@@ -13,6 +13,7 @@ import type { TraceSink } from './traced-chat.ts'
 import type { LogsTopic } from './logs-topic.ts'
 import type { ForensicsRequest } from './forensics.ts'
 import type { DebugExtras } from './handlers/debug.ts'
+import { resolveProfiles, type ResolvedProfiles } from '../brain/profiles.ts'
 import { MsgMap, Registry, RateLimiter, loadMsgMap, type MsgEntry, type Session } from './state.ts'
 import { RoutePendingStore, type RouterAutoStart } from '../brain/route.ts'
 import {
@@ -106,6 +107,8 @@ export type RouterDeps = {
   idleCloseMinutes?: number
   // How many router-started sessions may run at once (config maxSpawnedSessions). Default 12.
   maxSpawnedSessions?: number
+  // The resolved profiles (config, see brain/profiles.ts). Absent: the built-in claude and opencode profiles from claudeModel.
+  profiles?: ResolvedProfiles
 }
 
 export class Router {
@@ -145,6 +148,8 @@ export class Router {
   readonly configModel: string | null
   // The config `defaultAgent` (see RouterDeps.defaultAgent). Default 'claude'.
   readonly defaultAgent: AgentKind
+  // The profiles a start can run (see RouterDeps.profiles). defaultName is the profile a start uses when none is named.
+  readonly profiles: ResolvedProfiles
   // Asked before an auto-start (see RouterDeps.quotaRefusal). Public so the handlers and tests can call it.
   quotaRefusal: (opts?: { retry?: boolean }) => Promise<string | null> = async () => 'the quota is not known'
   // Stops a tmux session (see RouterDeps.stopSession). Public so tests can replace it.
@@ -270,6 +275,8 @@ export class Router {
     this.startWhenNoSession = deps.startWhenNoSession ?? true
     this.configModel = deps.claudeModel ?? null
     this.defaultAgent = deps.defaultAgent ?? 'claude'
+    // The config profile set has no pi default (defaultAgent 'pi' is not a profile in the built-in set): claude then.
+    this.profiles = deps.profiles ?? resolveProfiles({ claudeModel: deps.claudeModel ?? null, opencodeModel: null, defaultAgent: this.defaultAgent === 'pi' ? 'claude' : this.defaultAgent })
     if (deps.quotaRefusal) this.quotaRefusal = deps.quotaRefusal
     if (deps.stopSession) this.stopSession = deps.stopSession
     this.idleCloseMinutes = deps.idleCloseMinutes ?? 60

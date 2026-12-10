@@ -2,7 +2,7 @@
 import { randomBytes } from 'node:crypto'
 import type { Inbound } from '../brain/chat-types.ts'
 import type { ResumeItem } from '../brain/resume.ts'
-import type { AgentKind, SocketConn } from '../ports.ts'
+import type { AgentKind, SocketConn, StartSpec } from '../ports.ts'
 import type { CallKey } from '../brain/posttool.ts'
 import type { AskInput } from './ask.ts'
 import type { PermissionDetails, Session } from './state.ts'
@@ -90,8 +90,10 @@ export type SpawnQueue = {
   timer: unknown
   // Set by /resume: the transcript id being resumed (it registers into its folder's topic).
   resumeOf?: string
-  // The arguments the session was started with after the launcher (New with Read-only, /resume): for forensics.
-  extraArgs?: readonly string[]
+  // What the session is started with (the profile, read-only, a resumed id): given to the backend's startSession.
+  spec: StartSpec
+  // The name of the profile the session runs (profiles.ts); set on the session when the queue is flushed.
+  profile: string
   // Given to the session in its tmux environment; only the register that echoes it takes this queue (spawn.ts).
   token: string
   // The pane's process, once known: the fallback match for a register that carries no token (spawn.ts).

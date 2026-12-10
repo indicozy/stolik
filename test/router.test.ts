@@ -155,9 +155,9 @@ test('a session that is still starting counts toward the spawn cap', async () =>
     h.platform.dirs.add(d)
   }
   const release: Array<() => void> = []
-  h.agent.startSession = (project: string) =>
+  h.agent.startSession = (spec: { project: string }) =>
     new Promise<string>((resolve) => {
-      release.push(() => resolve(`tmux-${project}`))
+      release.push(() => resolve(`tmux-${spec.project}`))
     })
   const sends = dirs.map((d, i) => h.chat.inbound(textFrom(`/to ${d.split('/').pop()} hi`, { messageId: tgMsg(20 + i) })))
   await flush()

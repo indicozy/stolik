@@ -13,7 +13,7 @@ import { pathToFileURL } from 'node:url'
 import { REPO_DIR } from '../../config.ts'
 import type { SessionKey } from '../../brain/sessions.ts'
 import type { TranscriptMeta } from '../../brain/resume.ts'
-import type { AgentBackend, AgentEvent, SocketConn, SocketHandler } from '../../ports.ts'
+import type { AgentBackend, AgentEvent, SocketConn, SocketHandler, StartSpec } from '../../ports.ts'
 import { errMsg, warn } from '../../router/log.ts'
 import { pidAlive } from '../platform/process.ts'
 import { exactTarget, killTmuxSession, paneTail as tmuxPaneTail, paneTailLines, runTmux, startTmux, tmuxPanePid, type ServerLauncher, type StartupOutcome, type TmuxRun } from '../tmux.ts'
@@ -48,8 +48,6 @@ type Queued = { key: SessionKey; content: string; meta: Record<string, string> }
 export type OpencodeBackendOptions = {
   // The state folder (SERVERS_FILE lives here).
   stateDir: string
-  // The model of new sessions, as provider/model, or null for opencode's own default.
-  model: string | null
   // The router socket the session's channel reports to.
   socketPath: string
   // The built channel script (dist/channel.js), run by the serve as its stolik MCP server.
@@ -200,7 +198,6 @@ function sleep(ms: number): Promise<void> {
 export class OpencodeBackend implements AgentBackend {
   private readonly stateDir: string
   private readonly file: string
-  private readonly model: string | null
   private readonly socketPath: string
   private readonly channelScript: string
   private readonly bin: string
@@ -220,7 +217,6 @@ export class OpencodeBackend implements AgentBackend {
   constructor(opts: OpencodeBackendOptions) {
     this.stateDir = opts.stateDir
     this.file = join(opts.stateDir, SERVERS_FILE)
-    this.model = opts.model
     this.socketPath = opts.socketPath
     this.channelScript = opts.channelScript
     this.bin = opts.opencodeBin ?? 'opencode'
@@ -333,16 +329,16 @@ export class OpencodeBackend implements AgentBackend {
 
   // Starts the serve in a new tmux session and returns its name. The session is created and the TUI opened in the background
   // (see boot); the session registers through its stolik channel when the server runs it.
-  async startSession(project: string, dir: string, extraArgs: readonly string[] = [], spawnToken?: string): Promise<string> {
+  async startSession(spec: StartSpec): Promise<string> {
     const port = await freePort()
     const password = randomBytes(24).toString('base64url')
-    const token = spawnToken ?? randomBytes(16).toString('hex')
+    const token = spec.spawnToken
     const config = { mcp: { stolik: { type: 'local', command: [process.execPath, this.channelScript] } } }
     const envFile = this.envPath(token)
     writeAtomic(envFile, `export OPENCODE_PASSWORD=${shQuote(password)}\n`)
     let name: string
     try {
-      name = await startTmux(project, dir, [], this.tmux, token, this.launcher, {
+      name = await startTmux(spec.project, spec.dir, [], this.tmux, token, this.launcher, {
         prefix: 'oc-',
         socket: this.socketPath,
         command: ['sh', '-c', envScript(envFile, [this.bin, 'serve', '--hostname', '127.0.0.1', '--port', String(port)])],
@@ -352,23 +348,23 @@ export class OpencodeBackend implements AgentBackend {
       this.removeEnv(token)
       throw new Error(redact(errMsg(e), password))
     }
-    const rec: OcServer = { token, tmuxName: name, port, password, sessionId: null, dir, agent: agentOfArgs(extraArgs) }
+    const rec: OcServer = { token, tmuxName: name, port, password, sessionId: null, dir: spec.dir, agent: spec.readOnly ? 'plan' : 'build' }
     this.servers.push(rec)
     this.save()
     this.booting.set(rec, [])
-    void this.boot(rec, project)
+    void this.boot(rec, spec.project, spec.profile.model)
     return name
   }
 
   // Waits for the server, creates its session, loads the skill and opens the TUI. Messages sent meanwhile are held and posted
   // once the skill is loaded (or dropped with a report when the boot fails). A failure is logged; the session then never
   // registers, and the router's spawn timeout reports it.
-  private async boot(rec: OcServer, project: string): Promise<void> {
+  private async boot(rec: OcServer, project: string, model: string | null): Promise<void> {
     try {
       if (!(await this.waitHealthy(rec))) return
       const body: Record<string, unknown> = { title: project, agent: rec.agent, location: { directory: rec.dir } }
-      const model = splitModel(this.model)
-      if (model) body.model = model
+      const split = splitModel(model)
+      if (split) body.model = split
       const created = await ocFetch(rec, 'POST', '/api/session', body, this.fetchImpl)
       const id: unknown = created.body?.data?.id
       if (created.status < 200 || created.status >= 300 || typeof id !== 'string') throw new Error(`session create: HTTP ${created.status}`)

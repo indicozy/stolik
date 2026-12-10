@@ -14,11 +14,23 @@ import type { IdleAlert, IdleState } from './brain/away.ts'
 import type { UsageRecord } from './brain/usage.ts'
 import type { ChatId, MessageId, ThreadId } from './brain/chat-types.ts'
 import type { StartupOutcome } from './adapters/tmux.ts'
+import type { ResolvedProfile } from './brain/profiles.ts'
 
 // ---------- Agent backend ----------
 
 // The kind of agent a session runs: Claude Code, or opencode. Routing by kind is in the later opencode tasks.
-export type AgentKind = 'claude' | 'opencode'
+export type AgentKind = 'claude' | 'opencode' | 'pi'
+
+// What a start runs: the project and its folder, the resolved profile (engine, effective model, env), whether the session
+// is read-only (plan mode), the id of an earlier session to resume, and the token the session echoes when it registers.
+export type StartSpec = {
+  project: string
+  dir: string
+  profile: ResolvedProfile
+  readOnly: boolean
+  resumeId?: string
+  spawnToken: string
+}
 
 // A connection to a local client (channel server, hook, tg-notify, ctl). The framing and the socket stay in the
 // adapter; the brain only sends objects and ends the connection.
@@ -83,11 +95,11 @@ export interface AgentBackend {
   // Ends a PermissionRequest hook's pending ask on its connection. A decision answers it; no decision (null)
   // releases it to the terminal dialog.
   respondToAsk(conn: SocketConn, decision: AskDecision | null): void
-  // Starts a new session in `dir` (router-started, in tmux). Returns the tmux session name. `spawnToken` is handed to the
-  // session, which echoes it when it registers (see spawn.ts).
-  startSession(project: string, dir: string, extraArgs?: readonly string[], spawnToken?: string): Promise<string>
+  // Starts a new session in `spec.dir` (router-started, in tmux). Returns the tmux session name. `spec.spawnToken` is handed to
+  // the session, which echoes it when it registers (see spawn.ts).
+  startSession(spec: StartSpec): Promise<string>
   // The command line startSession runs, for forensics (optional: a backend that cannot show it omits it).
-  startCommand?(project: string, dir: string, extraArgs: readonly string[]): string[]
+  startCommand?(spec: StartSpec): string[]
   // Watches a starting session's startup dialog until it registers, its tmux session disappears, or `timeoutMs` passes.
   // `onMiss` is called once when the pane names the development channels but the dialog matcher does not see the dialog.
   watchStartup(name: string, timeoutMs: number, isRegistered: () => boolean, onMiss?: (pane: string[]) => void): Promise<StartupOutcome>
