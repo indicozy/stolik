@@ -57,9 +57,15 @@ export function parsePiSpec(raw: string | undefined): PiSpec {
 }
 
 // The API key sent to the model server: the value of the env var named by pi.apiKeyEnv, or "local" (no key needed).
-export function resolveApiKey(spec: PiSpec, env: NodeJS.ProcessEnv): string {
+// An apiKeyEnv whose variable is empty here (the host's environment, not the router's) is reported once on stderr by name.
+export function resolveApiKey(spec: PiSpec, env: NodeJS.ProcessEnv, report: (line: string) => void = (l) => process.stderr.write(l + '\n')): string {
   if (spec.pi.apiKeyEnv === null) return 'local'
-  return env[spec.pi.apiKeyEnv] || 'local'
+  const key = env[spec.pi.apiKeyEnv]
+  if (!key) {
+    report(`pi: the environment variable ${spec.pi.apiKeyEnv} is empty or unset in this host; the model server gets no API key`)
+    return 'local'
+  }
+  return key
 }
 
 // The inbound header. Same text as opencode's OC_HEADER (src/adapters/agent/opencode.ts:33); a test keeps them equal.

@@ -69,8 +69,20 @@ test('resolveApiKey: "local" without apiKeyEnv, the env value with it, "local" w
   assert.equal(resolveApiKey(s, { TOKEN: 'secret' }), 'local')
   const k = parsePiSpec(raw({ pi: { ...good.pi, apiKeyEnv: 'BASALT_KEY' } }))
   assert.equal(resolveApiKey(k, { BASALT_KEY: 'secret' }), 'secret')
-  assert.equal(resolveApiKey(k, {}), 'local')
-  assert.equal(resolveApiKey(k, { BASALT_KEY: '' }), 'local')
+  assert.equal(resolveApiKey(k, {}, () => {}), 'local')
+  assert.equal(resolveApiKey(k, { BASALT_KEY: '' }, () => {}), 'local')
+})
+
+test('resolveApiKey: an empty or unset apiKeyEnv variable is reported once, naming the variable and never a key value', () => {
+  const k = parsePiSpec(raw({ pi: { ...good.pi, apiKeyEnv: 'BASALT_KEY' } }))
+  const lines: string[] = []
+  assert.equal(resolveApiKey(k, { BASALT_KEY: '' }, (l) => lines.push(l)), 'local')
+  assert.equal(resolveApiKey(k, {}, (l) => lines.push(l)), 'local')
+  assert.equal(lines.length, 2, 'one line per start')
+  for (const line of lines) assert.match(line, /BASALT_KEY/)
+  assert.equal(resolveApiKey(k, { BASALT_KEY: 'sk-secret-value' }, (l) => lines.push(l)), 'sk-secret-value')
+  assert.equal(lines.length, 2, 'a set variable reports nothing')
+  assert.ok(lines.every((l) => !l.includes('sk-secret-value')))
 })
 
 test('the inbound header is the same text as opencode OC_HEADER', () => {

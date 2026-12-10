@@ -212,7 +212,8 @@ test('OcEventStream: a wrong password is refused, reported without the password,
   })
   const done = stream.start()
   try {
-    await until(() => errors.length >= 2, 'two failed connects')
+    await until(() => srv.authFailures >= 2, 'two refused connects')
+    assert.equal(errors.length, 1, 'one report for the outage, however many retries')
     assert.ok(errors[0].includes('HTTP 401'), errors[0])
     assert.ok(errors.every((t) => !t.includes('wrong-pw')), 'the password never reaches the report')
     assert.equal(stream.snapshot(), null)
@@ -220,5 +221,39 @@ test('OcEventStream: a wrong password is refused, reported without the password,
     stream.stop()
     await done
     await srv.close()
+  }
+})
+
+test('OcEventStream: a dead serve is reported once per outage; the next outage is reported again', async () => {
+  let up = false
+  let attempts = 0
+  const errors: string[] = []
+  const fetchImpl = (async (input: string | URL | Request) => {
+    attempts++
+    if (!up) throw new TypeError('fetch failed')
+    if (String(input).endsWith('/api/event')) return new Response(new ReadableStream({ start: (c) => c.close() }), { status: 200 })
+    return new Response(JSON.stringify({ data: {} }), { status: 200, headers: { 'content-type': 'application/json' } })
+  }) as typeof fetch
+  const stream = new OcEventStream({
+    endpoint: { port: 1, password: 'pw-outage' },
+    sessionId: SID,
+    fetchImpl,
+    now: () => 1000,
+    minBackoffMs: 1,
+    maxBackoffMs: 1,
+    onError: (t) => errors.push(t),
+  })
+  const done = stream.start()
+  try {
+    await until(() => attempts >= 4, 'several failed connects during the outage')
+    assert.equal(errors.length, 1, 'one warn for the whole outage')
+    up = true
+    await until(() => stream.snapshot() !== null, 'the sync after the outage')
+    up = false
+    await until(() => errors.length === 2, 'the second outage is reported')
+    assert.equal(errors.length, 2)
+  } finally {
+    stream.stop()
+    await done
   }
 })

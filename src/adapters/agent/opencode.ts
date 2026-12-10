@@ -229,6 +229,8 @@ export class OpencodeBackend implements AgentBackend {
     this.onDeliveryError = opts.onDeliveryError
     this.now = opts.now ?? Date.now
     this.servers = loadServers(this.file)
+    // A record from an earlier run keeps its session: its turn state is followed again (activity() needs the stream).
+    for (const rec of this.servers) if (rec.sessionId !== null) this.watch(rec, rec.sessionId)
   }
 
   // The opencode backend has no socket of its own: its channels connect to the router socket.
@@ -243,7 +245,19 @@ export class OpencodeBackend implements AgentBackend {
     return pid === null || pidAlive(pid)
   }
 
-  sweep(): void {}
+  sweep(): void {
+    void this.reapDeadSessions()
+  }
+
+  // Forgets the server of every record whose tmux session is gone (the serve died with it, or was killed by hand): its record,
+  // its event stream and its bindings go. Records are read after each check, so a forget made meanwhile is not repeated.
+  async reapDeadSessions(): Promise<void> {
+    for (const rec of [...this.servers]) {
+      if (!this.servers.includes(rec)) continue
+      const r = await this.tmux('tmux', ['has-session', '-t', `=${rec.tmuxName}`]).catch(() => null)
+      if (r !== null && r.code !== 0 && this.servers.includes(rec)) this.forget(rec)
+    }
+  }
 
   attachSession(key: SessionKey, conn: SocketConn): void {
     this.sessions.set(key, conn)
@@ -261,6 +275,11 @@ export class OpencodeBackend implements AgentBackend {
 
   dropSession(key: SessionKey): void {
     this.sessions.delete(key)
+    const rec = this.bindings.get(key)
+    if (!rec) return
+    void this.tmux('tmux', ['has-session', '-t', `=${rec.tmuxName}`]).then((r) => {
+      if (r.code !== 0 && this.servers.includes(rec)) this.forget(rec)
+    }, () => {})
   }
 
   bindToken(key: SessionKey, spawnToken: string): void {
