@@ -62,6 +62,9 @@ export type Session = {
   // The backend's session id (Claude Code: its session_id, the transcript name), from the hook payloads. Lets /resume
   // tell that a transcript is already open in a channel session.
   backendSessionId: string | null
+  // Counts the context resets of this session (a SessionStart hook with source compact or clear). Starts at 0. Together
+  // with backendSessionId it names the context a message was sent in (contextStamp, brain/msgmap.ts).
+  epoch: number
   // The newest Telegram message delivered to this session whose turn has not ended yet. The session's answers quote it
   // (once), and a session that dies while it is set is reported as terminated. Cleared when the turn ends.
   pendingTg: { messageId: MessageId; thread: ThreadId | null; replied: boolean } | null
@@ -112,6 +115,7 @@ export function newSession(key: SessionKey, name: string, cwd: string, pid: numb
     waiting: false,
     history: [],
     backendSessionId: null,
+    epoch: 0,
     pendingTg: null,
   }
 }

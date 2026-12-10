@@ -273,6 +273,10 @@ export async function onHook(router: Router, conn: SocketConn, msg: HookMsg): Pr
         advance(router, s, 'stop')
         return
       }
+      case 'SessionStart':
+        // A compact or clear: the session's earlier messages are no longer in its context (see contextStamp).
+        s.epoch += 1
+        return
       case 'PostToolUse':
         advance(router, s, 'tool')
         onToolDone(router, pid, p)

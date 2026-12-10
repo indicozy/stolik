@@ -12,7 +12,8 @@ export type ChClose = { t: 'close'; reqId: string }
 export type ChPermReq = { t: 'permission_request'; request_id: string; tool_name: string; description: string; input_preview: string }
 // router -> channel server
 export type RtRegistered = { t: 'registered'; name: string }
-export type RtReplyResult = { t: 'reply_result'; reqId: string; ok: boolean; delivered: boolean; error?: string }
+// messageIds: the ids of the messages sent, in the wire form the channel shows (wireNum), in order. Absent when nothing was sent.
+export type RtReplyResult = { t: 'reply_result'; reqId: string; ok: boolean; delivered: boolean; error?: string; messageIds?: string[] }
 export type RtCloseResult = { t: 'close_result'; reqId: string; ok: boolean; error?: string }
 export type RtInbound = { t: 'inbound'; content: string; meta: Record<string, string> }
 export type RtPermission = { t: 'permission'; request_id: string; behavior: 'allow' | 'deny' }
@@ -20,7 +21,7 @@ export type RtPermission = { t: 'permission'; request_id: string; behavior: 'all
 // PermResolved (sent by the mod's tool.call hook, see mod/hooks/register.ts): a permission the mod saw asked was resolved.
 // verdict 'allowed' when the tool ran, 'denied' when the call was refused. The key fields are those of PostToolUse.
 export type PermResolvedPayload = { tool_name?: string; input_hash?: string; input_head?: string; verdict: 'allowed' | 'denied' }
-export type HookMsg = { t: 'hook'; event: 'UserPromptSubmit' | 'Stop' | 'Notification' | 'PostToolUse' | 'PermResolved'; claudePid: number | null; cwd: string; payload: any }
+export type HookMsg = { t: 'hook'; event: 'UserPromptSubmit' | 'Stop' | 'Notification' | 'PostToolUse' | 'PermResolved' | 'SessionStart'; claudePid: number | null; cwd: string; payload: any }
 export type NotifyMsg = { t: 'notify'; claudePid: number | null; cwd: string; text: string; files?: string[]; kind: Kind; plain?: boolean; level?: NotifyLevel }
 // hook -> router: a PermissionRequest for AskUserQuestion or ExitPlanMode. The router answers with ask_result
 // (decision omitted when it gives none, so the terminal dialog shows) and closes the connection.

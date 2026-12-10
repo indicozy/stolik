@@ -9,7 +9,7 @@ import { callKey } from '../../brain/posttool.ts'
 // PermissionRequest (every tool), where the router may answer the dialog (see askTerminal).
 // That request waits for the user (up to ASK_TIMEOUT_MS) and only while the user is away from the desk.
 
-const EVENTS = new Set(['UserPromptSubmit', 'Stop', 'Notification', 'PermissionRequest', 'PostToolUse', 'PermResolved', 'AskResolved'])
+const EVENTS = new Set(['UserPromptSubmit', 'Stop', 'Notification', 'PermissionRequest', 'PostToolUse', 'PermResolved', 'AskResolved', 'SessionStart'])
 const ASK_TIMEOUT_MS = 3500_000
 const MAX_STDIN = 1_000_000
 // PostToolUse carries tool_response too (a large Bash output, a big file), so its payload may be far larger. The input is
