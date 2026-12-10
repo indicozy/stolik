@@ -8,6 +8,7 @@ import { Router } from '../src/router/core.ts'
 import { spawnFor, resumeEnded } from '../src/router/spawn.ts'
 import { claudeArgs } from '../src/adapters/agent/claude-code.ts'
 import { parseTgConfig } from '../src/config.ts'
+import { resolveProfiles } from '../src/brain/profiles.ts'
 import { tgMsg } from '../src/adapters/chat/tg-ids.ts'
 import {
   FakeAgent, FakeAudit, FakeClock, FakeLogger, FakePlatform, FakeStore, FakeChat, HOME, OWNER, flush, harness, textFrom,
@@ -202,4 +203,17 @@ test('a start whose tmux name was taken edits its start message to the name that
   assert.equal(edit?.text, '🆕 Starting new instance tg-imgtune-2 (imgtune)…')
   assert.deepEqual(edit?.rows[0].map((b) => b.text), ['↩ wrong one?'])
   assert.deepEqual(edit?.rows[0].map((b) => b.data), start?.opts?.rows?.[0].map((b: { data: string }) => b.data))
+})
+
+test('a read-only profile starts in plan mode, even from a writable start, and resumes read-only', async () => {
+  const h = harness({ profiles: resolveProfiles(parseTgConfig({ profiles: { ro: { engine: 'claude', readOnly: true } } })) })
+  await h.router.start()
+  h.agent.trusted.add(PROJ)
+  h.platform.dirs.add(PROJ)
+  await h.chat.inbound(textFrom('new proj @ro: hi', { messageId: tgMsg(30) }))
+  await flush()
+  const q = h.router.spawns.get(PROJ)
+  assert.ok(q, 'the queue is kept until the session registers')
+  assert.equal(q.spec.readOnly, true)
+  assert.deepEqual(claudeArgs(q.spec).slice(0, 2), ['--permission-mode', 'plan'])
 })

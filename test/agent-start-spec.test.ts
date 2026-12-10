@@ -8,7 +8,7 @@ import type { StartSpec } from '../src/ports.ts'
 import type { ResolvedProfile } from '../src/brain/profiles.ts'
 
 function profile(model: string | null): ResolvedProfile {
-  return { name: 'claude', engine: 'claude', model, backend: null, aliases: [], quota: 'claude', env: null, pi: null, implicit: true }
+  return { name: 'claude', engine: 'claude', model, backend: null, aliases: [], quota: 'claude', env: null, pi: null, readOnly: false, implicit: true }
 }
 
 function spec(over: Partial<StartSpec> & { model?: string | null } = {}): StartSpec {

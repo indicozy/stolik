@@ -274,6 +274,7 @@ export const ProfileSchema = z
     quota: z.enum(['claude', 'none']).optional(),
     env: z.record(EnvKey, z.string()).optional(),
     pi: PiSchema.optional(),
+    readOnly: z.boolean().optional(),
   })
   .strict()
   .superRefine((p, ctx) => {

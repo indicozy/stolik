@@ -17,6 +17,7 @@
 
     // A pi session on the same model server. pi-durable runs it; it needs the optional packages (README).
     "pi-qwen": {
+      "readOnly": false,                        // true: every start runs in plan mode (read-only), even a writable ask
       "engine": "pi",
       "model": "Qwen4 35B A3B",
       "backend": "basalt-qwen4",

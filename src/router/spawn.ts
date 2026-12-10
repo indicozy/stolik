@@ -140,7 +140,7 @@ export async function spawnFor(
   // The queue entry is set before the start (no await in between), so a second message for this folder joins it
   // instead of starting a second session, and the entry counts toward the cap while the start is pending.
   const token = newSpawnToken()
-  const spec: StartSpec = { project, dir: real, profile: startingProfile(router, profile), readOnly: start.readOnly ?? false, spawnToken: token }
+  const spec: StartSpec = { project, dir: real, profile: startingProfile(router, profile), readOnly: start.readOnly === true || profile.readOnly, spawnToken: token }
   const q: SpawnQueue = { project, real, agent: profile.engine, tmuxName: '', items: [{ m, content, prepared }], timer: null, token, panePid: null, spec, profile: profile.name }
   router.spawns.set(real, q)
   options.onQueued?.(q)
@@ -323,7 +323,7 @@ export async function resumeEnded(router: Router, it: ResumeItem): Promise<void>
   // are released when the session registers or the start fails (failSpawn, flushSpawn, admitBackend).
   router.resumingIds.add(it.id)
   const token = newSpawnToken()
-  const spec: StartSpec = { project: folder, dir: real, profile, readOnly: engine === 'pi' ? it.readOnly !== false : false, resumeId: it.id, spawnToken: token }
+  const spec: StartSpec = { project: folder, dir: real, profile, readOnly: profile.readOnly || (engine === 'pi' ? it.readOnly !== false : false), resumeId: it.id, spawnToken: token }
   const q: SpawnQueue = { project: folder, real, agent: engine, tmuxName: '', items: [], timer: null, resumeOf: it.id, token, panePid: null, spec, profile: profile.name }
   router.spawns.set(real, q)
   if (profile.backend) {

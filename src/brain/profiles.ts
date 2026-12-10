@@ -26,6 +26,8 @@ export type ResolvedProfile = {
   quota: 'claude' | 'none'
   env: Record<string, string> | null
   pi: PiBlock | null
+  // True: every start of this profile is read-only (plan mode), even one asked for as writable.
+  readOnly: boolean
   // True for claude and opencode when the config does not define them.
   implicit: boolean
 }
@@ -93,6 +95,7 @@ export function resolveProfiles(cfg: ConfigInput): ResolvedProfiles {
       quota: p.quota ?? (p.engine === 'claude' ? 'claude' : 'none'),
       env: p.env ?? null,
       pi: p.pi ?? null,
+      readOnly: p.readOnly ?? false,
       implicit: false,
     })
   }
@@ -107,13 +110,13 @@ export function resolveProfiles(cfg: ConfigInput): ResolvedProfiles {
   if (!profiles.has('claude')) {
     profiles.set('claude', {
       name: 'claude', engine: 'claude', model: cfg.claudeModel ?? null, backend: null, aliases: [],
-      quota: 'claude', env: null, pi: null, implicit: true,
+      quota: 'claude', env: null, pi: null, readOnly: false, implicit: true,
     })
   }
   if (!profiles.has('opencode')) {
     profiles.set('opencode', {
       name: 'opencode', engine: 'opencode', model: cfg.opencodeModel ?? null, backend: null,
-      aliases: taken.has('oc') ? [] : ['oc'], quota: 'none', env: null, pi: null, implicit: true,
+      aliases: taken.has('oc') ? [] : ['oc'], quota: 'none', env: null, pi: null, readOnly: false, implicit: true,
     })
   }
 
@@ -152,7 +155,8 @@ export function profilesText(resolved: ResolvedProfiles, states: Map<string, Bac
       const st = p.backend ? states.get(p.backend) : undefined
       const backend = p.backend ? `, backend ${p.backend}${st ? ` (${backendStateText(st)})` : ''}` : ''
       const aliases = p.aliases.length > 0 ? `, aliases ${p.aliases.join(', ')}` : ''
-      return `${p.name}${isDefault}: ${p.engine}, ${model}${backend}${aliases}`
+      const readOnly = p.readOnly ? ', read-only' : ''
+      return `${p.name}${isDefault}: ${p.engine}, ${model}${backend}${aliases}${readOnly}`
     })
     .join('\n')
 }

@@ -279,3 +279,18 @@ test('profiles: an env key that is not a shell name, or is a STOLIK_ key, is rej
   assert.throws(() => parseTgConfig({ profiles: { p: { engine: 'claude', model: 'x', env: { STOLIK_SOCKET: 'x' } } } }), /must not start with STOLIK_/)
   assert.doesNotThrow(() => parseTgConfig({ profiles: { p: { engine: 'claude', model: 'x', env: { ANTHROPIC_LOG: 'debug' } } } }))
 })
+
+test('profiles: readOnly is accepted, defaults to false, and resolves onto the profile', () => {
+  const r = resolveProfiles(parseTgConfig({
+    profiles: {
+      'ro-claude': { engine: 'claude', model: 'sonnet', readOnly: true },
+      'rw-claude': { engine: 'claude', model: 'sonnet', readOnly: false },
+      'plain-claude': { engine: 'claude', model: 'sonnet' },
+    },
+  }))
+  assert.equal(r.profiles.get('ro-claude')!.readOnly, true)
+  assert.equal(r.profiles.get('rw-claude')!.readOnly, false)
+  assert.equal(r.profiles.get('plain-claude')!.readOnly, false)
+  assert.equal(r.profiles.get('claude')!.readOnly, false, 'the implicit claude profile is writable')
+  assert.throws(() => parseTgConfig({ profiles: { p: { engine: 'claude', model: 'x', readOnly: 'yes' } } }))
+})
