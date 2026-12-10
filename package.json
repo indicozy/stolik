@@ -58,6 +58,10 @@
     "@discordjs/formatters": "0.6.2",
     "@discordjs/rest": "2.6.3",
     "@discordjs/ws": "2.0.4",
-    "discord-api-types": "0.38.59"
+    "discord-api-types": "0.38.59",
+    "@earendil-works/pi-durable": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/chord": "1.8.0",
+    "@earendil-works/pi-schema": "1.8.0"
   }
 }
