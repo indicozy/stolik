@@ -177,7 +177,7 @@ async function admitBackend(router: Router, backend: string, q: SpawnQueue, repl
     result = { ok: false, reason: `${backend} is not available here.` }
   } else {
     if (router.backendPool.status(backend).up !== true) await sayStatus(router, `Starting ${backend}…`, replyTo, to)
-    result = await router.backendPool.acquire(backend, q.token).catch((e: unknown): AcquireResult => ({ ok: false, reason: errMsg(e) }))
+    result = await router.backendPool.acquire(backend, q.token, q.profile).catch((e: unknown): AcquireResult => ({ ok: false, reason: errMsg(e) }))
   }
   if (result.ok) return true
   if (router.spawns.get(q.real) === q) router.spawns.delete(q.real)

@@ -33,6 +33,9 @@ class FakeBackends {
   release(name: string, key: string): void {
     this.releases.push({ name, key })
   }
+  claimRestored(_key: string): null {
+    return null
+  }
   status(name: string) {
     return { up: this.up, sessions: 0, startedByStolik: false, stopping: false, graceEndsAt: null, name }
   }

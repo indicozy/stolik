@@ -117,6 +117,13 @@ export function onTurn(router: Router, conn: SocketConn, msg: ChTurn): void {
   s.lastActiveBy = 'turn'
 }
 
+// The profile a restored hold runs: its own profile when that still exists, else one on the same backend, else the current one.
+function heldProfile(router: Router, backend: string, profile: string, current: string): string {
+  if (router.profiles.profiles.has(profile)) return profile
+  for (const [name, p] of router.profiles.profiles) if (p.backend === backend) return name
+  return current
+}
+
 export function onRegister(router: Router, conn: SocketConn, msg: ChRegister): void {
   // An opencode or pi session registers with its agent name and the pid of its own process (no claude process).
   const backend: 'claude' | 'opencode' | 'pi' = msg.agent === 'opencode' ? 'opencode' : msg.agent === 'pi' ? 'pi' : 'claude'
@@ -141,6 +148,12 @@ export function onRegister(router: Router, conn: SocketConn, msg: ChRegister): v
   // The kind is set by the registry before bind, so the connection is attached to the backend of that kind.
   bind(router, conn, s)
   const spawnToken = str(msg.spawnToken) ?? null
+  // A session that ran before a router restart: its restored hold gives it back its backend and profile, so its end releases the slot.
+  const held = spawnToken !== null ? router.backendPool?.claimRestored(spawnToken) ?? null : null
+  if (held && spawnToken !== null) {
+    s.backendKey = spawnToken
+    s.profile = heldProfile(router, held.backend, held.profile, s.profile)
+  }
   if (backend !== 'claude' && spawnToken !== null) router.agentOf(backend).bindToken?.(s.key, spawnToken)
   if (backend !== 'claude' && pid !== null) router.agentOf(backend).notePid?.(s.key, pid)
   conn.send({ t: 'registered', name: s.name })

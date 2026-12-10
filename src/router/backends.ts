@@ -33,6 +33,10 @@ const POLL_MS = 2000
 const STOP_WAIT_MS = 15000
 const STOP_STEP_MS = 1000
 const TAIL_LINES = 5
+// A session that is restored from state.json must register again within this long, or its hold is dropped.
+const RESTORED_CLAIM_MS = 5 * 60_000
+// state.json: `backends` (the pids) and `holds` (session key -> backend and profile). Files without a version are the old pid-only map.
+const STATE_VERSION = 2
 
 // startedAt is the platform start token of the pid (null when it could not be read at spawn).
 type Running = { pid: number; startedAt: string | null }
@@ -52,6 +56,10 @@ export class Backends {
   private readonly stopping = new Map<string, Promise<void>>()
   private readonly grace = new Map<string, { handle: unknown; endsAt: number }>()
   private readonly lastUp = new Map<string, boolean>()
+  // The profile each session key runs (written to state.json with the holds).
+  private readonly holdProfile = new Map<string, string>()
+  // Keys restored from state.json that no register has claimed yet (see claimRestored).
+  private readonly pending = new Set<string>()
   // Counts every stop that begins, so an acquire can tell that a stop ran while its health probe was in flight.
   private stops = 0
 
@@ -59,11 +67,11 @@ export class Backends {
     this.deps = deps
   }
 
-  async acquire(name: string, key: string): Promise<AcquireResult> {
+  async acquire(name: string, key: string, profile = ''): Promise<AcquireResult> {
     const b = this.deps.backends.get(name)
     if (!b) return fail(`${name} is not a configured backend.`)
     this.cancelGrace(name)
-    const r = await this.acquireNow(b, key)
+    const r = await this.acquireNow(b, key, profile)
     if (!r.ok) this.maybeGrace(name)
     return r
   }
@@ -107,8 +115,18 @@ export class Backends {
     return { ok: true }
   }
 
+  // A register that carries a restored key takes that hold: its backend and profile. Null when the key is not pending.
+  claimRestored(key: string): { backend: string; profile: string } | null {
+    if (!this.pending.delete(key)) return null
+    for (const [name, set] of this.sessions) {
+      if (set.has(key)) return { backend: name, profile: this.holdProfile.get(key) ?? '' }
+    }
+    return null
+  }
+
   // Re-adopts the backends recorded in state.json whose pid is alive, still has the start time it was spawned with,
   // and whose health answers. Others are dropped. A re-adopted backend gets no grace timer: its next release arms one.
+  // The holds (sessions that ran before the restart) count as sessions until they register again or RESTORED_CLAIM_MS passes.
   async restore(): Promise<void> {
     let raw: unknown
     try {
@@ -117,7 +135,11 @@ export class Backends {
       return
     }
     if (!raw || typeof raw !== 'object') return
-    for (const [name, value] of Object.entries(raw)) {
+    const versioned = (raw as { version?: unknown }).version === STATE_VERSION
+    const pids = versioned ? (raw as { backends?: unknown }).backends : raw
+    const holds = versioned ? (raw as { holds?: unknown }).holds : undefined
+    if (!pids || typeof pids !== 'object') return
+    for (const [name, value] of Object.entries(pids)) {
       const b = this.deps.backends.get(name)
       const entry = value as { pid?: unknown; startedAt?: unknown }
       if (
@@ -148,60 +170,86 @@ export class Backends {
       this.running.set(name, { pid, startedAt: entry.startedAt })
       this.deps.log(`${name}: re-adopted pid ${pid}`)
     }
+    if (holds && typeof holds === 'object') {
+      for (const [key, value] of Object.entries(holds)) {
+        const h = value as { backend?: unknown; profile?: unknown }
+        if (key === '' || typeof h?.backend !== 'string' || !this.deps.backends.has(h.backend)) {
+          this.deps.log(`hold ${key.slice(0, 12)}: bad or unknown backend in state, dropped`)
+          continue
+        }
+        this.addKey(h.backend, key, typeof h.profile === 'string' ? h.profile : '')
+        this.pending.add(key)
+      }
+    }
+    if (this.pending.size > 0) this.deps.setTimer(() => this.dropUnclaimed(), RESTORED_CLAIM_MS)
     this.save()
   }
 
-  private admit(b: ResolvedBackend, key: string): AcquireResult {
+  // The restored holds that no session registered for in time are released; a backend left idle gets its grace timer.
+  private dropUnclaimed(): void {
+    const names = new Set<string>()
+    for (const key of [...this.pending]) {
+      for (const [name, set] of this.sessions) {
+        if (!set.has(key)) continue
+        this.dropKey(name, key)
+        names.add(name)
+      }
+    }
+    this.pending.clear()
+    for (const name of names) this.maybeGrace(name)
+  }
+
+  private admit(b: ResolvedBackend, key: string, profile: string): AcquireResult {
     if (this.isFull(b, key)) return fail(this.fullReason(b))
-    this.addKey(b.name, key)
+    this.addKey(b.name, key, profile)
     return { ok: true }
   }
 
-  private async acquireNow(b: ResolvedBackend, key: string): Promise<AcquireResult> {
+  private async acquireNow(b: ResolvedBackend, key: string, profile: string): Promise<AcquireResult> {
     const name = b.name
     await this.waitStopped(name)
     const stopsBefore = this.stops
     if (await this.probe(b)) {
-      if (this.stops === stopsBefore) return this.admit(b, key)
+      if (this.stops === stopsBefore) return this.admit(b, key, profile)
       // A stop began while the probe was in flight, so its answer may be stale: wait for the stop and probe again.
       await this.waitStopped(name)
-      if (await this.probe(b)) return this.admit(b, key)
+      if (await this.probe(b)) return this.admit(b, key, profile)
     }
-    const joined = this.join(b, key)
+    const joined = this.join(b, key, profile)
     if (joined) return joined
     // Re-checked after the await: another acquire may have started the backend meanwhile.
     if (b.desk === 'refuse' && (await this.currentMode()) === 'desk') {
       return fail(`${name} is off and the PC is in desk mode.`)
     }
-    const joinedLate = this.join(b, key)
+    const joinedLate = this.join(b, key, profile)
     if (joinedLate) return joinedLate
     if (this.isFull(b, key)) return fail(this.fullReason(b))
     if (!b.start) return fail(`${name} is not running and has no start command.`)
     const own = this.running.get(name)
     // A process stolik started is still alive but not answering: wait for it, never spawn a second one beside it.
-    if (own && this.isAlive(own.pid)) return this.begin(b, key, entry => this.awaitHealth(b, entry, own, null))
-    return this.begin(b, key, entry => this.start(b, entry))
+    if (own && this.isAlive(own.pid)) return this.begin(b, key, profile, entry => this.awaitHealth(b, entry, own, null))
+    return this.begin(b, key, profile, entry => this.start(b, entry))
   }
 
   // Runs `run` as the one in-flight start of the backend; later acquires join it through `starting`.
-  private begin(b: ResolvedBackend, key: string, run: (entry: Start) => Promise<AcquireResult>): Promise<AcquireResult> {
+  private begin(b: ResolvedBackend, key: string, profile: string, run: (entry: Start) => Promise<AcquireResult>): Promise<AcquireResult> {
     let settle: (r: AcquireResult) => void = () => undefined
     const done = new Promise<AcquireResult>(res => {
       settle = res
     })
     const entry: Start = { keys: new Set([key]), done }
-    this.addKey(b.name, key)
+    this.addKey(b.name, key, profile)
     this.starting.set(b.name, entry)
     void run(entry).then(settle)
     return done
   }
 
   // Joins a start already in flight, or null when none runs.
-  private join(b: ResolvedBackend, key: string): Promise<AcquireResult> | null {
+  private join(b: ResolvedBackend, key: string, profile: string): Promise<AcquireResult> | null {
     const inflight = this.starting.get(b.name)
     if (!inflight) return null
     if (this.isFull(b, key)) return Promise.resolve(fail(this.fullReason(b)))
-    this.addKey(b.name, key)
+    this.addKey(b.name, key, profile)
     inflight.keys.add(key)
     return inflight.done
   }
@@ -416,17 +464,22 @@ export class Backends {
     return this.sessions.get(name)?.size ?? 0
   }
 
-  private addKey(name: string, key: string): void {
+  private addKey(name: string, key: string, profile = ''): void {
     const set = this.sessions.get(name) ?? new Set<string>()
     set.add(key)
     this.sessions.set(name, set)
+    this.holdProfile.set(key, profile)
+    this.save()
   }
 
   private dropKey(name: string, key: string): void {
     const set = this.sessions.get(name)
     if (!set) return
     set.delete(key)
+    this.pending.delete(key)
+    this.holdProfile.delete(key)
     if (set.size === 0) this.sessions.delete(name)
+    this.save()
   }
 
   private isAlive(pid: number): boolean {
@@ -474,11 +527,15 @@ export class Backends {
   }
 
   private save(): void {
-    const obj: Record<string, Running> = {}
-    for (const [name, r] of this.running) obj[name] = { pid: r.pid, startedAt: r.startedAt }
+    const backends: Record<string, Running> = {}
+    for (const [name, r] of this.running) backends[name] = { pid: r.pid, startedAt: r.startedAt }
+    const holds: Record<string, { backend: string; profile: string }> = {}
+    for (const [name, set] of this.sessions) {
+      for (const key of set) holds[key] = { backend: name, profile: this.holdProfile.get(key) ?? '' }
+    }
     const path = this.statePath()
     mkdirSync(dirname(path), { recursive: true })
-    writeFileSync(`${path}.tmp`, JSON.stringify(obj, null, 2))
+    writeFileSync(`${path}.tmp`, JSON.stringify({ version: STATE_VERSION, backends, holds }, null, 2))
     renameSync(`${path}.tmp`, path)
   }
 }

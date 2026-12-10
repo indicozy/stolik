@@ -320,7 +320,7 @@ it('a start brings the backend up and records the process', async t => {
   assert.equal(s.sessions, 1)
   assert.equal(s.startedByStolik, true)
   assert.equal(s.stopping, false)
-  assert.equal((h.readState() as { big: { pid: number } }).big.pid, h.st.procs[0].pid)
+  assert.equal((h.readState() as { backends: { big: { pid: number } } }).backends.big.pid, h.st.procs[0].pid)
 })
 
 it('concurrent acquires share one start', async t => {
@@ -506,7 +506,7 @@ it('restore drops a dead pid and rewrites state.json', async t => {
   const b = h.open(h.cfg())
   await b.restore()
   assert.equal(b.status('big').startedByStolik, false)
-  assert.deepEqual(h.readState(), {})
+  assert.deepEqual(h.readState(), { version: 2, backends: {}, holds: {} })
   assert.ok(h.st.logs.some(l => l.includes('pid 40999 is gone')))
 })
 
@@ -519,8 +519,51 @@ it('restore drops a live pid whose health does not answer, without signalling it
   const b = h.open(h.cfg())
   await b.restore()
   assert.equal(b.status('big').startedByStolik, false)
-  assert.deepEqual(h.readState(), {})
+  assert.deepEqual(h.readState(), { version: 2, backends: {}, holds: {} })
   assert.equal(h.st.kills.length, 0)
+})
+
+it('a held key is saved with its backend and profile, restored as a session, and dropped 5 minutes after restore if unclaimed', async t => {
+  const h = await harness()
+  t.after(() => h.close())
+  h.st.up = true
+  const b = h.open(h.cfg({ graceMinutes: 1 }))
+  await b.restore()
+  assert.deepEqual(await h.drive(b.acquire('big', 'tok1', 'bigp')), { ok: true })
+  assert.deepEqual((h.readState() as { holds: unknown }).holds, { tok1: { backend: 'big', profile: 'bigp' } })
+  // A restart: the hold is back as a session, and the backend's pid is re-adopted.
+  const pid = h.addLive()
+  h.writeState({ version: 2, backends: { big: { pid, startedAt: `start-${pid}` } }, holds: { tok1: { backend: 'big', profile: 'bigp' } } })
+  const b2 = h.open(h.cfg({ graceMinutes: 1 }))
+  await b2.restore()
+  assert.equal(b2.status('big').sessions, 1)
+  await h.advance(4 * 60_000)
+  assert.equal(b2.status('big').sessions, 1, 'still held before the 5 minutes pass')
+  assert.deepEqual(sigs(h), [])
+  await h.advance(60_000)
+  assert.equal(b2.status('big').sessions, 0, 'the unclaimed hold is dropped')
+  assert.equal(b2.status('big').graceEndsAt !== null, true, 'the grace timer is armed after the drop')
+  await h.advance(60_000)
+  assert.deepEqual(sigs(h), [[-pid, 'SIGTERM']])
+})
+
+it('a claimed restored key stays a session until it is released', async t => {
+  const h = await harness()
+  t.after(() => h.close())
+  h.st.up = true
+  const pid = h.addLive()
+  h.writeState({ version: 2, backends: { big: { pid, startedAt: `start-${pid}` } }, holds: { tok1: { backend: 'big', profile: 'bigp' } } })
+  const b = h.open(h.cfg({ graceMinutes: 1 }))
+  await b.restore()
+  assert.deepEqual(b.claimRestored('tok1'), { backend: 'big', profile: 'bigp' })
+  assert.equal(b.claimRestored('tok1'), null, 'a key is claimed once')
+  await h.advance(10 * 60_000)
+  assert.equal(b.status('big').sessions, 1, 'the claimed session is not dropped by the timer')
+  b.release('big', 'tok1')
+  assert.equal(b.status('big').sessions, 0)
+  await h.advance(60_000)
+  assert.deepEqual(sigs(h), [[-pid, 'SIGTERM']])
+  assert.deepEqual((h.readState() as { holds: unknown }).holds, {})
 })
 
 it('an unreadable resource mode is treated as desk and refuses a desk-refused backend', async t => {
@@ -559,7 +602,7 @@ it('H3a: a live pid whose start time changed is not adopted and is not signalled
   await b.restore()
   assert.equal(b.status('big').startedByStolik, false)
   assert.ok(h.st.logs.some(l => l.includes('start time changed')))
-  assert.deepEqual(h.readState(), {})
+  assert.deepEqual(h.readState(), { version: 2, backends: {}, holds: {} })
   assert.equal(h.st.calls.length, 0)
 })
 
@@ -581,7 +624,7 @@ it('H3b: state entries with a bad pid or a missing start time are dropped before
     const b = h.open(h.cfg())
     await b.restore()
     assert.equal(b.status('big').startedByStolik, false)
-    assert.deepEqual(h.readState(), {})
+    assert.deepEqual(h.readState(), { version: 2, backends: {}, holds: {} })
   }
   assert.equal(h.st.calls.length, 0, 'no kill or signal-0 probe for a bad entry')
   assert.equal(h.st.logs.filter(l => l.includes('dropped a bad state entry')).length, 6)
