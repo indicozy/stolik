@@ -53,7 +53,7 @@ const INSTRUCTIONS = [
   'When the user asked you to ping them ("message me when done"), use kind "requested".',
   'For unprompted updates use kind "proactive". These are dropped automatically when the user is at their desk.',
   'Set level on `reply` to choose how loud it is. "silent": progress, milestones and FYI (no ping). "default" (leave it out): answers and finished tasks. "critical": only a blocker that needs the user now, or something serious; it always pings, so keep it rare.',
-  'When meta has reply_to, the user is replying to that message; the body starts with a quote of it. For the full text or the chain, call read_message with that id. A short quote marked "(your message)" is one of your own earlier messages in this same context: its full text is in the quote, and read_message gives the rest. `stolik chat recent` shows the last messages.',
+  'When meta has reply_to, the user is replying to that message; the body starts with a quote of it. For the full text or the chain, call read_message with that id. A short quote marked "(your message)" is one of your own earlier messages, still in your context; read_message gives its full text. `stolik chat recent` shows the last messages.',
   'The reply tool returns "sent #N, #M" with the chat numbers of the messages it sent (a long reply goes out as several), so you can point the user at them.',
   'meta edit_of means the user edited an earlier message: the new text replaces it.',
   'To read an earlier chat message (an id, reply_to, or a t.me link the user pasted) call read_message.',
