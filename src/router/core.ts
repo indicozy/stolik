@@ -235,6 +235,9 @@ export class Router {
   bootTimer: unknown = null
   // The trace map is pruned once an hour (sweep).
   lastTracePrune = 0
+  // The desk-flip watcher (timers.ts checkDeskFlip): the last resource mode read, and when it was last read.
+  lastDesk: 'desk' | 'away' | null = null
+  deskCheckAt = -Infinity
   // The tmux session of each router-started session (for /debug), by session key.
   readonly tmuxBySession = new Map<SessionKey, string>()
   // The queue of the instance a bare `/new` started in a folder topic (by thread id), until a message reaches it. Without
