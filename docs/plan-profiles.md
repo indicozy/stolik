@@ -188,13 +188,12 @@ unknown @word is plain text unless the config defines profiles), M9, M10, L1, L2
 8521092, ed3fead, f682d8d, 8deeb03. Two more restore bugs found by the tests (negative pid; probe before start-time
 check) were fixed in 8521092.
 
+Fixed in the second round (owner said "Fix", 2026-12-10): H1 session half (f2a2061: sessions keep their backend and
+profile across a router restart; unclaimed holds drop after 5 minutes), M5 (a5d2ff4, 13e2865: pi sessions survive a
+router restart), M6, L7, L8, L11 (0411ad2), L5, L10 (2a33a99), topic fallback (5b69bc1).
+
 Open (not fixed):
-- H1 session half: after a router restart, sessions that register again do not re-acquire their backend and their
-  profile reads as `claude`. With the fix above the backend is no longer stopped under them; it is stopped only after a
-  new session on it ends, or by /backends stop.
-- M5: pi records are memory only; after a router restart /resume can list a live pi state as ended.
-- M6: opencode event stream retries forever after its serve died; no stream after a router restart (no idle close).
-- L5, L6 (by design), L7 (pi in a folder with a space or non-ASCII name), L8, L10, L11.
-- Fixed in 5b69bc1 (owner, 2026-12-10): a topic start with a pi default and no pi engine falls back to claude like auto-start
+- L6 by design: with no profiles in the config, the launch buttons read "claude", and with `defaultAgent: "opencode"`
+  the old buttons and `/new` in a topic start opencode.
 - A backend runs in the router's cgroup (inherits the unit's CPUAffinity and Nice); run-qwen4.sh moves itself to its own
   scope through ai-run.
