@@ -79,6 +79,10 @@ async function main(): Promise<void> {
     process.stderr.write(NOTIFY_USAGE)
     die(String(e?.message ?? e), 2)
   }
+  if (args.help) {
+    process.stdout.write(NOTIFY_USAGE)
+    return
+  }
   let text = args.words.join(' ')
   if (args.words.length === 0 && !process.stdin.isTTY) text = await readStdin()
   if (args.words.length === 0 && process.stdin.isTTY) usage()

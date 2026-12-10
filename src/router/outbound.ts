@@ -211,10 +211,13 @@ export class OutboundLedger {
     }
   }
 
-  // True when a reply-tool send this turn delivered at least one message. Used by the Stop forward.
+  // True when a reply-tool or tg-notify send this turn delivered at least one message. Used by the Stop forward, so the
+  // owner does not get the same text twice. A hook send does not count.
   repliedThisTurn(now: number): boolean {
     this.prune(now)
-    for (const e of this.entries.values()) if (e.source === 'reply' && e.messageIds.length > 0) return true
+    for (const e of this.entries.values()) {
+      if ((e.source === 'reply' || e.source === 'notify') && e.messageIds.length > 0) return true
+    }
     return false
   }
 

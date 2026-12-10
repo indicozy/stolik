@@ -25,3 +25,19 @@ test('tg-notify flags: the other flags still parse, with --file in both forms', 
   assert.deepEqual(a.words, ['done'])
   assert.throws(() => parseNotifyArgs(['--file']), /--file needs a path/)
 })
+
+test('tg-notify flags: --help and -h set help and send nothing', () => {
+  assert.equal(parseNotifyArgs(['--help']).help, true)
+  assert.equal(parseNotifyArgs(['-h']).help, true)
+  assert.equal(parseNotifyArgs(['done']).help, false)
+})
+
+test('tg-notify flags: an unknown --option before the message is refused', () => {
+  assert.throws(() => parseNotifyArgs(['--foo']), /unknown option: --foo/)
+  assert.throws(() => parseNotifyArgs(['--raw', '--foo', 'x']), /unknown option: --foo/)
+})
+
+test('tg-notify flags: after the first message word, --options are words', () => {
+  const a = parseNotifyArgs(['hello', '--foo'])
+  assert.deepEqual(a.words, ['hello', '--foo'])
+})

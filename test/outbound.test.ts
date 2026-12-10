@@ -97,13 +97,16 @@ test('a new turn (clear) resets the ledger: the same text sends again', async ()
   assert.deepEqual(tg.calls, ['ok', 'ok'])
 })
 
-test('Stop forward is skipped after a reply this turn, not after a message from another source', async () => {
+test('Stop forward is skipped after a reply or tg-notify this turn, not after a hook send', async () => {
   const ledger = new OutboundLedger()
   const tg = fakeTelegram()
   await ledger.send({ keys: outboundKeys('requested', 'pinged', []), source: 'notify', parts: [text('pinged')], now: T0, deliver: tg.deliver })
-  assert.equal(ledger.repliedThisTurn(T0), false)
-  await ledger.send({ keys: outboundKeys('response', 'answer', []), source: 'reply', parts: [text('answer')], now: T0, deliver: tg.deliver })
-  assert.equal(ledger.repliedThisTurn(T0), true)
+  assert.equal(ledger.repliedThisTurn(T0), true, 'a tg-notify send counts as replied')
+  const hooked = new OutboundLedger()
+  await hooked.send({ keys: outboundKeys('response', 'auto', []), source: 'hook', parts: [text('auto')], now: T0, deliver: tg.deliver })
+  assert.equal(hooked.repliedThisTurn(T0), false, 'a hook send alone does not count')
+  await hooked.send({ keys: outboundKeys('response', 'answer', []), source: 'reply', parts: [text('answer')], now: T0, deliver: tg.deliver })
+  assert.equal(hooked.repliedThisTurn(T0), true)
 })
 
 test('tg-notify of a body already sent by reply this turn is detected; other bodies are not', async () => {
