@@ -35,7 +35,7 @@
     "basalt-qwen4": {
       "start": ["/mnt/ai_models/llm-bench/serve/run-qwen4.sh"],  // argv, never a shell string
       "stop": null,                                 // null: stolik stops the process it started (SIGTERM)
-      "health": "http://127.0.0.1:8081/v1/models",  // answers when the server is up
+      "health": "http://127.0.0.1:8081/health",  // Basalt answers 503 while it registers its models, then 200
       "launchPrefix": [],                           // extra argv before start, e.g. ["ai-run", "nice", "-n", "19"]
       "desk": "refuse",                             // desk mode: refuse to start it (or "allow")
       "maxSessions": 2,                             // sessions that may use it at once

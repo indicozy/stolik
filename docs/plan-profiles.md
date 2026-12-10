@@ -176,3 +176,26 @@ backend stop, profiles for addons (modes, digest), Codex and raw endpoints.
   close → post "pi run in <project> was interrupted." with `[Resume]` (or resume at once with `pi.autoResume`); a resume
   starts a host on the same `stateFile` with `resumeId` set (the host calls `harness.resume()` and does not submit).
   `/resume` lists `<stateDir>/pi/*.sqlite` newest first next to Claude transcripts.
+
+## Status at hand-off (2026-12-10)
+
+The build differs from this plan in two places. A desk-mode refusal sends a text hint ("Send /new @<default> ...") instead of a fallback button. The desk-flip warning sends a `/backends stop <name>` hint instead of a [Stop] button. Owner decision 12 (the `readOnly` profile flag) is built in 3a58e59.
+
+Review fixes and open items, from the Fable review:
+
+Fixed with regression tests: H1 (backend half: no grace after restore), H2, H3, H4, M1, M2, M3, M4, M7, M8 (plus: an
+unknown @word is plain text unless the config defines profiles), M9, M10, L1, L2, L3, L4, L9. Commits de51d83, 752983e,
+8521092, ed3fead, f682d8d, 8deeb03. Two more restore bugs found by the tests (negative pid; probe before start-time
+check) were fixed in 8521092.
+
+Open (not fixed):
+- H1 session half: after a router restart, sessions that register again do not re-acquire their backend and their
+  profile reads as `claude`. With the fix above the backend is no longer stopped under them; it is stopped only after a
+  new session on it ends, or by /backends stop.
+- M5: pi records are memory only; after a router restart /resume can list a live pi state as ended.
+- M6: opencode event stream retries forever after its serve died; no stream after a router restart (no idle close).
+- L5, L6 (by design), L7 (pi in a folder with a space or non-ASCII name), L8, L10, L11.
+- Topic start with a pi default profile and no pi engine refuses instead of falling back to claude (auto-start falls
+  back).
+- A backend runs in the router's cgroup (inherits the unit's CPUAffinity and Nice); run-qwen4.sh moves itself to its own
+  scope through ai-run.

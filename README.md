@@ -27,7 +27,7 @@ Set the model with `opencodeModel` in the config, as `provider/model`, for examp
 
 ## Profiles and local models
 
-A profile sets how a session runs. It names an engine (`claude`, `opencode` or `pi`), a model and, optionally, a backend. A backend is a local model server that stolik starts when a session needs it. Without profile keys, every session runs as before.
+A profile sets how a session runs. It names an engine (`claude`, `opencode` or `pi`), a model and, optionally, a backend. A backend is a local model server that stolik starts when a session needs it. A config without profile keys works as it did before profiles existed.
 
 Define profiles under `profiles` in the config, and set the default with `defaultProfile`. The file [docs/example-profiles.jsonc](docs/example-profiles.jsonc) has a full example.
 
@@ -39,8 +39,12 @@ To pick a profile for a new session:
 
 `/profiles` shows each profile with its engine, model and backend, and whether the backend's health URL answers.
 
+Set `readOnly: true` on a profile to start its sessions read-only. No button or command can start such a profile with write access.
+
 Each backend has these settings:
 
+- `start` is the command that starts the server. A backend with `start` also needs `health`.
+- `health` is an `http://` or `https://` URL. stolik polls it until it answers with a 2xx status. For Basalt, use `/health`: it answers 503 while the server registers its models.
 - `maxSessions` sets how many sessions may use the backend at once. The default is 2.
 - `graceMinutes` sets how long the backend runs after its last session ends. stolik then stops it. The default is 5.
 - `desk` sets what happens in desk mode. `refuse` (the default) keeps stolik from starting the backend. The reply names the default profile, so you can start that one instead. `allow` starts it anyway.
@@ -56,7 +60,7 @@ The engines:
 
 Sessions on opencode and pi cannot approve or deny tool calls from the chat.
 
-A pi session keeps its work in a state file. If its process dies without a close, the chat gets a message with a **Resume** button. Set `autoResume: true` in the profile's `pi` block to resume at once. `/resume` lists pi sessions next to Claude ones.
+A pi session keeps its work in a state file. If its process dies without a close, the chat gets a message with a **Resume** button. Set `autoResume: true` in the profile's `pi` block to resume at once. stolik resumes the same session at most twice in 10 minutes. After that it sends the **Resume** button. `/resume` lists pi sessions next to Claude ones.
 
 Old keys still work. `opencodeModel` sets the model of the built-in `opencode` profile. `defaultAgent` sets the default when `defaultProfile` is not set. `stolik doctor` lists the profiles and checks each engine and backend.
 
