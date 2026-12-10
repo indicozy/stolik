@@ -131,7 +131,8 @@ async function main(): Promise<void> {
     ],
   })
   const registry = pi.createRegistry()
-  registry.install(spec.readOnly ? pi.createReadTool() : pi.CodingTools)
+  // createReadTool() is a single tool, not an extension: wrap it so install() takes it.
+  registry.install(spec.readOnly ? pi.defineExtension({ name: 'stolik-read', tools: [pi.createReadTool()] }) : pi.CodingTools)
   registry.install(stolik)
 
   mkdirSync(dirname(spec.stateFile), { recursive: true })
