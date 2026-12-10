@@ -4,6 +4,7 @@
 // check fails; warnings do not fail. Secrets are never printed: the env file is checked by its mode, not its contents.
 import { execFile, spawnSync } from 'node:child_process'
 import { accessSync, constants, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
@@ -16,6 +17,7 @@ import { readRouterCgroup, type RouterCgroupFacts } from '../adapters/cgroup.ts'
 import { defaultLaunchDeps } from '../adapters/tmux.ts'
 import { selfTestInput, selfTestPasses } from '../brain/hook-policy.ts'
 import { redact } from '../brain/common.ts'
+import { resolveProfiles } from '../brain/profiles.ts'
 import type { ChatId } from '../brain/chat-types.ts'
 import { fromDbChat } from '../adapters/store-ids.ts'
 import { checkTelegram, checkTelegramPrivacy, telegramFor } from '../adapters/chat/telegram-doctor.ts'
@@ -81,6 +83,10 @@ export type DoctorDeps = {
   // The router's cgroup and the processes in it that are not the router's tree; null when no router runs or it cannot be
   // read. Absent: not checked.
   routerCgroup?: () => RouterCgroupFacts | null
+  // Whether pi-durable (the optional package the pi engine needs) resolves from this install. Absent: not checked.
+  piResolves?: () => boolean
+  // Whether a backend's health URL answers (GET, 2 s). Full scope only: it talks to the network. Absent: not checked.
+  backendHealth?: (url: string) => Promise<boolean>
 }
 
 const MIN_NODE = [22, 13] as const
@@ -146,6 +152,78 @@ export function checkUnitPaths(d: Pick<DoctorDeps, 'serviceUnits' | 'repoDir' | 
 export async function checkClaude(d: Pick<DoctorDeps, 'claudeVersion'>): Promise<Check> {
   const v = await d.claudeVersion()
   return { id: 'claude', title: 'claude --version', status: v ? 'ok' : 'fail', detail: v ?? 'did not run' }
+}
+
+// Profiles and backends (docs/plan-profiles.md, Stage 7): each profile with its engine, model and backend; the dependency
+// of each engine in use; each backend's start command and, in the full scope, whether its health URL answers. A backend is
+// never started here. A config that does not load is reported by checkConfig, so nothing is listed.
+export async function checkProfiles(
+  d: Pick<DoctorDeps, 'machineConfig' | 'pathValue' | 'isExecutable' | 'nodeVersion' | 'piResolves' | 'backendHealth'>,
+  scope: DoctorScope,
+): Promise<Check[]> {
+  const loaded = d.machineConfig()
+  if (!loaded.ok) return []
+  let resolved: ReturnType<typeof resolveProfiles>
+  try {
+    resolved = resolveProfiles(loaded.cfg)
+  } catch {
+    return []
+  }
+  const out: Check[] = []
+  const engines = new Set<string>()
+  for (const p of resolved.profiles.values()) {
+    engines.add(p.engine)
+    const model = p.model ?? 'engine default'
+    const detail = `engine ${p.engine}, model ${model}, backend ${p.backend ?? 'none'}${p.implicit ? ' (implicit)' : ''}${p.name === resolved.defaultName ? ', default' : ''}`
+    out.push({ id: `profile-${p.name}`, title: `profile ${p.name}`, status: 'ok', detail })
+  }
+  const isDefault = (e: string) => resolved.profiles.get(resolved.defaultName)?.engine === e
+  const userDefined = (e: string) => [...resolved.profiles.values()].some((p) => p.engine === e && !p.implicit)
+  if (engines.has('opencode') && (userDefined('opencode') || isDefault('opencode'))) {
+    const bin = resolveOnPath('opencode', d.pathValue, d.isExecutable)
+    out.push({
+      id: 'engine-opencode',
+      title: 'opencode on PATH',
+      status: bin ? 'ok' : 'fail',
+      detail: bin ?? 'not found on PATH; opencode profiles cannot run',
+    })
+  }
+  if (engines.has('pi')) {
+    const node = parseNodeVersion(d.nodeVersion)
+    const nodeOk = node[0]! > 22 || (node[0] === 22 && (node[1] ?? 0) >= 19)
+    out.push({
+      id: 'engine-pi-node',
+      title: 'node for pi (>= 22.19)',
+      status: nodeOk ? 'ok' : 'fail',
+      detail: nodeOk ? d.nodeVersion : `${d.nodeVersion}; pi needs node 22.19 or newer`,
+    })
+    const piOk = d.piResolves ? d.piResolves() : true
+    out.push({
+      id: 'engine-pi-durable',
+      title: 'pi-durable installed',
+      status: piOk ? 'ok' : 'fail',
+      detail: piOk ? '@earendil-works/pi-durable resolves' : 'not installed; run npm i @earendil-works/pi-durable@1.8.0 in the stolik folder',
+    })
+  }
+  for (const b of resolved.backends.values()) {
+    const argv0 = b.start?.[0] ?? null
+    if (argv0 === null) {
+      out.push({ id: `backend-${b.name}`, title: `backend ${b.name}`, status: 'ok', detail: 'no start command (stolik does not start it)' })
+    } else {
+      const found = argv0.includes('/') ? (d.isExecutable(argv0) ? argv0 : null) : resolveOnPath(argv0, d.pathValue, d.isExecutable)
+      out.push({
+        id: `backend-${b.name}`,
+        title: `backend ${b.name} start`,
+        status: found ? 'ok' : 'fail',
+        detail: found ? `start ${found}` : `start command ${argv0} is not an executable file`,
+      })
+    }
+    if (b.health !== null && scope === 'full' && d.backendHealth) {
+      const up = await d.backendHealth(b.health)
+      out.push({ id: `backend-${b.name}-health`, title: `backend ${b.name} health`, status: 'ok', detail: up ? 'up' : 'down (stolik starts it on demand)' })
+    }
+  }
+  return out
 }
 
 // The socket's folder must exist and be writable, and the path must fit a Unix socket address.
@@ -375,6 +453,7 @@ export async function runChecks(d: DoctorDeps, scope: DoctorScope): Promise<Chec
   out.push(...checkHookSelfTest(d))
   out.push(...checkAddons(d))
   out.push(...(await checkMl(d, scope)))
+  out.push(...(await checkProfiles(d, scope)))
   if (d.chatPrivacy) out.push(...(await d.chatPrivacy()))
   if (scope === 'full' && d.chatDoctor) out.push(...(await d.chatDoctor()))
   return out
@@ -531,6 +610,26 @@ export function buildDoctorDeps(facts?: StoreFacts): DoctorDeps {
     gpuPresent: nvidiaSmiSees,
     cudaCount: () => cudaCountFor(cfg),
     gpu: cfg.gpu,
+    piResolves: () => {
+      try {
+        createRequire(import.meta.url).resolve('@earendil-works/pi-durable')
+        return true
+      } catch {
+        return false
+      }
+    },
+    backendHealth: probeHealth,
+  }
+}
+
+// GET on a backend's health URL with a 2 s limit: true when it answers with a success status.
+export async function probeHealth(url: string): Promise<boolean> {
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(2000) })
+    await r.body?.cancel().catch(() => {})
+    return r.ok
+  } catch {
+    return false
   }
 }
 

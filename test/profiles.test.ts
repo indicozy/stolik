@@ -2,7 +2,7 @@
 import './helpers/isolate.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ConfigError, loadTgConfig, parseTgConfig } from '../src/config.ts'
@@ -209,4 +209,42 @@ test('profiles: a bad profile set fails at load with the file named', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+// docs/example-profiles.jsonc is JSON with // comments. Strip the comments outside strings (the URLs contain //), then it
+// must load through the config schema and resolve.
+function stripJsonComments(src: string): string {
+  let out = ''
+  let inString = false
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i]!
+    if (inString) {
+      out += c
+      if (c === '\\') out += src[++i] ?? ''
+      else if (c === '"') inString = false
+    } else if (c === '"') {
+      inString = true
+      out += c
+    } else if (c === '/' && src[i + 1] === '/') {
+      while (i < src.length && src[i] !== '\n') i++
+      out += '\n'
+    } else {
+      out += c
+    }
+  }
+  return out
+}
+
+test('profiles: docs/example-profiles.jsonc parses through the schema and resolves', () => {
+  const src = readFileSync(new URL('../docs/example-profiles.jsonc', import.meta.url), 'utf8')
+  const cfg = parseTgConfig(JSON.parse(stripJsonComments(src)))
+  const r = resolveProfiles(cfg)
+  assert.equal(r.defaultName, 'claude')
+  assert.equal(r.profiles.get('qwen-local')!.engine, 'opencode')
+  assert.equal(r.profiles.get('qwen-local')!.quota, 'none')
+  assert.equal(r.profiles.get('pi-qwen')!.engine, 'pi')
+  assert.equal(r.backends.get('basalt-qwen4')!.maxSessions, 2)
+  assert.equal(r.backends.get('basalt-qwen4')!.graceMinutes, 5)
+  assert.equal(r.backends.get('basalt-qwen4')!.startTimeoutSec, 180)
+  assert.equal(r.backends.get('basalt-qwen4')!.desk, 'refuse')
 })
