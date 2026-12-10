@@ -214,7 +214,8 @@ test('after health: creates the session, loads the skill, opens the TUI in a sec
   const { fake, tmux } = await started(t, 'stolik', '/home/u/stolik', true, TOKEN, 'openrouter/qwen/qwen3-coder')
   const [ns] = sessionsOf(tmux.calls)
   const port = String(ns.port)
-  const seen = fake.seen
+  // The turn feed (/api/event, /api/session/active) starts after boot and races these calls: leave it out here.
+  const seen = fake.seen.filter((s) => s.path !== '/api/event' && s.path !== '/api/session/active')
   assert.deepEqual(seen.map((s) => `${s.method} ${s.path}`), [
     'GET /health',
     'POST /api/session',
