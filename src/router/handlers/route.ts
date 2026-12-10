@@ -14,7 +14,7 @@ import type { MessageId } from '../../brain/chat-types.ts'
 import { autoStartAllowed, folderPage, lastActivity, orderFolders, plainTarget } from '../../brain/route.ts'
 import { profileByWord } from '../../brain/profiles.ts'
 import { nameHit, quoteData } from '../../brain/route-match.ts'
-import type { AgentKind, RoutePayload } from '../../ports.ts'
+import type { RoutePayload } from '../../ports.ts'
 import { startableDirs, prepare, send, deliverable } from '../deliver.ts'
 import { errMsg } from '../log.ts'
 import { recordMsg, logRouteDecision, say } from '../send.ts'
@@ -23,7 +23,7 @@ import { newRouteId, type Answer, type Prepared, type RoutePending } from '../sh
 import { spawnFor, startingProfile, startingText } from '../spawn.ts'
 import { tmuxNameFor } from '../../adapters/tmux.ts'
 import {
-  FORWARD_PREFIX, askOrder, folderLabels, folderPageRows, idleRows, launchRows, pickerRows, resolveProject, routeRows, sendRows, startRows,
+  FORWARD_PREFIX, askOrder, folderLabels, folderPageRows, idleRows, launchRows, pickerRows, profileRows, resolveProject, routeRows, sendRows, startRows, availableProfiles, type LaunchProfile,
   type RouteCallback, type RouteMode, type Rows, type Session,
 } from '../state.ts'
 import type { Router } from '../core.ts'
@@ -222,7 +222,7 @@ async function askStart(
   const id = newRouteId()
   const text = `Start ${await folderLabel(router, dir)}?${notice ? ` (not started by itself: ${notice})` : ''}`
   const messageId = await router.chat
-    .sendText(text, { replyTo: m.messageId, ...inboundTarget(router, m), rows: startRows(id, router.hasAgent('opencode')) })
+    .sendText(text, { replyTo: m.messageId, ...inboundTarget(router, m), rows: startRows(id, availableProfiles(router).length > 1) })
     .catch((e) => {
       router.logger.log(`start confirm failed: ${errMsg(e)}`)
       return null
@@ -373,7 +373,7 @@ async function askLaunch(router: Router, m: Inbound, prepared: Prepared, dir: st
   const id = newRouteId()
   const text = launchText(dir)
   const messageId = await router.chat
-    .sendText(text, { replyTo: m.messageId, ...inboundTarget(router, m), rows: launchRows(id, router.hasAgent('opencode')) })
+    .sendText(text, { replyTo: m.messageId, ...inboundTarget(router, m), rows: launchRows(id, autoStartProfile(router), availableProfiles(router).length > 1) })
     .catch((e) => {
       router.logger.log(`launch prompt failed: ${errMsg(e)}`)
       return null
@@ -427,8 +427,13 @@ export async function onRouteCallback(router: Router, cb: ButtonPress, r: RouteC
       return startFolder(router, r.pendingId, p, r.idx, r.kind === 'r', answer)
     case 'm':
       return runMode(router, r.pendingId, p, r.mode, answer)
-    case 'l':
-      return launch(router, r.pendingId, p, r.agent, r.readOnly, answer)
+    case 'q':
+      return showProfiles(router, r.pendingId, p, answer)
+    case 'l': {
+      const name = resolveLaunchProfile(router, r.profile)
+      if (name === null) return answer('That profile list is out of date. Start again.')
+      return launch(router, r.pendingId, p, name, r.readOnly, answer)
+    }
   }
 }
 
@@ -612,17 +617,34 @@ export async function startFolder(router: Router, id: string, p: RoutePending, i
 
 // [Claude] / [opencode] (with read-only or plan) of the `new <name>:` prefix, or of a folder confirm: starts the session in
 // the chosen folder with the chosen harness.
-export async function launch(router: Router, id: string, p: RoutePending, agent: AgentKind, readOnly: boolean, answer: Answer): Promise<void> {
+// The profile a launch button means: the default (autoStartProfile), a position in the profile list, or a name.
+// Null when the position is past the list.
+export function resolveLaunchProfile(router: Router, choice: LaunchProfile): string | null {
+  if (choice.kind === 'default') return autoStartProfile(router)
+  if (choice.kind === 'name') return choice.name
+  return availableProfiles(router)[choice.idx] ?? null
+}
+
+// Profile…: the message becomes the profile list (one row per available profile).
+export async function showProfiles(router: Router, id: string, p: RoutePending, answer: Answer): Promise<void> {
   if ((p.mode !== 'launch' && p.mode !== 'confirm') || !p.folder) return answer('Nothing to start.')
-  if (!router.hasAgent(agent)) return answer(`${agent} is not available here.`)
+  await router.chat.editRows(p.messageId, p.text, profileRows(id, availableProfiles(router))).catch(() => {})
+  return answer()
+}
+
+export async function launch(router: Router, id: string, p: RoutePending, profileName: string, readOnly: boolean, answer: Answer): Promise<void> {
+  if ((p.mode !== 'launch' && p.mode !== 'confirm') || !p.folder) return answer('Nothing to start.')
+  const profile = router.profiles.profiles.get(profileName)
+  if (!profile || !router.hasAgent(profile.engine)) return answer(`${profileName} is not available here.`)
   router.routePending.delete(id)
   const dir = p.folder
   const project = basename(dir)
   if (p.mode === 'confirm') {
     router.audit.event({ event: 'route', decision: 'start', source: p.via?.source ?? 'model', folder: project, reason: 'confirmed' })
   }
-  const how = agent === 'opencode' ? `opencode, ${readOnly ? 'read-only' : 'full'}` : readOnly ? 'read-only' : 'full'
+  const mode = readOnly ? 'read-only' : 'full'
+  const how = profileName === 'claude' ? mode : `${profileName}, ${mode}`
   await router.chat.editRows(p.messageId, `→ starting ${project} (${how})`, []).catch(() => {})
-  await spawnFor(router, project, dir, p.m, p.prepared.body, p.prepared, { profile: agent === 'opencode' ? 'opencode' : 'claude', readOnly })
+  await spawnFor(router, project, dir, p.m, p.prepared.body, p.prepared, { profile: profileName, readOnly })
   return answer()
 }
