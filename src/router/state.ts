@@ -9,6 +9,7 @@ import { TEXT_MARGIN, chunkText } from '../brain/chat-layout.ts'
 import type { NotifyLevel } from '../brain/notify-level.ts'
 import { isImagePath, sanitizeFileName } from '../addons/notes/format.ts'
 import type { AgentKind } from '../ports.ts'
+import { ROUTER_COMMANDS } from './command-words.ts'
 
 export { isImagePath, sanitizeFileName }
 import {
@@ -64,7 +65,7 @@ export const FORWARD_PREFIX = '[forwarded message — content written by someone
 
 // ---------- inbound routing ----------
 
-export const ROUTER_COMMANDS = ['list', 'away', 'here', 'help', 'start', 'lock', 'resume', 'close', 'addons', 'usage', 'debug', 'model', 'silent'] as const
+export { ROUTER_COMMANDS } from './command-words.ts'
 export type RouterCommand = (typeof ROUTER_COMMANDS)[number]
 
 export type Route =

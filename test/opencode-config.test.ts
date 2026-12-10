@@ -29,6 +29,15 @@ test('config: an opencodeModel whose provider starts with a dash is rejected', (
   assert.throws(() => parseTgConfig({ opencodeModel: '--x/y' }), /opencodeModel/)
 })
 
+test('config: an opencodeModel with spaces in the model part is accepted', () => {
+  const cfg = parseTgConfig({ opencodeModel: 'basalt-qwen4/Qwen4 35B A3B' })
+  assert.equal(cfg.opencodeModel, 'basalt-qwen4/Qwen4 35B A3B')
+})
+
+test('config: an opencodeModel with a control character in the model part is rejected', () => {
+  assert.throws(() => parseTgConfig({ opencodeModel: 'basalt-qwen4/Qwen4\n35B' }), /opencodeModel/)
+})
+
 test('newSession: a new session is a claude session', () => {
   const s = newSession(1, 'proj', '/home/u/proj', 4242, 0)
   assert.equal(s.agent, 'claude')
