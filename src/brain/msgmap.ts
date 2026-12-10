@@ -7,7 +7,14 @@ export const MSG_MAP_CAP = 5000
 
 // `thread` is the forum topic the message was sent into (null: General or a DM). Entries from before topics were
 // per folder have none.
-export type MsgEntry = { key: SessionKey; name: string; cwd: string; thread?: ThreadId | null }
+// `ctx` is the context stamp of the session when it sent the message (contextStamp): a reply to it is a quote of the
+// agent's own message only while the session still has that context.
+export type MsgEntry = { key: SessionKey; name: string; cwd: string; thread?: ThreadId | null; ctx?: string }
+
+// The context a session's messages belong to: its backend session id and its reset count. A compact or clear starts a new one.
+export function contextStamp(s: Pick<Session, 'backendSessionId' | 'epoch'>): string {
+  return `${s.backendSessionId}:${s.epoch}`
+}
 export type ReplyRef = { status: 'live'; session: Session } | { status: 'dead'; name: string }
 
 // ---------- message -> session map ----------
@@ -77,7 +84,7 @@ export function loadMsgMap(json: string, cap: number = MSG_MAP_CAP): MsgMap {
         typeof entry.name !== 'string' ||
         typeof entry.cwd !== 'string'
       ) continue
-      const base = { key: entry.key as SessionKey, name: entry.name, cwd: entry.cwd }
+      const base = { key: entry.key as SessionKey, name: entry.name, cwd: entry.cwd, ...(typeof entry.ctx === 'string' ? { ctx: entry.ctx } : {}) }
       const thread = storedId(entry.thread, legacyMsgId)
       map.record(id as MessageId, thread === null ? base : { ...base, thread: thread as ThreadId })
     }

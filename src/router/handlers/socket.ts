@@ -6,6 +6,7 @@ import { onAsk, dropAsk, endAsk, noteAskMessage, onAskResolved } from './ask.ts'
 import { errMsg } from '../log.ts'
 import { outboundKeys } from '../outbound.ts'
 import { resolveOutboundFiles, sendForSession, recordMsg } from '../send.ts'
+import { wireNum } from '../deliver.ts'
 import { parseLevel, LEVEL_ERROR } from '../../brain/notify-level.ts'
 import { ANSWERED_AT_DESK_TEXT, answeredAtDesk, callKey, previewMatches, type CallKey } from '../../brain/posttool.ts'
 import { syncPendingMarker, logSessionOut, pruneRecentPerms } from '../approvals.ts'
@@ -146,7 +147,7 @@ function onCloseSession(router: Router, conn: SocketConn, msg: ChClose): void {
 }
 
 export async function onReply(router: Router, conn: SocketConn, msg: ChReply): Promise<void> {
-  const reply = (r: { ok: boolean; delivered: boolean; error?: string }) =>
+  const reply = (r: { ok: boolean; delivered: boolean; error?: string; messageIds?: string[] }) =>
     conn.send({ t: 'reply_result', reqId: msg.reqId, ...r })
   const s = router.connSession.get(conn)
   if (!s) return reply({ ok: false, delivered: false, error: 'channel not registered with the router' })
@@ -164,7 +165,7 @@ export async function onReply(router: Router, conn: SocketConn, msg: ChReply): P
     if ('error' in out) return reply({ ok: false, delivered: false, error: out.error })
     const sent = await sendForSession(router, s, text, kind, out.paths, 'reply', 'markdown', level)
     if (sent.deduped) return reply({ ok: false, delivered: false, error: 'not sent: an identical message was already sent in this turn' })
-    reply({ ok: true, delivered: true })
+    reply({ ok: true, delivered: true, messageIds: sent.messageIds.map(wireNum) })
   } catch (e) {
     reply({ ok: false, delivered: false, error: errMsg(e) })
   }
@@ -273,6 +274,10 @@ export async function onHook(router: Router, conn: SocketConn, msg: HookMsg): Pr
         advance(router, s, 'stop')
         return
       }
+      case 'SessionStart':
+        // A compact or clear: the session's earlier messages are no longer in its context (see contextStamp).
+        s.epoch += 1
+        return
       case 'PostToolUse':
         advance(router, s, 'tool')
         onToolDone(router, pid, p)

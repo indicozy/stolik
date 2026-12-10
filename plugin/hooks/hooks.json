@@ -7,6 +7,14 @@
         ]
       }
     ],
+    "SessionStart": [
+      {
+        "matcher": "compact|clear",
+        "hooks": [
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/../bin/tg-plugin-node \"${CLAUDE_PLUGIN_ROOT}\"/../dist/hook.js SessionStart", "timeout": 5 }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [
