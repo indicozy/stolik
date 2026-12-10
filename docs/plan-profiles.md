@@ -195,7 +195,6 @@ Open (not fixed):
 - M5: pi records are memory only; after a router restart /resume can list a live pi state as ended.
 - M6: opencode event stream retries forever after its serve died; no stream after a router restart (no idle close).
 - L5, L6 (by design), L7 (pi in a folder with a space or non-ASCII name), L8, L10, L11.
-- Topic start with a pi default profile and no pi engine refuses instead of falling back to claude (auto-start falls
-  back).
+- Fixed in 5b69bc1 (owner, 2026-12-10): a topic start with a pi default and no pi engine falls back to claude like auto-start
 - A backend runs in the router's cgroup (inherits the unit's CPUAffinity and Nice); run-qwen4.sh moves itself to its own
   scope through ai-run.
