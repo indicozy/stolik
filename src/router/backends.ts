@@ -20,6 +20,8 @@ export type BackendDeps = {
   spawn: (argv: string[], opts: { logPath: string }) => SpawnHandle
   // Signal 0 only checks that the pid exists. Throws when it does not (the real process.kill does too).
   kill: (pid: number, sig: 0 | NodeJS.Signals) => void
+  // The start time of a pid (the platform's token for "this exact process"), null when it cannot be read.
+  processStart: (pid: number) => string | null
   now: () => number
   setTimer: (cb: () => void, ms: number) => unknown
   clearTimer: (handle: unknown) => void
@@ -32,11 +34,15 @@ const STOP_WAIT_MS = 15000
 const STOP_STEP_MS = 1000
 const TAIL_LINES = 5
 
-type Running = { pid: number; startedAt: number }
+// startedAt is the platform start token of the pid (null when it could not be read at spawn).
+type Running = { pid: number; startedAt: string | null }
 // One in-flight start, shared by every acquire that arrives while it runs. `keys` are the sessions it added.
 type Start = { keys: Set<string>; done: Promise<AcquireResult> }
+type Exit = { state: { code: number | null; signal: string | null } | null }
 
 const fail = (reason: string): AcquireResult => ({ ok: false, reason })
+// pid 0 and 1 (and negatives, which would address a process group) are never ours to signal.
+const signalable = (pid: number): boolean => Number.isInteger(pid) && Math.abs(pid) > 1
 
 export class Backends {
   private readonly deps: BackendDeps
@@ -46,6 +52,8 @@ export class Backends {
   private readonly stopping = new Map<string, Promise<void>>()
   private readonly grace = new Map<string, { handle: unknown; endsAt: number }>()
   private readonly lastUp = new Map<string, boolean>()
+  // Counts every stop that begins, so an acquire can tell that a stop ran while its health probe was in flight.
+  private stops = 0
 
   constructor(deps: BackendDeps) {
     this.deps = deps
@@ -54,28 +62,10 @@ export class Backends {
   async acquire(name: string, key: string): Promise<AcquireResult> {
     const b = this.deps.backends.get(name)
     if (!b) return fail(`${name} is not a configured backend.`)
-    const pendingStop = this.stopping.get(name)
-    if (pendingStop) await pendingStop
-    if (await this.probe(b)) return this.admit(b, key)
-    const joined = this.join(b, key)
-    if (joined) return joined
-    // Re-checked after the await: another acquire may have started the backend meanwhile.
-    if (b.desk === 'refuse' && (await this.currentMode()) === 'desk') {
-      return fail(`${name} is off and the PC is in desk mode.`)
-    }
-    const joinedLate = this.join(b, key)
-    if (joinedLate) return joinedLate
-    if (this.isFull(b, key)) return fail(this.fullReason(b))
-    if (!b.start) return fail(`${name} is not running and has no start command.`)
-    let settle: (r: AcquireResult) => void = () => undefined
-    const done = new Promise<AcquireResult>(res => {
-      settle = res
-    })
-    const entry: Start = { keys: new Set([key]), done }
-    this.addKey(name, key)
-    this.starting.set(name, entry)
-    void this.start(b, entry).then(settle)
-    return done
+    this.cancelGrace(name)
+    const r = await this.acquireNow(b, key)
+    if (!r.ok) this.maybeGrace(name)
+    return r
   }
 
   release(name: string, key: string): void {
@@ -117,8 +107,8 @@ export class Backends {
     return { ok: true }
   }
 
-  // Re-adopts the backends recorded in state.json whose pid is alive and whose health answers. Others are dropped.
-  // A re-adopted backend with no sessions gets its grace timer, so nobody having to ask for it again still stops it.
+  // Re-adopts the backends recorded in state.json whose pid is alive, still has the start time it was spawned with,
+  // and whose health answers. Others are dropped. A re-adopted backend gets no grace timer: its next release arms one.
   async restore(): Promise<void> {
     let raw: unknown
     try {
@@ -130,17 +120,25 @@ export class Backends {
     for (const [name, value] of Object.entries(raw)) {
       const b = this.deps.backends.get(name)
       const entry = value as { pid?: unknown; startedAt?: unknown }
-      if (!b || typeof entry?.pid !== 'number' || typeof entry.startedAt !== 'number') {
+      if (!b || typeof entry?.pid !== 'number' || !signalable(entry.pid) || typeof entry.startedAt !== 'string') {
         this.deps.log(`${name}: dropped a bad state entry`)
         continue
       }
-      if (!this.isAlive(entry.pid) || !(await this.probe(b))) {
-        this.deps.log(`${name}: pid ${entry.pid} is gone or not answering, dropped`)
+      const pid = entry.pid
+      if (!this.isAlive(pid)) {
+        this.deps.log(`${name}: pid ${pid} is gone, dropped`)
         continue
       }
-      this.running.set(name, { pid: entry.pid, startedAt: entry.startedAt })
-      this.deps.log(`${name}: re-adopted pid ${entry.pid}`)
-      this.maybeGrace(name)
+      if (this.deps.processStart(pid) !== entry.startedAt) {
+        this.deps.log(`${name}: pid ${pid} start time changed (not the process stolik started), dropped`)
+        continue
+      }
+      if (!(await this.probe(b))) {
+        this.deps.log(`${name}: pid ${pid} is not answering, dropped`)
+        continue
+      }
+      this.running.set(name, { pid, startedAt: entry.startedAt })
+      this.deps.log(`${name}: re-adopted pid ${pid}`)
     }
     this.save()
   }
@@ -148,8 +146,46 @@ export class Backends {
   private admit(b: ResolvedBackend, key: string): AcquireResult {
     if (this.isFull(b, key)) return fail(this.fullReason(b))
     this.addKey(b.name, key)
-    this.cancelGrace(b.name)
     return { ok: true }
+  }
+
+  private async acquireNow(b: ResolvedBackend, key: string): Promise<AcquireResult> {
+    const name = b.name
+    await this.waitStopped(name)
+    const stopsBefore = this.stops
+    if (await this.probe(b)) {
+      if (this.stops === stopsBefore) return this.admit(b, key)
+      // A stop began while the probe was in flight, so its answer may be stale: wait for the stop and probe again.
+      await this.waitStopped(name)
+      if (await this.probe(b)) return this.admit(b, key)
+    }
+    const joined = this.join(b, key)
+    if (joined) return joined
+    // Re-checked after the await: another acquire may have started the backend meanwhile.
+    if (b.desk === 'refuse' && (await this.currentMode()) === 'desk') {
+      return fail(`${name} is off and the PC is in desk mode.`)
+    }
+    const joinedLate = this.join(b, key)
+    if (joinedLate) return joinedLate
+    if (this.isFull(b, key)) return fail(this.fullReason(b))
+    if (!b.start) return fail(`${name} is not running and has no start command.`)
+    const own = this.running.get(name)
+    // A process stolik started is still alive but not answering: wait for it, never spawn a second one beside it.
+    if (own && this.isAlive(own.pid)) return this.begin(b, key, entry => this.awaitHealth(b, entry, own, null))
+    return this.begin(b, key, entry => this.start(b, entry))
+  }
+
+  // Runs `run` as the one in-flight start of the backend; later acquires join it through `starting`.
+  private begin(b: ResolvedBackend, key: string, run: (entry: Start) => Promise<AcquireResult>): Promise<AcquireResult> {
+    let settle: (r: AcquireResult) => void = () => undefined
+    const done = new Promise<AcquireResult>(res => {
+      settle = res
+    })
+    const entry: Start = { keys: new Set([key]), done }
+    this.addKey(b.name, key)
+    this.starting.set(b.name, entry)
+    void run(entry).then(settle)
+    return done
   }
 
   // Joins a start already in flight, or null when none runs.
@@ -175,44 +211,62 @@ export class Backends {
       return this.failStart(b, entry, `${name} failed to start: ${this.tail(logPath)}`)
     }
     const pid = handle.pid
-    const exit = { state: null as { code: number | null; signal: string | null } | null }
+    const own: Running = { pid, startedAt: this.deps.processStart(pid) }
+    const exit: Exit = { state: null }
     handle.onExit((code, signal) => {
       exit.state = { code, signal }
       if (this.running.get(name)?.pid === pid) {
-        this.running.delete(name)
-        this.save()
+        this.forget(name, pid)
+        this.cancelGrace(name)
       }
     })
-    const startedAt = this.deps.now()
-    this.running.set(name, { pid, startedAt })
+    this.running.set(name, own)
     this.save()
     this.deps.log(`${name}: started (pid ${pid})`)
-    const deadline = startedAt + b.startTimeoutSec * 1000
+    return this.awaitHealth(b, entry, own, exit)
+  }
+
+  // Polls until the backend answers (started), its process is gone (failed) or the start time runs out.
+  // `exit` is set for a process this start spawned; null for one stolik started earlier, checked with signal 0.
+  private async awaitHealth(b: ResolvedBackend, entry: Start, own: Running, exit: Exit | null): Promise<AcquireResult> {
+    const name = b.name
+    const deadline = this.deps.now() + b.startTimeoutSec * 1000
     for (;;) {
       await this.sleep(POLL_MS)
-      if (await this.probe(b)) return this.started(b)
-      if (exit.state) return this.failStart(b, entry, `${name} failed to start: ${this.tail(logPath)}`)
+      if (await this.probe(b)) return this.started(b, entry)
+      const gone = exit ? exit.state !== null : !this.isAlive(own.pid)
+      if (gone) {
+        this.forget(name, own.pid)
+        return this.failStart(b, entry, `${name} failed to start: ${this.tail(this.logPath(name))}`)
+      }
       if (this.deps.now() >= deadline) {
-        void this.terminateGroup(pid)
+        if (!exit) return this.failStart(b, entry, `${name} is running but not answering.`)
+        void this.reap(b, own)
         return this.failStart(b, entry, `${name} did not answer within ${b.startTimeoutSec}s.`)
       }
     }
   }
 
-  private started(b: ResolvedBackend): AcquireResult {
-    this.starting.delete(b.name)
+  private started(b: ResolvedBackend, entry: Start): AcquireResult {
+    if (this.starting.get(b.name) === entry) this.starting.delete(b.name)
     this.deps.log(`${b.name}: answering`)
     if (this.sessionCount(b.name) === 0) this.maybeGrace(b.name)
     return { ok: true }
   }
 
+  // Ends a failed start: its sessions are dropped. The process itself is reaped by its exit handler or reap().
   private failStart(b: ResolvedBackend, entry: Start, reason: string): AcquireResult {
-    this.running.delete(b.name)
-    this.save()
+    this.cancelGrace(b.name)
     for (const key of entry.keys) this.dropKey(b.name, key)
-    this.starting.delete(b.name)
+    if (this.starting.get(b.name) === entry) this.starting.delete(b.name)
     this.deps.log(reason)
     return fail(reason)
+  }
+
+  // Kills a process this start spawned that never answered, and waits for its group to die (a retry waits for it).
+  private async reap(b: ResolvedBackend, own: Running): Promise<void> {
+    await this.trackStop(b.name, this.terminateGroup(own.pid, own.startedAt))
+    this.forget(b.name, own.pid)
   }
 
   // The grace timer is armed once the last session is gone and stolik started the process.
@@ -223,6 +277,7 @@ export class Backends {
     const endsAt = this.deps.now() + b.graceMinutes * 60_000
     const handle = this.deps.setTimer(() => {
       this.grace.delete(name)
+      if (this.sessionCount(name) > 0 || this.starting.has(name)) return
       this.stop(name).catch(err => this.deps.log(`${name}: stop failed: ${String(err)}`))
     }, b.graceMinutes * 60_000)
     this.grace.set(name, { handle, endsAt })
@@ -241,9 +296,26 @@ export class Backends {
     const r = this.running.get(name)
     const b = this.deps.backends.get(name)
     if (!r || !b) return Promise.resolve()
-    const p = this.doStop(b, r).finally(() => this.stopping.delete(name))
-    this.stopping.set(name, p)
-    return p
+    return this.trackStop(name, this.doStop(b, r))
+  }
+
+  // Records a stop as the backend's current one until it settles; a second stop waits for it instead of starting its own.
+  private trackStop(name: string, p: Promise<void>): Promise<void> {
+    this.stops++
+    const tracked: Promise<void> = p.finally(() => {
+      if (this.stopping.get(name) === tracked) this.stopping.delete(name)
+    })
+    this.stopping.set(name, tracked)
+    return tracked
+  }
+
+  // Waits for a stop in flight, at most twice (a stop can be followed by another one).
+  private async waitStopped(name: string): Promise<void> {
+    for (let i = 0; i < 2; i++) {
+      const p = this.stopping.get(name)
+      if (!p) return
+      await p
+    }
   }
 
   private async doStop(b: ResolvedBackend, r: Running): Promise<void> {
@@ -259,22 +331,39 @@ export class Backends {
         }
       })
       await Promise.race([exited, this.sleep(STOP_WAIT_MS)])
-    } else {
-      await this.terminateGroup(r.pid)
     }
-    if (this.running.get(name)?.pid === r.pid) {
-      this.running.delete(name)
-      this.save()
-    }
+    // Still runs after a stop command: a no-op when the group is already gone, otherwise the group gets the signals.
+    await this.terminateGroup(r.pid, r.startedAt)
+    this.forget(name, r.pid)
   }
 
   // SIGTERM the process group, then SIGKILL it if it is still alive after STOP_WAIT_MS (polled in 1 s steps).
-  private async terminateGroup(pid: number): Promise<void> {
+  // Signals only go to a group whose leader still has the start time stolik recorded (or none was recorded).
+  private async terminateGroup(pid: number, startedAt: string | null): Promise<void> {
+    if (!this.isOurs(pid, startedAt)) {
+      this.deps.log(`pid ${pid} is no longer the process stolik started, not signalled`)
+      return
+    }
+    if (!this.isAlive(-pid)) return
     this.signal(-pid, 'SIGTERM')
-    for (let waited = 0; waited < STOP_WAIT_MS && this.isAlive(pid); waited += STOP_STEP_MS) {
+    for (let waited = 0; waited < STOP_WAIT_MS && this.isAlive(-pid); waited += STOP_STEP_MS) {
       await this.sleep(STOP_STEP_MS)
     }
-    if (this.isAlive(pid)) this.signal(-pid, 'SIGKILL')
+    if (this.isAlive(-pid) && this.isOurs(pid, startedAt)) this.signal(-pid, 'SIGKILL')
+  }
+
+  // True when the pid still is the process stolik recorded: same start time, or no start time was ever recorded
+  // (or the process is gone, which leaves nothing to tell apart).
+  private isOurs(pid: number, startedAt: string | null): boolean {
+    if (startedAt === null) return true
+    const now = this.deps.processStart(pid)
+    return now === null || now === startedAt
+  }
+
+  private forget(name: string, pid: number): void {
+    if (this.running.get(name)?.pid !== pid) return
+    this.running.delete(name)
+    this.save()
   }
 
   // An unreadable resource mode counts as desk: refusing a start is the safe side.
@@ -333,6 +422,7 @@ export class Backends {
   }
 
   private isAlive(pid: number): boolean {
+    if (!signalable(pid)) return false
     try {
       this.deps.kill(pid, 0)
       return true
@@ -343,6 +433,7 @@ export class Backends {
 
   // A pid that already exited is not an error: the group is gone, which is what we wanted.
   private signal(pid: number, sig: NodeJS.Signals): void {
+    if (!signalable(pid)) return
     try {
       this.deps.kill(pid, sig)
     } catch {

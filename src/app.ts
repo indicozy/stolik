@@ -215,6 +215,7 @@ export async function buildRouter(cfg: Config): Promise<Router> {
     now: () => Date.now(),
     setTimer: (cb, ms) => setTimeout(cb, ms),
     clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+    processStart: (pid) => platform.processStart(pid),
     log,
   })
   await backends.restore().catch((e: unknown) => log(`backend restore failed: ${e instanceof Error ? e.message : String(e)}`))

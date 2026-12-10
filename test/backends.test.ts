@@ -149,6 +149,10 @@ async function harness(opts: { mode?: 'desk' | 'away'; modeThrows?: boolean } = 
     fetch: fetchFn,
     spawn,
     kill,
+    processStart: (pid: number): string | null => {
+      const p = st.procs.find(x => x.pid === pid)
+      return p && p.alive ? `start-${pid}` : null
+    },
     now: () => st.t,
     setTimer: (cb: () => void, ms: number) => {
       const id = st.timerId++
@@ -446,15 +450,19 @@ it('health() makes a fresh GET and updates the status', async t => {
   assert.equal(b.status('big').up, false)
 })
 
-it('restore re-adopts a live, healthy process and arms its grace timer', async t => {
+it('restore re-adopts a live, healthy process and arms no grace until a session comes and goes', async t => {
   const h = await harness()
   t.after(() => h.close())
   h.st.up = true
   const pid = h.addLive()
-  h.writeState({ big: { pid, startedAt: 5 } })
+  h.writeState({ big: { pid, startedAt: `start-${pid}` } })
   const b = h.open(h.cfg({ graceMinutes: 1 }))
   await b.restore()
   assert.equal(b.status('big').startedByStolik, true)
+  await h.advance(120_000)
+  assert.deepEqual(sigs(h), [], 'no grace timer after a restore')
+  assert.deepEqual(await h.drive(b.acquire('big', 'k1')), { ok: true })
+  b.release('big', 'k1')
   await h.advance(60_000)
   assert.deepEqual(sigs(h), [[-pid, 'SIGTERM']])
 })
@@ -463,7 +471,7 @@ it('restore drops a dead pid and rewrites state.json', async t => {
   const h = await harness()
   t.after(() => h.close())
   h.st.up = true
-  h.writeState({ big: { pid: 40999, startedAt: 1 } })
+  h.writeState({ big: { pid: 40999, startedAt: 'start-40999' } })
   const b = h.open(h.cfg())
   await b.restore()
   assert.equal(b.status('big').startedByStolik, false)
@@ -476,7 +484,7 @@ it('restore drops a live pid whose health does not answer, without signalling it
   t.after(() => h.close())
   h.st.up = false
   const pid = h.addLive()
-  h.writeState({ big: { pid, startedAt: 1 } })
+  h.writeState({ big: { pid, startedAt: `start-${pid}` } })
   const b = h.open(h.cfg())
   await b.restore()
   assert.equal(b.status('big').startedByStolik, false)
