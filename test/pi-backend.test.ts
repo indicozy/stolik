@@ -211,7 +211,7 @@ test('startSession writes the sidecar {project, dir, profile} next to the state 
   const { backend, stateDir } = setup()
   await backend.startSession(specOf('stolik', '/home/u/stolik'))
   const sidecar = JSON.parse(readFileSync(join(stateDir, 'pi', 'stolik-token-pi.json'), 'utf8'))
-  assert.deepEqual(sidecar, { project: 'stolik', dir: '/home/u/stolik', profile: 'pi' })
+  assert.deepEqual(sidecar, { project: 'stolik', dir: '/home/u/stolik', profile: 'pi', readOnly: false })
 })
 
 test('crashed is null while the session is connected', async () => {
@@ -245,6 +245,7 @@ test('crashed reports the session after the host disconnected without killSessio
     profile: 'pi',
     stateId: 'stolik-token-pi',
     path: stateFileOf(stateDir, 'stolik-token-pi'),
+    readOnly: false,
   })
 })
 
@@ -284,4 +285,50 @@ test('listTranscripts is empty when no pi state folder exists', async () => {
   } finally {
     rmSync(stateDir, { recursive: true, force: true })
   }
+})
+
+test('readOnly round-trips through the sidecar, crashed and listTranscripts; a sidecar without it is read-only', async () => {
+  const stateDir = mkdtempSync(join(ISOLATED_ROOT, 'pi-ro-'))
+  try {
+    const { backend } = setup({ stateDir })
+    await backend.startSession(specOf('stolik', '/home/u/stolik', true))
+    const sidecar = JSON.parse(readFileSync(join(stateDir, 'pi', 'stolik-token-pi.json'), 'utf8'))
+    assert.equal(sidecar.readOnly, true)
+    backend.bindToken(KEY, TOKEN)
+    const conn = fakeConn()
+    backend.attachSession(KEY, conn)
+    backend.detachSession(conn)
+    assert.equal(backend.crashed(KEY)?.readOnly, true)
+    // The host creates the state file; listTranscripts lists only existing ones.
+    writeFileSync(join(stateDir, 'pi', 'stolik-token-pi.sqlite'), '')
+    const listed = await backend.listTranscripts()
+    assert.equal(listed.find((t) => t.id === 'stolik-token-pi')?.readOnly, true)
+    writeFileSync(join(stateDir, 'pi', 'stolik-old.sqlite'), '')
+    writeFileSync(join(stateDir, 'pi', 'stolik-old.json'), JSON.stringify({ project: 'stolik', dir: '/home/u/stolik', profile: 'pi' }))
+    const old = (await backend.listTranscripts()).find((t) => t.id === 'stolik-old')
+    assert.equal(old?.readOnly, true, 'a sidecar without readOnly resumes read-only')
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+})
+
+test('after a resume the newest host record wins: /close signals the new pid, not the crashed one', async () => {
+  const signals: Array<[number, string]> = []
+  const alive = new Set<number>()
+  const { backend, stateDir } = setup({ signals, alive })
+  const name = await backend.startSession(specOf('stolik', '/home/u/stolik'))
+  backend.bindToken(KEY, TOKEN)
+  backend.notePid(KEY, 111)
+  alive.add(111)
+  // The host crashed (no close, not connected); the resume starts a new host on the same state id.
+  const KEY2 = 'key-pi-2' as unknown as SessionKey
+  writeFileSync(stateFileOf(stateDir, 'stolik-token-pi'), '')
+  const resumed = await backend.startSession({ ...specOf('stolik', '/home/u/stolik', true, 'token-pi-2'), resumeId: 'stolik-token-pi' })
+  assert.equal(resumed, name, 'same tmux name')
+  backend.bindToken(KEY2, 'token-pi-2')
+  backend.notePid(KEY2, 222)
+  alive.add(222)
+  await backend.killSession(name)
+  assert.deepEqual(signals, [[222, 'SIGTERM']], 'only the new host is signalled')
+  assert.equal(backend.crashed(KEY2), null, 'the new host is closing, so no crash')
 })

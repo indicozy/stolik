@@ -22,7 +22,7 @@ import type { ResolvedProfile } from './brain/profiles.ts'
 export type AgentKind = 'claude' | 'opencode' | 'pi'
 
 // A session that died without a stop: what a resume needs (profile by name, state id, state file path).
-export type CrashedSession = { project: string; dir: string; profile: string; stateId: string; path: string }
+export type CrashedSession = { project: string; dir: string; profile: string; stateId: string; path: string; readOnly: boolean }
 
 // What a start runs: the project and its folder, the resolved profile (engine, effective model, env), whether the session
 // is read-only (plan mode), the id of an earlier session to resume, and the token the session echoes when it registers.

@@ -323,7 +323,7 @@ export async function resumeEnded(router: Router, it: ResumeItem): Promise<void>
   // are released when the session registers or the start fails (failSpawn, flushSpawn, admitBackend).
   router.resumingIds.add(it.id)
   const token = newSpawnToken()
-  const spec: StartSpec = { project: folder, dir: real, profile, readOnly: false, resumeId: it.id, spawnToken: token }
+  const spec: StartSpec = { project: folder, dir: real, profile, readOnly: engine === 'pi' ? it.readOnly !== false : false, resumeId: it.id, spawnToken: token }
   const q: SpawnQueue = { project: folder, real, agent: engine, tmuxName: '', items: [], timer: null, resumeOf: it.id, token, panePid: null, spec, profile: profile.name }
   router.spawns.set(real, q)
   if (profile.backend) {

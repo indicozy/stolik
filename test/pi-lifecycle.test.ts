@@ -34,6 +34,8 @@ class PiLifeAgent extends FakeAgent {
   private readonly tmux = new Map<string, string>() // spawn token -> tmux name
   private readonly closing = new Set<string>() // spawn tokens closed by a kill
   private readonly tokenOf = new Map<SessionKey, string>()
+  // The next start runs read-only (a chat start has no read-only choice in this harness).
+  readOnlyNext = false
 
   noteTurn(_key: unknown, busy: boolean, at: number): void {
     this.turn = { busy, lastActiveAt: at }
@@ -42,7 +44,9 @@ class PiLifeAgent extends FakeAgent {
     return this.turn
   }
 
-  async startSession(spec: StartSpec): Promise<string> {
+  async startSession(given: StartSpec): Promise<string> {
+    const spec = this.readOnlyNext ? { ...given, readOnly: true } : given
+    this.readOnlyNext = false
     this.specs.push(spec)
     const name = await super.startSession(spec)
     this.tmux.set(spec.spawnToken, name)
@@ -74,7 +78,7 @@ class PiLifeAgent extends FakeAgent {
     const spec = this.specs.find((s) => s.spawnToken === token)
     if (!spec) return null
     const stateId = this.stateIdOf(spec)
-    return { project: spec.project, dir: spec.dir, profile: spec.profile.name, stateId, path: this.statePath(stateId) }
+    return { project: spec.project, dir: spec.dir, profile: spec.profile.name, stateId, path: this.statePath(stateId), readOnly: spec.readOnly }
   }
 
   liveStateIds(): Set<string> {
@@ -99,8 +103,9 @@ const interrupted = (h: { chat: { sent: Array<{ text: string }> } }) =>
   h.chat.sent.filter((m) => m.text.startsWith('pi run in '))
 
 // A pi session started from chat in STOLIK and registered by its host (the spawn token echoed back).
-async function piStarted(profiles = PROFILES) {
+async function piStarted(profiles = PROFILES, opts: { readOnly?: boolean } = {}) {
   const pi = new PiLifeAgent()
+  pi.readOnlyNext = opts.readOnly ?? false
   const h = harness({ piAgent: pi, profiles })
   await h.router.start()
   h.agent.trusted.add(STOLIK)
@@ -243,4 +248,54 @@ test('a Claude /resume tap starts claude with --resume and the session id, argv 
   await flush()
   assert.equal(h.agent.startedSessions.length, 1, 'claude started')
   assert.deepEqual(h.agent.startedSessions[0].extra, ['--resume', SID])
+})
+
+test('a read-only pi run that crashes resumes read-only, by autoResume and by the Resume button', async () => {
+  const auto = await piStarted(PROFILES_AUTO, { readOnly: true })
+  assert.equal(auto.pi.specs[0].readOnly, true, 'the first start is read-only')
+  auto.platform.files.set(auto.statePath, { isFile: true, size: 1 })
+  await hostDies(auto)
+  await run(auto, 1)
+  assert.equal(auto.pi.specs.length, 2, 'autoResume restarted the run')
+  assert.equal(auto.pi.specs[1].resumeId, auto.stateId)
+  assert.equal(auto.pi.specs[1].readOnly, true, 'the resume stays read-only')
+
+  const button = await piStarted(PROFILES, { readOnly: true })
+  button.platform.files.set(button.statePath, { isFile: true, size: 1 })
+  await hostDies(button)
+  await run(button, 1)
+  const notice = interrupted(button)[0] as { opts?: { rows?: Array<Array<{ data: string }>> } }
+  await button.chat.callback({ pressId: 'cbR', data: notice.opts?.rows?.[0]?.[0]?.data ?? '', message: tgMsg(1), from: OWNER })
+  await flush()
+  assert.equal(button.pi.specs.length, 2, 'the Resume button started it')
+  assert.equal(button.pi.specs[1].readOnly, true, 'the button resume stays read-only')
+})
+
+test('autoResume gives up after two resumes within ten minutes: the third crash gets the notice with Resume', async () => {
+  const h = await piStarted(PROFILES_AUTO)
+  h.platform.files.set(h.statePath, { isFile: true, size: 1 })
+  let conn = h.conn
+  let pid = PI_PID
+  for (let n = 1; n <= 2; n++) {
+    h.platform.dead.add(pid)
+    h.pi.disconnect(conn)
+    await flush()
+    await run(h, 1)
+    assert.equal(h.pi.specs.length, n + 1, `automatic resume ${n}`)
+    pid = PI_PID + n
+    conn = new FakeConn()
+    h.pi.receive(conn, { t: 'register', claudePid: null, agent: 'pi', agentPid: pid, cwd: STOLIK, spawnToken: h.pi.spawnTokens[n] })
+    await flush()
+    h.clock.advance(SPAWN_FLUSH_DELAY_MS + 1)
+    await flush()
+  }
+  h.platform.dead.add(pid)
+  h.pi.disconnect(conn)
+  await flush()
+  await run(h, 1)
+  assert.equal(h.pi.specs.length, 3, 'no third automatic resume')
+  const notices = interrupted(h)
+  assert.equal(notices.length, 1, `one notice, got: ${JSON.stringify(h.chat.texts())}`)
+  const button = (notices[0] as { opts?: { rows?: Array<Array<{ data: string }>> } }).opts?.rows?.[0]?.[0]
+  assert.match(button?.data ?? '', /^rt:u:[0-9a-f]{8}$/, 'the notice carries the Resume button')
 })

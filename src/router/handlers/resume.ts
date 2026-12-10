@@ -2,6 +2,7 @@
 import type { ButtonPress } from '../../brain/chat-types.ts'
 import type { MessageId } from '../../brain/chat-types.ts'
 import { channelSessionFor, listResumable, RESUME_PENDING_CAP, RESUME_PENDING_TTL_MS, resumeCallbackData, resumeLabel, type ResumeItem } from '../../brain/resume.ts'
+import { MINUTE } from '../../brain/common.ts'
 import { errMsg } from '../log.ts'
 import { logOutgoing, say } from '../send.ts'
 import { newRouteId } from '../shared.ts'
@@ -55,8 +56,31 @@ export function putResume(router: Router, id: string, items: ResumeItem[], now: 
 // Sessions whose crash was already handled (the sweep and the socket-close check can both see the same one).
 const crashNotified = new WeakSet<Session>()
 
-// A pi session whose host went away without a close (a crash): resumed at once when its profile says autoResume,
-// else one notice with a [Resume] button. Never for a session that was closed (the backend reports no crash then).
+// Automatic resumes of a state id: at most AUTO_RESUME_MAX within AUTO_RESUME_WINDOW_MS. A host that crashes again and
+// again after it registers would otherwise restart every few seconds. Kept per router (its clock and its states).
+const AUTO_RESUME_MAX = 2
+const AUTO_RESUME_WINDOW_MS = 10 * MINUTE
+const autoResumes = new WeakMap<Router, Map<string, number[]>>()
+
+// True when one more automatic resume of this state id is allowed now; the resume is then counted.
+function autoResumeAllowed(router: Router, stateId: string, now: number): boolean {
+  let byState = autoResumes.get(router)
+  if (!byState) {
+    byState = new Map()
+    autoResumes.set(router, byState)
+  }
+  const recent = (byState.get(stateId) ?? []).filter((t) => now - t < AUTO_RESUME_WINDOW_MS)
+  if (recent.length >= AUTO_RESUME_MAX) {
+    byState.set(stateId, recent)
+    return false
+  }
+  recent.push(now)
+  byState.set(stateId, recent)
+  return true
+}
+
+// A pi session whose host went away without a close (a crash): resumed at once when its profile says autoResume (up to
+// the cap), else one notice with a [Resume] button. Never for a session that was closed (the backend reports no crash then).
 export function notifyCrash(router: Router, s: Session): void {
   // A session the router is closing (/close, idle close) is not a crash, whichever path stopped its host.
   if (s.agent !== 'pi' || !router.hasAgent('pi') || crashNotified.has(s) || router.closing.has(s.key)) return
@@ -64,8 +88,8 @@ export function notifyCrash(router: Router, s: Session): void {
   if (!crash) return
   crashNotified.add(s)
   const now = router.clock.now()
-  const item: ResumeItem = { id: crash.stateId, path: crash.path, cwd: crash.dir, title: crash.project, lastActive: now, state: 'ended', engine: 'pi', profile: crash.profile }
-  if (router.profiles.profiles.get(crash.profile)?.pi?.autoResume) {
+  const item: ResumeItem = { id: crash.stateId, path: crash.path, cwd: crash.dir, title: crash.project, lastActive: now, state: 'ended', engine: 'pi', profile: crash.profile, readOnly: crash.readOnly }
+  if (router.profiles.profiles.get(crash.profile)?.pi?.autoResume && autoResumeAllowed(router, crash.stateId, now)) {
     void resumeEnded(router, item)
     return
   }

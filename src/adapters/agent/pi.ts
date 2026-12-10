@@ -56,6 +56,7 @@ type PiSession = {
   dir: string
   profile: string
   stateId: string
+  readOnly: boolean
   // Set before a stop, so a stopped session is not taken for a crash.
   closing: boolean
 }
@@ -209,7 +210,7 @@ export class PiBackend implements AgentBackend {
     if (!STATE_ID_RE.test(stateId)) throw new Error('pi state id is not a file name')
     const stateFile = join(stateDir, `${stateId}.sqlite`)
     if (spec.resumeId !== undefined && !existsSync(stateFile)) throw new Error(`no pi state for ${stateId}`)
-    writeFileSync(join(stateDir, `${stateId}.json`), JSON.stringify({ project: spec.project, dir: spec.dir, profile: spec.profile.name }), { mode: 0o600 })
+    writeFileSync(join(stateDir, `${stateId}.json`), JSON.stringify({ project: spec.project, dir: spec.dir, profile: spec.profile.name, readOnly: spec.readOnly }), { mode: 0o600 })
     const pi = spec.profile.pi
     const piSpec = {
       cwd: spec.dir,
@@ -226,7 +227,9 @@ export class PiBackend implements AgentBackend {
       command: [process.execPath, PI_HOST_PATH],
       env: [`STOLIK_PI_SPEC=${JSON.stringify(piSpec)}`],
     })
-    this.records.set(token, { name, token, key: null, pid: null, activity: null, project: spec.project, dir: spec.dir, profile: spec.profile.name, stateId, closing: false })
+    // A start under a name or state id an older record has is a resume of it: the old record is dropped, so /close and the crash check see only the new host.
+    for (const old of [...this.records.values()]) if (old.name === name || old.stateId === stateId) this.forget(old)
+    this.records.set(token, { name, token, key: null, pid: null, activity: null, project: spec.project, dir: spec.dir, profile: spec.profile.name, stateId, readOnly: spec.readOnly, closing: false })
     return name
   }
 
@@ -254,7 +257,7 @@ export class PiBackend implements AgentBackend {
   crashed(key: SessionKey): CrashedSession | null {
     const rec = this.bindings.get(key)
     if (!rec || rec.closing || this.connections.has(key)) return null
-    return { project: rec.project, dir: rec.dir, profile: rec.profile, stateId: rec.stateId, path: join(this.stateDir, 'pi', `${rec.stateId}.sqlite`) }
+    return { project: rec.project, dir: rec.dir, profile: rec.profile, stateId: rec.stateId, path: join(this.stateDir, 'pi', `${rec.stateId}.sqlite`), readOnly: rec.readOnly }
   }
 
   // State ids of the bound sessions that are connected and not closing (the live ones for /resume).
@@ -300,7 +303,7 @@ export class PiBackend implements AgentBackend {
       const id = f.slice(0, -'.sqlite'.length)
       const sidecar = join(dir, `${id}.json`)
       if (!STATE_ID_RE.test(id) || !existsSync(sidecar)) continue
-      let meta: { project?: unknown; dir?: unknown; profile?: unknown }
+      let meta: { project?: unknown; dir?: unknown; profile?: unknown; readOnly?: unknown }
       try {
         meta = JSON.parse(readFileSync(sidecar, 'utf8'))
       } catch {
@@ -309,7 +312,8 @@ export class PiBackend implements AgentBackend {
       if (typeof meta.dir !== 'string' || typeof meta.project !== 'string') continue
       const path = join(dir, f)
       const profile = typeof meta.profile === 'string' ? meta.profile : undefined
-      out.push({ id, path, cwd: meta.dir, title: meta.project, mtime: statSync(path).mtimeMs, entrypoint: 'pi', profile })
+      // A sidecar without readOnly (written before the field existed) resumes read-only: the safe default.
+      out.push({ id, path, cwd: meta.dir, title: meta.project, mtime: statSync(path).mtimeMs, entrypoint: 'pi', profile, readOnly: meta.readOnly !== false })
     }
     return out.sort((a, b) => b.mtime - a.mtime)
   }
@@ -323,7 +327,9 @@ export class PiBackend implements AgentBackend {
   }
 
   private find(name: string): PiSession | undefined {
-    for (const rec of this.records.values()) if (rec.name === name) return rec
+    // Newest first: a resumed host is recorded after the crashed one it replaces.
+    const recs = [...this.records.values()]
+    for (let i = recs.length - 1; i >= 0; i--) if (recs[i].name === name) return recs[i]
     return undefined
   }
 

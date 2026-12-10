@@ -22,6 +22,8 @@ export type TranscriptMeta = {
   entrypoint: string | null
   // pi sessions only: the profile name the session runs under.
   profile?: string
+  // pi sessions only: the session was started read-only (a missing sidecar field counts as read-only).
+  readOnly?: boolean
 }
 
 export type ResumeItem = {
@@ -34,6 +36,8 @@ export type ResumeItem = {
   // Which engine the session runs on: 'claude' (a transcript) or 'pi' (a pi state file).
   engine: 'claude' | 'pi'
   profile?: string
+  // pi only: a resume keeps the read-only choice of the run.
+  readOnly?: boolean
 }
 
 // A pi state id (the session's resume key) is a file name; a UUID is a Claude session id, so it is never a pi one.
@@ -97,6 +101,7 @@ export function listResumable(
         state,
         engine: pi ? 'pi' : 'claude',
         ...(pi && e.profile !== undefined ? { profile: e.profile } : {}),
+        ...(pi ? { readOnly: e.readOnly !== false } : {}),
       }
     })
 }
