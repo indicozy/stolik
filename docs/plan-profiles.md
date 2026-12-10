@@ -140,3 +140,12 @@ checks each engine's binary/dependency. Final review of the whole branch diff.
 ## Not in v1
 Mid-session switching, editing profiles from chat, chat approvals for pi (first follow-up, `beforeTool` gate), turn-idle
 backend stop, profiles for addons (modes, digest), Codex and raw endpoints.
+
+## Verified facts (2026-12-10)
+
+- opencode 2.2.6 `POST /api/session` accepts `model: {providerID: "basalt-qwen4", id: "Qwen4 35B A3B"}` (HTTP 200).
+- opencode turn state: SSE `GET /api/event` (Basic auth, global across sessions, volatile: reconnect and re-sync with
+  `GET /api/session/active` → `{data: {<sessionID>: {type: "running"}}}`, absent = idle). Events carry `data.sessionID`:
+  `session.execution.started` (turn start), `session.execution.succeeded|failed|interrupted` (turn end), `session.idle`,
+  `session.status {status: {type: "idle"|"retry"}}`. Spec at `GET /openapi.json`.
+- Channel reconnect after a router restart works (see Stage 6 note).
