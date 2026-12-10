@@ -582,6 +582,7 @@ export function helpText(w: Words): string {
     `${s}usage: mode runs and cost today and this week, with the quota pace`,
     `${s}model [name|default]: the model new sessions start with (running ones keep theirs)`,
     `${s}profiles: the profiles a start can use (name, engine, model, backend, aliases)`,
+    `${s}backends: the local model servers: up or down, sessions, stop one with ${s}backends stop <name>`,
     `${s}digest [date] — summary (if the digest addon is on)`,
     `${s}addons: list, enable or disable addons`,
     `${s}away: send everything here`,

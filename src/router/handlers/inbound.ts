@@ -25,6 +25,7 @@ import { debugCommand, traceCommand } from './debug.ts'
 import { setLocked } from './socket.ts'
 import { parseGeneral, type Prefix } from '../../brain/prefixes.ts'
 import { profileByWord, profilesText } from '../../brain/profiles.ts'
+import { backendStates, backendsCommand } from './backends.ts'
 import { newChatLine } from '../../brain/chatlog.ts'
 import { say, sayStatus } from '../send.ts'
 import { muteOf, setMute } from '../mute.ts'
@@ -323,7 +324,9 @@ export async function runCommand(router: Router, cmd: string, m: Inbound, now: n
     case 'start':
       return say(router, helpText(words(router.chat.capabilities)), m.messageId)
     case 'profiles':
-      return say(router, profilesText(router.profiles), m.messageId)
+      return say(router, profilesText(router.profiles, await backendStates(router)), m.messageId)
+    case 'backends':
+      return backendsCommand(router, arg, m, now)
     case 'away':
       router.platform.setAway()
       router.audit.event({ event: 'away', source: 'telegram' })

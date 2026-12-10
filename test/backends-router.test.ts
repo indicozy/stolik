@@ -32,7 +32,7 @@ class FakeBackends {
     this.releases.push({ name, key })
   }
   status(name: string) {
-    return { up: this.up, sessions: 0, startedByStolik: false, stopping: false, name }
+    return { up: this.up, sessions: 0, startedByStolik: false, stopping: false, graceEndsAt: null, name }
   }
   asBackends(): Backends {
     return this as unknown as Backends

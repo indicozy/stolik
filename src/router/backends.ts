@@ -8,7 +8,8 @@ import type { ResolvedBackend } from '../brain/profiles.ts'
 
 export type SpawnHandle = { pid: number; onExit: (cb: (code: number | null, signal: string | null) => void) => void }
 export type AcquireResult = { ok: true } | { ok: false; reason: string }
-export type BackendStatus = { up?: boolean; sessions: number; startedByStolik: boolean; stopping: boolean }
+// graceEndsAt: when the stop of an idle stolik-started backend is due (ms, the deps clock); null when no grace runs.
+export type BackendStatus = { up?: boolean; sessions: number; startedByStolik: boolean; stopping: boolean; graceEndsAt: number | null }
 
 export type BackendDeps = {
   backends: Map<string, ResolvedBackend>
@@ -43,7 +44,7 @@ export class Backends {
   private readonly running = new Map<string, Running>()
   private readonly starting = new Map<string, Start>()
   private readonly stopping = new Map<string, Promise<void>>()
-  private readonly grace = new Map<string, unknown>()
+  private readonly grace = new Map<string, { handle: unknown; endsAt: number }>()
   private readonly lastUp = new Map<string, boolean>()
 
   constructor(deps: BackendDeps) {
@@ -90,6 +91,7 @@ export class Backends {
       sessions: this.sessionCount(name),
       startedByStolik: this.running.has(name),
       stopping: this.stopping.has(name),
+      graceEndsAt: this.grace.get(name)?.endsAt ?? null,
     }
   }
 
@@ -102,6 +104,17 @@ export class Backends {
   // Backends that stolik started and that are still running (for the desk-flip warning).
   stolikStarted(): string[] {
     return [...this.running.keys()]
+  }
+
+  // `/backends stop <name>`: stops a backend now. Only a backend stolik started, with no sessions; the reason says why not.
+  async stopNow(name: string): Promise<AcquireResult> {
+    if (!this.deps.backends.has(name)) return fail(`${name} is not a configured backend.`)
+    if (!this.running.has(name)) return fail(`stolik did not start ${name}; it stays.`)
+    const n = this.sessionCount(name)
+    if (n > 0) return fail(`${name} has ${n} sessions; close them first.`)
+    this.cancelGrace(name)
+    await this.stop(name)
+    return { ok: true }
   }
 
   // Re-adopts the backends recorded in state.json whose pid is alive and whose health answers. Others are dropped.
@@ -207,18 +220,18 @@ export class Backends {
     if (this.sessionCount(name) > 0 || !this.running.has(name) || this.starting.has(name) || this.grace.has(name)) return
     const b = this.deps.backends.get(name)
     if (!b) return
-    this.grace.set(
-      name,
-      this.deps.setTimer(() => {
-        this.grace.delete(name)
-        this.stop(name).catch(err => this.deps.log(`${name}: stop failed: ${String(err)}`))
-      }, b.graceMinutes * 60_000),
-    )
+    const endsAt = this.deps.now() + b.graceMinutes * 60_000
+    const handle = this.deps.setTimer(() => {
+      this.grace.delete(name)
+      this.stop(name).catch(err => this.deps.log(`${name}: stop failed: ${String(err)}`))
+    }, b.graceMinutes * 60_000)
+    this.grace.set(name, { handle, endsAt })
   }
 
   private cancelGrace(name: string): void {
-    if (!this.grace.has(name)) return
-    this.deps.clearTimer(this.grace.get(name))
+    const g = this.grace.get(name)
+    if (!g) return
+    this.deps.clearTimer(g.handle)
     this.grace.delete(name)
   }
 

@@ -134,14 +134,26 @@ export function resolveProfiles(cfg: ConfigInput): ResolvedProfiles {
 }
 
 // The /profiles reply: one line per profile, the default marked. Pure text, no I/O.
-export function profilesText(resolved: ResolvedProfiles): string {
+// The live state of a backend, as /profiles and /backends show it (the router fills it from a fresh health check).
+export type BackendState = { up: boolean; sessions: number; maxSessions: number; startedByStolik: boolean }
+
+// `states` maps a backend name to its state; a profile whose backend has no entry shows no state.
+export function profilesText(resolved: ResolvedProfiles, states: Map<string, BackendState> = new Map()): string {
   return [...resolved.profiles.values()]
     .map((p) => {
       const isDefault = p.name === resolved.defaultName ? ' (default)' : ''
       const model = p.model ? `model ${p.model}` : 'engine default'
-      const backend = p.backend ? `, backend ${p.backend}` : ''
+      const st = p.backend ? states.get(p.backend) : undefined
+      const backend = p.backend ? `, backend ${p.backend}${st ? ` (${backendStateText(st)})` : ''}` : ''
       const aliases = p.aliases.length > 0 ? `, aliases ${p.aliases.join(', ')}` : ''
       return `${p.name}${isDefault}: ${p.engine}, ${model}${backend}${aliases}`
     })
     .join('\n')
+}
+
+// "up, 0 sessions, started by stolik" (the words /profiles adds after a backend name).
+export function backendStateText(st: BackendState): string {
+  const n = st.sessions
+  const sessions = `${n} ${n === 1 ? 'session' : 'sessions'}`
+  return `${st.up ? 'up' : 'down'}, ${sessions}${st.startedByStolik ? ', started by stolik' : ''}`
 }
