@@ -43,7 +43,7 @@ Each backend has these settings:
 
 - `maxSessions` sets how many sessions may use the backend at once. The default is 2.
 - `graceMinutes` sets how long the backend runs after its last session ends. stolik then stops it. The default is 5.
-- `desk` sets what happens in desk mode. `refuse` (the default) keeps stolik from starting the backend. The chat offers a button to use the default profile instead. `allow` starts it anyway.
+- `desk` sets what happens in desk mode. `refuse` (the default) keeps stolik from starting the backend. The reply names the default profile, so you can start that one instead. `allow` starts it anyway.
 - `startTimeoutSec` sets how long a start may take. The default is 180.
 
 `/backends` shows the state of each backend. `/backends stop <name>` stops one. stolik stops only the backends it started. A backend that was already running stays up.
@@ -55,6 +55,8 @@ The engines:
 - `pi` runs pi-durable, with the endpoint from the profile's `pi` block. It needs Node 22.19 or newer and the optional pi-durable packages at version 1.8.0. Run `npm install` in the stolik folder to get them.
 
 Sessions on opencode and pi cannot approve or deny tool calls from the chat.
+
+A pi session keeps its work in a state file. If its process dies without a close, the chat gets a message with a **Resume** button. Set `autoResume: true` in the profile's `pi` block to resume at once. `/resume` lists pi sessions next to Claude ones.
 
 Old keys still work. `opencodeModel` sets the model of the built-in `opencode` profile. `defaultAgent` sets the default when `defaultProfile` is not set. `stolik doctor` lists the profiles and checks each engine and backend.
 
