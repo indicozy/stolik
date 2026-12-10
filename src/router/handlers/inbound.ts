@@ -20,7 +20,7 @@ import { runPrefix } from './prefix.ts'
 import { sendResumeList } from './resume.ts'
 import { sendAddonMenu } from './addons.ts'
 import { sendUsage } from './usage.ts'
-import { quotaBlock, routeByContent } from './route.ts'
+import { autoStartProfile, quotaBlock, routeByContent } from './route.ts'
 import { debugCommand, traceCommand } from './debug.ts'
 import { setLocked } from './socket.ts'
 import { parseGeneral, type Prefix } from '../../brain/prefixes.ts'
@@ -260,11 +260,13 @@ async function routeToTopic(router: Router, m: Inbound, threadId: ThreadId, prep
   const s = topicSessionFor(router, rec, m, live)
   if (!s) {
     if (router.startWhenNoSession) {
-      const block = await quotaBlock(router, router.profiles.defaultName)
+      // The profile that actually starts: the default, or claude when this router does not run its engine (as auto-start).
+      const profile = autoStartProfile(router)
+      const block = await quotaBlock(router, profile)
       if (block === null) {
         router.audit.event({ event: 'topic_start', reason: 'no live session' })
         // The replied-to text is added when the session gets the message (send), the first prompt included.
-        await spawnInTopic(router, rec.cwd, m, m.text, prepared)
+        await spawnInTopic(router, rec.cwd, m, m.text, prepared, {}, { profile })
         return
       }
       router.audit.event({ event: 'topic_without_session', reason: block })
@@ -291,7 +293,8 @@ async function startInTopic(router: Router, m: Inbound, threadId: ThreadId, text
   const profile = mention ? profileByWord(router.profiles, mention[1]) : null
   if (mention && !profile && hasUserProfiles(router.profiles)) return say(router, `No profile named ${mention[1]}. /profiles lists them.`, m.messageId, inboundTarget(router, m))
   let body = text
-  let start: StartChoice = {}
+  // Without a named profile the start is the one auto-start uses (the default, or claude when its engine is not run here).
+  let start: StartChoice = { profile: autoStartProfile(router) }
   if (mention && profile) {
     body = mention[2] ?? ''
     start = { profile: profile.name }

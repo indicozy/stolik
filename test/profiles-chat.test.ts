@@ -155,6 +155,42 @@ test('a plain topic message with no live session starts the default profile: qwe
   assert.deepEqual(h.agent.startedSessions, [])
 })
 
+// A default profile on the pi engine, with no pi agent in this router: an unattended start falls back to claude.
+function piDefaultProfiles() {
+  return resolveProfiles({
+    defaultAgent: 'claude',
+    defaultProfile: 'pi-local',
+    profiles: { 'pi-local': { engine: 'pi', model: 'qwen', quota: 'none', pi: { baseUrl: 'http://127.0.0.1:9/v1', contextWindow: 32768, maxTokens: 4096, apiKeyEnv: null, autoResume: false } } },
+  })
+}
+
+test('a plain topic message, default profile on pi with no pi agent: claude starts and the Claude quota gate is asked', async () => {
+  let asked = 0
+  const h = harness({ profiles: piDefaultProfiles(), groupId: tgChat(GROUP), startWhenNoSession: true, quotaRefusal: async () => { asked++; return null } })
+  await h.router.start()
+  h.agent.trusted.add(STOLIK)
+  h.platform.dirs.add(STOLIK)
+  h.router.topics.push(newTopic(tgThread(THREAD), 'stolik', 'stolik', STOLIK))
+  await h.chat.inbound(textFrom('hello there', { chat: topicChat, messageId: tgMsg(30) }))
+  await flush()
+  assert.equal(asked, 1, 'the claude start is gated by the Claude quota')
+  assert.equal(h.agent.startedSessions.length, 1)
+  assert.equal(h.chat.texts().some((t) => t.includes('not available')), false)
+})
+
+test('/new @pi-local hi in a folder topic with no pi agent: replies not available and starts nothing', async () => {
+  const h = harness({ profiles: piDefaultProfiles(), groupId: tgChat(GROUP), quotaRefusal: async () => null })
+  await h.router.start()
+  h.agent.trusted.add(STOLIK)
+  h.platform.dirs.add(STOLIK)
+  h.router.topics.push(newTopic(tgThread(THREAD), 'stolik', 'stolik', STOLIK))
+  await h.chat.inbound(textFrom('/new @pi-local hi', { chat: topicChat, messageId: tgMsg(31) }))
+  await flush()
+  assert.ok(h.chat.texts().some((t) => t.includes('not available')), `got: ${JSON.stringify(h.chat.texts())}`)
+  assert.equal(h.agent.startedSessions.length, 0)
+  assert.equal(h.router.spawns.has(STOLIK), false)
+})
+
 test('/profiles lists every profile, marks the default, and shows the model with spaces and the alias', async () => {
   const { h } = await started('qwen-local')
   await h.chat.inbound(textFrom('/profiles', { messageId: tgMsg(9) }))
