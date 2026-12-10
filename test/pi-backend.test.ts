@@ -212,7 +212,7 @@ test('startSession writes the sidecar {project, dir, profile} next to the state 
   const { backend, stateDir } = setup()
   await backend.startSession(specOf('stolik', '/home/u/stolik'))
   const sidecar = JSON.parse(readFileSync(join(stateDir, 'pi', 'stolik-token-pi.json'), 'utf8'))
-  assert.deepEqual(sidecar, { project: 'stolik', dir: '/home/u/stolik', profile: 'pi', readOnly: false })
+  assert.deepEqual(sidecar, { project: 'stolik', dir: '/home/u/stolik', profile: 'pi', readOnly: false, token: TOKEN, name: 'pi-stolik' })
 })
 
 test('crashed is null while the session is connected', async () => {
@@ -377,4 +377,72 @@ test('a tmux start that throws leaves no record behind', async () => {
   await assert.rejects(s.backend.startSession(specOf('stolik', '/home/u/stolik')), /tmux refused/)
   assert.equal((s.backend as unknown as { records: Map<string, unknown> }).records.size, 0)
   assert.equal(s.backend.ownsTmux('pi-stolik'), false)
+})
+
+// A tmux runner whose has-session answers from the set of live session names (the target is the last argument, `=<name>`).
+function liveTmux(live: Set<string>): TmuxRun {
+  const base = fakeTmux()
+  return async (cmd, args) => {
+    if (args[0] === 'has-session') return { code: live.has(args[args.length - 1].replace(/^=/, '')) ? 0 : 1, stdout: '', stderr: '' }
+    return base.run(cmd, args)
+  }
+}
+
+// A backend on a state folder, as a router run builds it after a (re)start.
+function backendOn(stateDir: string, tmux: TmuxRun, signals: Array<[number, string]>, alive: Set<number>): PiBackend {
+  return new PiBackend({
+    stateDir,
+    socketPath: SOCK,
+    tmux,
+    launcher: plainLauncher,
+    signal: (pid, sig) => {
+      signals.push([pid, sig])
+      if (sig === 'SIGTERM') alive.delete(pid)
+      return true
+    },
+    alive: (pid) => alive.has(pid),
+    sleep: async () => {},
+    stopWaitMs: 10_000,
+    now: () => 0,
+  })
+}
+
+test('a router restart reloads a live pi session: its host binds again, is live, reports turns and crashes, and a kill signals its pid', async () => {
+  const stateDir = mkdtempSync(join(ISOLATED_ROOT, 'pi-restart-'))
+  const live = new Set<string>()
+  const before = backendOn(stateDir, liveTmux(live), [], new Set())
+  const name = await before.startSession(specOf('stolik', '/home/u/stolik'))
+  writeFileSync(stateFileOf(stateDir, 'stolik-token-pi'), '')
+  live.add(name)
+  const signals: Array<[number, string]> = []
+  const alive = new Set<number>([777])
+  const after = backendOn(stateDir, liveTmux(live), signals, alive)
+  await after.start(null as never)
+  after.bindToken(KEY, TOKEN)
+  const conn = fakeConn()
+  after.attachSession(KEY, conn)
+  assert.deepEqual([...after.liveStateIds()], ['stolik-token-pi'], 'the reloaded session is live for /resume')
+  assert.equal(after.crashed(KEY), null, 'connected: no crash')
+  after.noteTurn(KEY, true, 5)
+  assert.deepEqual(after.activity(KEY), { busy: true, lastActiveAt: 5 })
+  after.notePid(KEY, 777)
+  after.detachSession(conn)
+  assert.equal(after.crashed(KEY)?.stateId, 'stolik-token-pi', 'a later crash is reported')
+  await after.killSession(name)
+  assert.deepEqual(signals, [[777, 'SIGTERM']], 'the pid noted after the restart is signalled')
+  const sidecar = JSON.parse(readFileSync(join(stateDir, 'pi', 'stolik-token-pi.json'), 'utf8'))
+  assert.equal(sidecar.name, '', 'a killed session no longer names a tmux session')
+})
+
+test('a router restart does not reload a pi session whose tmux session is gone: it stays an ended transcript', async () => {
+  const stateDir = mkdtempSync(join(ISOLATED_ROOT, 'pi-restart-gone-'))
+  const before = backendOn(stateDir, liveTmux(new Set()), [], new Set())
+  await before.startSession(specOf('stolik', '/home/u/stolik'))
+  writeFileSync(stateFileOf(stateDir, 'stolik-token-pi'), '')
+  const after = backendOn(stateDir, liveTmux(new Set()), [], new Set())
+  await after.start(null as never)
+  after.bindToken(KEY, TOKEN)
+  assert.equal(after.ownsTmux('pi-stolik'), false, 'no record is reloaded')
+  assert.equal(after.liveStateIds().size, 0, 'not live')
+  assert.deepEqual((await after.listTranscripts()).map((t) => t.id), ['stolik-token-pi'], 'still listed for /resume')
 })

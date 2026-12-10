@@ -119,8 +119,11 @@ export class PiBackend implements AgentBackend {
     return piRuntimeOk()
   }
 
-  // The pi backend has no socket of its own: its hosts connect to the router socket.
-  async start(_handler: SocketHandler): Promise<void> {}
+  // The pi backend has no socket of its own: its hosts connect to the router socket. The sessions a previous router run left
+  // running are reloaded here (restore), so their hosts can bind again after the restart.
+  async start(_handler: SocketHandler): Promise<void> {
+    await this.restore()
+  }
 
   async stop(): Promise<void> {}
 
@@ -211,7 +214,10 @@ export class PiBackend implements AgentBackend {
     if (!STATE_ID_RE.test(stateId)) throw new Error('pi state id is not a file name')
     const stateFile = join(stateDir, `${stateId}.sqlite`)
     if (spec.resumeId !== undefined && !existsSync(stateFile)) throw new Error(`no pi state for ${stateId}`)
-    writeFileSync(join(stateDir, `${stateId}.json`), JSON.stringify({ project: spec.project, dir: spec.dir, profile: spec.profile.name, readOnly: spec.readOnly }), { mode: 0o600 })
+    // The record is stored before the sidecar and the tmux start: the host registers during that start and must find its token.
+    // The name is filled in once startTmux returns; a failed start drops the record.
+    const rec: PiSession = { name: '', token, key: null, pid: null, activity: null, project: spec.project, dir: spec.dir, profile: spec.profile.name, stateId, readOnly: spec.readOnly, closing: false }
+    this.writeSidecar(stateDir, rec)
     const pi = spec.profile.pi
     const piSpec = {
       cwd: spec.dir,
@@ -222,9 +228,6 @@ export class PiBackend implements AgentBackend {
       pi: { baseUrl: pi.baseUrl, contextWindow: pi.contextWindow, maxTokens: pi.maxTokens, apiKeyEnv: pi.apiKeyEnv },
       instructions: skillBody(readFileSync(SKILL_PATH, 'utf8')),
     }
-    // The record is stored before the tmux start: the host registers during that start and must find its token. The name is
-    // filled in once startTmux returns; a failed start drops the record.
-    const rec: PiSession = { name: '', token, key: null, pid: null, activity: null, project: spec.project, dir: spec.dir, profile: spec.profile.name, stateId, readOnly: spec.readOnly, closing: false }
     this.records.set(token, rec)
     let name: string
     try {
@@ -239,6 +242,9 @@ export class PiBackend implements AgentBackend {
       throw e
     }
     rec.name = name
+    this.writeSidecar(stateDir, rec)
+    // A tmux name is reused after its session ended: an older sidecar still naming it no longer owns it.
+    this.releaseName(stateDir, name, stateId)
     // A start under a name or state id an older record has is a resume of it: the old record is dropped, so /close and the crash check see only the new host.
     for (const old of [...this.records.values()]) if (old !== rec && (old.name === name || old.stateId === stateId)) this.forget(old)
     return name
@@ -261,7 +267,12 @@ export class PiBackend implements AgentBackend {
       while (this.alive(pid) && this.now() < deadline) await this.sleep(STOP_POLL_MS)
     }
     await killTmuxSession(name, this.tmux)
-    if (rec) this.forget(rec)
+    if (rec) {
+      // The session is ended: its sidecar no longer names a tmux session, so a restart does not reload it.
+      rec.name = ''
+      this.writeSidecar(join(this.stateDir, 'pi'), rec)
+      this.forget(rec)
+    }
   }
 
   // The session under a key when it died without a stop: it is still recorded, not closing and not connected. Pure: nothing is forgotten.
@@ -335,6 +346,52 @@ export class PiBackend implements AgentBackend {
 
   trustedFolders(): string[] {
     return []
+  }
+
+  // Reloads the records of sessions a previous router run started: a sidecar that names a token and a tmux session, whose state
+  // file exists and whose tmux session is still alive. The record has no pid yet; the host binds to it when it registers again.
+  // A sidecar whose tmux session is gone is not reloaded: its session stays an ended transcript for /resume.
+  private async restore(): Promise<void> {
+    const dir = join(this.stateDir, 'pi')
+    if (!existsSync(dir)) return
+    for (const f of readdirSync(dir)) {
+      if (!f.endsWith('.json')) continue
+      const id = f.slice(0, -'.json'.length)
+      if (!STATE_ID_RE.test(id) || !existsSync(join(dir, `${id}.sqlite`))) continue
+      let meta: { project?: unknown; dir?: unknown; profile?: unknown; readOnly?: unknown; token?: unknown; name?: unknown }
+      try {
+        meta = JSON.parse(readFileSync(join(dir, f), 'utf8'))
+      } catch {
+        continue
+      }
+      const { project, dir: cwd, profile, token, name } = meta
+      if (typeof project !== 'string' || typeof cwd !== 'string' || typeof profile !== 'string' || typeof token !== 'string' || typeof name !== 'string' || name === '') continue
+      if (this.records.has(token)) continue
+      const probe = await this.tmux('tmux', ['has-session', '-t', `=${name}`]).catch(() => null)
+      if (probe?.code !== 0) continue
+      this.records.set(token, { name, token, key: null, pid: null, activity: null, project, dir: cwd, profile, stateId: id, readOnly: meta.readOnly !== false, closing: false })
+    }
+  }
+
+  // Writes the sidecar <stateId>.json: what a resume needs, plus the spawn token and tmux name a restarted router reloads the record from.
+  private writeSidecar(stateDir: string, rec: PiSession): void {
+    writeFileSync(join(stateDir, `${rec.stateId}.json`), JSON.stringify({ project: rec.project, dir: rec.dir, profile: rec.profile, readOnly: rec.readOnly, token: rec.token, name: rec.name }), { mode: 0o600 })
+  }
+
+  // Clears the tmux name from the sidecars of the other sessions (keepId is the session that took it).
+  private releaseName(stateDir: string, name: string, keepId: string): void {
+    for (const f of readdirSync(stateDir)) {
+      if (!f.endsWith('.json') || f.slice(0, -'.json'.length) === keepId) continue
+      const path = join(stateDir, f)
+      let meta: Record<string, unknown>
+      try {
+        meta = JSON.parse(readFileSync(path, 'utf8'))
+      } catch {
+        continue
+      }
+      if (meta.name !== name) continue
+      writeFileSync(path, JSON.stringify({ ...meta, name: '' }), { mode: 0o600 })
+    }
   }
 
   private find(name: string): PiSession | undefined {
