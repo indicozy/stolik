@@ -4,7 +4,7 @@ import './helpers/isolate.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createServer, type Server } from 'node:net'
 import { AlreadyRunningError, acquireRouterLock, routerLockHeld, socketAnswers } from '../src/adapters/instance-lock.ts'
@@ -15,6 +15,16 @@ import { removeDir, tmpDir } from './helpers/addon-fakes.ts'
 function deadPid(): number {
   const r = spawnSync(process.execPath, ['-e', '0'])
   return r.pid as number
+}
+
+// Boot time in ms from /proc/stat, or null when it is missing (non-Linux).
+function bootTimeMs(): number | null {
+  try {
+    const m = /^btime (\d+)$/m.exec(readFileSync('/proc/stat', 'utf8'))
+    return m ? Number(m[1]) * 1000 : null
+  } catch {
+    return null
+  }
 }
 
 function listen(path: string): Promise<Server> {
@@ -57,6 +67,38 @@ test('acquireRouterLock: a lock file whose pid is dead is taken over', async () 
     assert.equal(readFileSync(lock.path, 'utf8'), `${process.pid}\n`)
     assert.equal(routerLockHeld(root), true)
     lock.release()
+  } finally {
+    removeDir(root)
+  }
+})
+
+test('acquireRouterLock: a live pid whose lock was written before the current boot is taken over', async (t) => {
+  const boot = bootTimeMs()
+  if (boot === null) return t.skip('no /proc/stat')
+  const root = tmpDir('lock-oldboot')
+  try {
+    const path = join(root, 'router.lock')
+    writeFileSync(path, `${process.pid}\n`)
+    const old = (boot - 86_400_000) / 1000
+    utimesSync(path, old, old)
+    const lock = await acquireRouterLock(root, join(root, 's.sock'))
+    assert.equal(readFileSync(lock.path, 'utf8'), `${process.pid}\n`)
+    lock.release()
+  } finally {
+    removeDir(root)
+  }
+})
+
+test('routerLockHeld: a live pid whose lock was written before the current boot is not held', async (t) => {
+  const boot = bootTimeMs()
+  if (boot === null) return t.skip('no /proc/stat')
+  const root = tmpDir('lock-oldboot-held')
+  try {
+    const path = join(root, 'router.lock')
+    writeFileSync(path, `${process.pid}\n`)
+    const old = (boot - 86_400_000) / 1000
+    utimesSync(path, old, old)
+    assert.equal(routerLockHeld(root), false)
   } finally {
     removeDir(root)
   }
