@@ -10,7 +10,7 @@ import { FakeConn, HOME, flush, harness, textFrom } from './helpers/fakes.ts'
 import { SPAWN_TIMEOUT_MS } from '../src/router/shared.ts'
 import { SPAWN_FLUSH_DELAY_MS } from '../src/router/state.ts'
 import { resumeEnded } from '../src/router/spawn.ts'
-import { Registry, detachedSession, procKey, procRef, newSession } from '../src/brain/sessions.ts'
+import { NULL_PID_TTL_MS, Registry, detachedSession, procKey, procRef, newSession } from '../src/brain/sessions.ts'
 import { MsgMap, loadMsgMap, resolveMsgRef } from '../src/brain/msgmap.ts'
 import { parseProcStart } from '../src/adapters/platform/linux-proc.ts'
 import { parentPid, processComm, processStart } from '../src/adapters/platform/process.ts'
@@ -39,6 +39,38 @@ test('a reused pid is a different session: the old one is swept when its start t
   const removed = r.sweep(T0, (pid, start) => pid === 700 && start === 'new')
   assert.deepEqual(removed.map((s) => s.key), ['700:old'])
   assert.equal(r.get('700:new'), reused)
+})
+
+test('two external sessions in one folder get names x and x#2 and distinct keys', () => {
+  const r = new Registry()
+  const a = r.registerExternal('oc:a', '/x/x', T0, 'opencode-desk')
+  const b = r.registerExternal('oc:b', '/x/x', T0, 'opencode-desk')
+  assert.deepEqual([a.name, b.name], ['x', 'x#2'])
+  assert.notEqual(a.key, b.key)
+  assert.equal(a.agent, 'opencode-desk')
+  assert.equal(a.pid, null)
+  assert.equal(r.registerExternal('oc:a', '/x/x', T0 + 1, 'opencode-desk'), a, 'the same key returns the same session')
+  assert.equal(a.lastActiveBy, 'attach')
+})
+
+test('sweep keeps a connected external session past NULL_PID_TTL_MS, and drops it once disconnected and old', () => {
+  const r = new Registry()
+  const s = r.registerExternal('oc:c', '/x/x', T0, 'opencode-desk')
+  const late = T0 + NULL_PID_TTL_MS + 1
+  assert.deepEqual(r.sweep(late, () => false), [], 'connected: kept')
+  s.connected = false
+  assert.deepEqual(r.sweep(late, () => false).map((x) => x.key), ['oc:c'])
+})
+
+test('upsertFromHook without a pid in the same folder creates a separate cwd session, not the external one', () => {
+  const r = new Registry()
+  const ext = r.registerExternal('oc:d', '/x/x', T0, 'opencode-desk')
+  const hook = r.upsertFromHook(null, '/x/x', T0)
+  assert.notEqual(hook, ext)
+  assert.equal(hook.key, 'cwd:/x/x')
+  assert.equal(hook.agent, 'claude')
+  const proc = r.upsertFromHook({ pid: 950, start: 's' }, '/x/x', T0)
+  assert.notEqual(proc, ext, 'a hook with a pid does not adopt the external session either')
 })
 
 test('a channel without a pid is its own session: two connections in one folder do not merge', () => {
