@@ -322,6 +322,22 @@ test('profiles: every profile is listed with engine, model and backend; deps and
   assert.equal(cs.some((c) => c.id.endsWith('-health')), false, 'startup scope does not probe health')
 })
 
+test('profiles: opencode is found on PATH, or only in ~/.opencode/bin (the engine lookup), or not at all', async () => {
+  const onPath = await checkProfiles(profileDeps(), 'startup')
+  assert.equal(byId(onPath, 'engine-opencode')!.title, 'opencode binary')
+  assert.equal(byId(onPath, 'engine-opencode')!.status, 'ok')
+  assert.equal(byId(onPath, 'engine-opencode')!.detail, '/usr/bin/opencode')
+  const installed = await checkProfiles(profileDeps({
+    pathValue: '/nowhere',
+    isExecutable: (f) => ['/home/u/.opencode/bin/opencode', '/opt/serve/run.sh'].includes(f),
+  }), 'startup')
+  assert.equal(byId(installed, 'engine-opencode')!.status, 'ok')
+  assert.equal(byId(installed, 'engine-opencode')!.detail, '/home/u/.opencode/bin/opencode')
+  const none = await checkProfiles(profileDeps({ pathValue: '/nowhere', isExecutable: (f) => f === '/opt/serve/run.sh' }), 'startup')
+  assert.equal(byId(none, 'engine-opencode')!.status, 'fail')
+  assert.equal(byId(none, 'engine-opencode')!.detail, 'not found on PATH or in ~/.opencode/bin; opencode profiles cannot run')
+})
+
 test('profiles: a missing opencode or pi-durable, an old node, or a missing start command fails', async () => {
   const cs = await checkProfiles(profileDeps({
     pathValue: '/nowhere',

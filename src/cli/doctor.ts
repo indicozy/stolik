@@ -13,6 +13,7 @@ import {
 import { readManifest } from '../addons-host/manifest.ts'
 import { MIGRATIONS, DB_FILE, ReadOnlyStore, integrityCheck } from '../adapters/store-sqlite.ts'
 import { routerLockHeld, routerLockPid } from '../adapters/instance-lock.ts'
+import { resolveOpencodeBin } from '../adapters/agent/opencode.ts'
 import { readRouterCgroup, type RouterCgroupFacts } from '../adapters/cgroup.ts'
 import { defaultLaunchDeps } from '../adapters/tmux.ts'
 import { selfTestInput, selfTestPasses } from '../brain/hook-policy.ts'
@@ -32,6 +33,8 @@ export type DoctorScope = 'startup' | 'full'
 export type DoctorDeps = {
   nodeVersion: string
   pathValue: string | undefined
+  // OPENCODE_BIN as the engine reads it (the override that wins over PATH and ~/.opencode/bin).
+  opencodeBinOverride?: string
   isExecutable: (file: string) => boolean
   // Output of `claude --version` (first line), or null when it does not run.
   claudeVersion: () => Promise<string | null>
@@ -158,7 +161,7 @@ export async function checkClaude(d: Pick<DoctorDeps, 'claudeVersion'>): Promise
 // of each engine in use; each backend's start command and, in the full scope, whether its health URL answers. A backend is
 // never started here. A config that does not load is reported by checkConfig, so nothing is listed.
 export async function checkProfiles(
-  d: Pick<DoctorDeps, 'machineConfig' | 'pathValue' | 'isExecutable' | 'nodeVersion' | 'piResolves' | 'backendHealth'>,
+  d: Pick<DoctorDeps, 'home' | 'machineConfig' | 'pathValue' | 'opencodeBinOverride' | 'isExecutable' | 'nodeVersion' | 'piResolves' | 'backendHealth'>,
   scope: DoctorScope,
 ): Promise<Check[]> {
   const loaded = d.machineConfig()
@@ -180,12 +183,15 @@ export async function checkProfiles(
   const isDefault = (e: string) => resolved.profiles.get(resolved.defaultName)?.engine === e
   const userDefined = (e: string) => [...resolved.profiles.values()].some((p) => p.engine === e && !p.implicit)
   if (engines.has('opencode') && (userDefined('opencode') || isDefault('opencode'))) {
-    const bin = resolveOnPath('opencode', d.pathValue, d.isExecutable)
+    // The same lookup as the engine (resolveOpencodeBin): OPENCODE_BIN, the first PATH hit, then ~/.opencode/bin.
+    // It returns the bare name when nothing is found, so a bare result is "not found" unless OPENCODE_BIN names it.
+    const resolved = resolveOpencodeBin({ PATH: d.pathValue, OPENCODE_BIN: d.opencodeBinOverride }, d.home, d.isExecutable)
+    const found = resolved !== 'opencode' || d.opencodeBinOverride === 'opencode'
     out.push({
       id: 'engine-opencode',
-      title: 'opencode on PATH',
-      status: bin ? 'ok' : 'fail',
-      detail: bin ?? 'not found on PATH; opencode profiles cannot run',
+      title: 'opencode binary',
+      status: found ? 'ok' : 'fail',
+      detail: found ? resolved : 'not found on PATH or in ~/.opencode/bin; opencode profiles cannot run',
     })
   }
   if (engines.has('pi')) {
@@ -556,6 +562,7 @@ export function buildDoctorDeps(facts?: StoreFacts): DoctorDeps {
   return {
     nodeVersion: process.version,
     pathValue: process.env.PATH,
+    opencodeBinOverride: process.env.OPENCODE_BIN,
     home: homedir(),
     isExecutable: isExecutableFile,
     claudeVersion: () => runFirstLine('claude', ['--version']),
