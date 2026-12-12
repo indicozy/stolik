@@ -4,6 +4,7 @@ import { parseResumeCallback } from '../../brain/resume.ts'
 import { parseAskCallback } from '../ask.ts'
 import { onAskCallback } from './ask.ts'
 import { onResumeCallback } from './resume.ts'
+import { onOcCallback, parseOcCallback } from './oc-list.ts'
 import { onAddonCallback, onAddonShow } from './addons.ts'
 import { parseAddonCallback, parseAddonShow } from '../../addons-host/menu.ts'
 import { onBuiltinsCallback, parseBuiltinsCallback } from './builtins.ts'
@@ -38,6 +39,8 @@ export async function onCallback(router: Router, cb: ButtonPress): Promise<void>
   if (route) return onRouteCallback(router, cb, route)
   const resume = parseResumeCallback(cb.data)
   if (resume) return onResumeCallback(router, cb, resume)
+  const oc = parseOcCallback(cb.data)
+  if (oc) return onOcCallback(router, cb, oc)
   const ask = parseAskCallback(cb.data)
   if (ask) return onAskCallback(router, cb, ask)
   const addon = parseAddonCallback(cb.data)

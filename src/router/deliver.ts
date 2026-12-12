@@ -18,6 +18,7 @@ import { FORWARD_PREFIX, markInbound, sanitizeFileName, pushHistory, turnBusy, t
 import type { Router } from './core.ts'
 import { advance, track } from './reactions.ts'
 import type { MessageId } from '../brain/chat-types.ts'
+import { contextStamp } from '../brain/msgmap.ts'
 
 // The message id in the channel protocol meta: Telegram's own number ("tg:123" gives "123"), and the old negative number
 // for an e2e id (ringNum in the Telegram adapter). An id of another platform has no number: the id string itself.
@@ -217,10 +218,29 @@ function quoteText(text: string): string {
   const chars = Array.from(text)
   return chars.length > REPLY_QUOTE_MAX ? `${chars.slice(0, REPLY_QUOTE_MAX).join('')}…` : text
 }
+// A reply to one of the session's own messages, sent in the same context (see contextStamp), gets a short quote:
+// the first SHORT_QUOTE_MAX characters, the `[name] ` prefix dropped. The full text is in read_message.
+export const SHORT_QUOTE_MAX = 80
+// True when the message replies to a message this session sent in its current context, and the reply is not a partial quote.
+function isOwnReply(router: Router, s: Session, m: Inbound): boolean {
+  if (m.replyToId === null || m.replyToText === null || m.replyQuoted || s.agent !== 'claude') return false
+  const e = router.msgMap.get(m.replyToId)
+  return e !== undefined && e.key === s.key && e.ctx === contextStamp(s)
+}
+// The short quote of the session's own message: its text without the `[name] ` prefix, cut to SHORT_QUOTE_MAX.
+function shortQuoteText(text: string, name: string): string {
+  const prefix = `[${name}] `
+  const body = text.startsWith(prefix) ? text.slice(prefix.length) : text
+  const chars = Array.from(body)
+  return chars.length > SHORT_QUOTE_MAX ? `${chars.slice(0, SHORT_QUOTE_MAX).join('')}…` : body
+}
 // `linked` are lines from linkedLines (the home-chat links of the message), placed between the quote and the body.
-export function withReplyQuote(m: Inbound, body: string, linked: readonly string[] = []): string {
+// `own` is the session when the message replies to its own message (isOwnReply): that quote is short.
+export function withReplyQuote(m: Inbound, body: string, linked: readonly string[] = [], own: Pick<Session, 'name'> | null = null): string {
   const lines: string[] = []
-  if (m.replyToText !== null) {
+  if (own !== null && m.replyToId !== null && m.replyToText !== null && !m.replyQuoted) {
+    lines.push(`[reply to #${wireNum(m.replyToId)} (your message): "${shortQuoteText(m.replyToText, own.name)}"]`)
+  } else if (m.replyToText !== null) {
     const to = m.replyToId === null ? 'reply to' : `reply to #${wireNum(m.replyToId)}`
     lines.push(m.replyQuoted ? `[${to}, quoting: "${quoteText(m.replyToText)}"]` : `[${to}: "${quoteText(m.replyToText)}"]`)
   }
@@ -285,7 +305,7 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
   const now = router.clock.now()
   const busy = turnBusy(s, now)
   const meta = { ...p.meta, ts: new Date(now).toISOString() }
-  const content = (m.forwarded ? FORWARD_PREFIX : '') + withReplyQuote(m, p.body, linkedFor(router, m.text))
+  const content = (m.forwarded ? FORWARD_PREFIX : '') + withReplyQuote(m, p.body, linkedFor(router, m.text), isOwnReply(router, s, m) ? s : null)
   // The agent may hold no delivery for a session that is still starting: then the user is told, as for a lost connection.
   if (!router.agentFor(s.key).sendToSession(s.key, content, meta)) {
     await say(router, notConnected(s), m.messageId, inboundTarget(router, m))

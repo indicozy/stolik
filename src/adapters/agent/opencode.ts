@@ -18,7 +18,7 @@ import { errMsg, warn } from '../../router/log.ts'
 import { pidAlive } from '../platform/process.ts'
 import { exactTarget, killTmuxSession, paneTail as tmuxPaneTail, paneTailLines, runTmux, startTmux, tmuxPanePid, type ServerLauncher, type StartupOutcome, type TmuxRun } from '../tmux.ts'
 import { ocFetch, redact, type OcEndpoint } from './opencode-http.ts'
-import { OcEventStream } from './opencode-events.ts'
+import { OcEventStream } from './opencode-stream.ts'
 
 // The file of the running servers, in the state folder.
 export const SERVERS_FILE = 'opencode-servers.json'

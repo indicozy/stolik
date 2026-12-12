@@ -66,6 +66,9 @@ export type Session = {
   // The backend's session id (Claude Code: its session_id, the transcript name), from the hook payloads. Lets /resume
   // tell that a transcript is already open in a channel session.
   backendSessionId: string | null
+  // Counts the context resets of this session (a SessionStart hook with source compact or clear). Starts at 0. Together
+  // with backendSessionId it names the context a message was sent in (contextStamp, brain/msgmap.ts).
+  epoch: number
   // The newest Telegram message delivered to this session whose turn has not ended yet. The session's answers quote it
   // (once), and a session that dies while it is set is reported as terminated. Cleared when the turn ends.
   pendingTg: { messageId: MessageId; thread: ThreadId | null; replied: boolean } | null
@@ -93,6 +96,11 @@ function mostRecent(list: Session[], pred: (s: Session) => boolean): Session | u
 
 // ---------- registry ----------
 
+// A session registered by its backend (registerExternal). Its key is `oc:<id>`, so a hook never adopts it.
+function isExternal(s: Session): boolean {
+  return String(s.key).startsWith('oc:')
+}
+
 export function newSession(key: SessionKey, name: string, cwd: string, pid: number | null, now: number, start = ''): Session {
   return {
     key,
@@ -117,6 +125,7 @@ export function newSession(key: SessionKey, name: string, cwd: string, pid: numb
     waiting: false,
     history: [],
     backendSessionId: null,
+    epoch: 0,
     pendingTg: null,
   }
 }
@@ -177,6 +186,24 @@ export class Registry {
     return s
   }
 
+  // A session a backend registers by its own id (`key`), with no process and no socket. Returns the session with that
+  // key if present, else creates it. It is connected while the backend keeps attaching it (see sweep).
+  registerExternal(key: string, cwd: string, now: number, agent: AgentKind): Session {
+    let s = this.byKey.get(key)
+    if (!s) {
+      const name = assignName(basename(cwd) || cwd, new Set(this.list().map((x) => x.name)))
+      s = newSession(key, name, cwd, null, now)
+      s.agent = agent
+      s.hasChannel = true
+      this.byKey.set(key, s)
+    }
+    s.connected = true
+    s.lastActive = now
+    s.lastActiveBy = 'attach'
+    this.onClaim?.(s)
+    return s
+  }
+
   upsertFromHook(proc: ProcRef | null, cwd: string, now: number, by = 'hook'): Session {
     return this.claim(proc, cwd, now, false, 'claude', by)
   }
@@ -200,7 +227,7 @@ export class Registry {
       if (!s) {
         // A hook session first seen without a pid is adopted once its pid is known. A connected channel is never adopted.
         // Only a session of the same kind is adopted (a claude hook never takes an opencode session, and the reverse).
-        s = mostRecent(this.list(), (x) => x.pid === null && !x.connected && x.cwd === cwd && x.agent === agent)
+        s = mostRecent(this.list(), (x) => x.pid === null && !x.connected && x.cwd === cwd && x.agent === agent && !isExternal(x))
         if (s) {
           s.pid = proc.pid
           s.start = proc.start
@@ -208,7 +235,7 @@ export class Registry {
       }
     } else if (!channel) {
       // A hook without a pid can only be attributed to a session without a pid in its folder.
-      s = mostRecent(this.list(), (x) => x.pid === null && x.cwd === cwd && x.agent === agent)
+      s = mostRecent(this.list(), (x) => x.pid === null && x.cwd === cwd && x.agent === agent && !isExternal(x))
     }
     if (!s) {
       const project = basename(cwd) || cwd

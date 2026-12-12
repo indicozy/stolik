@@ -1,220 +1,213 @@
-// The turn state of one opencode session, from its server's event stream. `applyEvent` is pure; `OcEventStream` runs the
-// SSE connection of one serve (GET /api/event), re-syncs from GET /api/session/active after every (re)connect (the stream
-// is volatile: events sent while it is down are lost), and reconnects with a backoff until stopped.
+// Reader and turn tracker for the opencode event stream (GET /api/event, one SSE stream for all sessions). parseSse
+// reads the SSE framing; TurnTracker turns the session events into turn facts. Pure: no I/O, no timers.
 
-import { basicAuth, ocFetch, type OcEndpoint } from './opencode-http.ts'
+// One stream event: the JSON in a `data:` line, with its `type` and `data` fields.
+export type OcEvent = { type: string; data: Record<string, unknown> }
 
-export type OcActivityState = { sessionId: string; busy: boolean; lastActiveAt: number }
+// What a turn did, as the desk sees it. `own` means the turn's prompt came from this desk (see markOwn).
+export type TurnFact =
+  | { kind: 'prompted'; sessionId: string; own: boolean }
+  | { kind: 'started'; sessionId: string }
+  | { kind: 'ended'; sessionId: string; text: string | null; own: boolean; ownQueued: boolean }
+  | { kind: 'failed'; sessionId: string; message: string }
+  | { kind: 'gone'; sessionId: string }
 
-const TURN_START = new Set(['session.execution.started'])
-const TURN_END = new Set(['session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted', 'session.idle'])
+// The event types for the `types=` query (repeat it per type). Covers what the tracker reads, plus the
+// permission and form events the desk answers.
+export const EVENT_TYPES = [
+  'session.inbox.enqueued',
+  'session.inbox.delivered',
+  'session.inbox.cancelled',
+  'session.execution.started',
+  'session.text.ended',
+  'session.execution.succeeded',
+  'session.execution.failed',
+  'session.execution.interrupted',
+  'session.deleted',
+  'permission.asked',
+  'permission.replied',
+  'form.created',
+  'form.replied',
+  'form.cancelled',
+  'session.created',
+]
 
-export function initialActivity(sessionId: string, now: number): OcActivityState {
-  return { sessionId, busy: false, lastActiveAt: now }
-}
+// The own-id set keeps the newest ids only.
+const OWN_CAP = 200
 
-// One event applied to the state. Only events whose data.sessionID is this session count. A turn start sets busy, a turn end
-// or session.idle clears it, and any other event of the session (steps, text, tools) is activity: it moves lastActiveAt.
-export function applyEvent(state: OcActivityState, evt: unknown, now: number): OcActivityState {
-  if (typeof evt !== 'object' || evt === null) return state
-  const e = evt as { type?: unknown; data?: { sessionID?: unknown } }
-  if (typeof e.type !== 'string' || e.data?.sessionID !== state.sessionId) return state
-  if (TURN_START.has(e.type)) return { sessionId: state.sessionId, busy: true, lastActiveAt: now }
-  if (TURN_END.has(e.type)) return { sessionId: state.sessionId, busy: false, lastActiveAt: now }
-  return { ...state, lastActiveAt: now }
-}
-
-// The busy set of GET /api/session/active: a session is running when it has an entry; an absent one is idle.
-export function busyFromActive(body: unknown, sessionId: string): boolean {
-  const data = (body as { data?: unknown } | null)?.data
-  if (typeof data !== 'object' || data === null) return false
-  return Object.prototype.hasOwnProperty.call(data, sessionId)
-}
-
-// Parses a text/event-stream incrementally. `feed` takes any chunk (a line may be split across chunks, CRLF may be split)
-// and returns the data payloads of the events it completed. Comment lines (heartbeats) and other fields are ignored.
-export class SseParser {
-  private buf = ''
-  private data: string[] = []
-  private hasData = false
-
-  feed(chunk: string): string[] {
-    this.buf += chunk
-    const out: string[] = []
-    for (;;) {
-      const m = /\r\n|\r|\n/.exec(this.buf)
-      // A lone CR at the very end may be the first half of a CRLF in the next chunk: wait for it.
-      if (m === null || (m[0] === '\r' && m.index === this.buf.length - 1)) break
-      const line = this.buf.slice(0, m.index)
-      this.buf = this.buf.slice(m.index + m[0].length)
-      const payload = this.line(line)
-      if (payload !== null) out.push(payload)
-    }
-    return out
+// Splits a chunk of SSE text into events. `carry` is the unfinished part from the last call (an event with no blank
+// line yet, or a partial line). A blank line ends an event; `:` lines (heartbeats) and bad JSON are skipped.
+export function parseSse(chunk: string, carry: string): { events: OcEvent[]; carry: string } {
+  let raw = carry + chunk
+  // A CR at the very end may be the first half of a CRLF: hold it for the next chunk.
+  let tail = ''
+  if (raw.endsWith('\r')) {
+    raw = raw.slice(0, -1)
+    tail = '\r'
   }
-
-  private line(line: string): string | null {
+  const buf = raw.replace(/\r\n?/g, '\n')
+  const events: OcEvent[] = []
+  let data: string[] = []
+  // Where the current event starts in buf; everything from here on is carried.
+  let eventStart = 0
+  let lineStart = 0
+  let nl: number
+  while ((nl = buf.indexOf('\n', lineStart)) >= 0) {
+    const line = buf.slice(lineStart, nl)
+    lineStart = nl + 1
     if (line === '') {
-      if (!this.hasData) return null
-      const payload = this.data.join('\n')
-      this.data = []
-      this.hasData = false
-      return payload
+      const e = data.length > 0 ? decode(data.join('\n')) : null
+      if (e) events.push(e)
+      data = []
+      eventStart = lineStart
+    } else if (line === 'data' || line.startsWith('data:')) {
+      const v = line.slice(5)
+      data.push(v.startsWith(' ') ? v.slice(1) : v)
     }
-    if (line.startsWith(':')) return null
-    const colon = line.indexOf(':')
-    const field = colon === -1 ? line : line.slice(0, colon)
-    let value = colon === -1 ? '' : line.slice(colon + 1)
-    if (value.startsWith(' ')) value = value.slice(1)
-    if (field === 'data') {
-      this.data.push(value)
-      this.hasData = true
-    }
+  }
+  return { events, carry: buf.slice(eventStart) + tail }
+}
+
+// One event's JSON, or null when it is not an object with a string `type`.
+function decode(text: string): OcEvent | null {
+  let v: unknown
+  try {
+    v = JSON.parse(text)
+  } catch {
     return null
   }
+  if (!v || typeof v !== 'object') return null
+  const { type, data } = v as { type?: unknown; data?: unknown }
+  if (typeof type !== 'string') return null
+  const obj = data && typeof data === 'object' && !Array.isArray(data) ? (data as Record<string, unknown>) : {}
+  return { type, data: obj }
 }
 
-export type OcEventStreamOptions = {
-  endpoint: OcEndpoint
-  sessionId: string
-  fetchImpl?: typeof fetch
-  now?: () => number
-  minBackoffMs?: number
-  maxBackoffMs?: number
-  // Called with a failure's text (the password already removed) before the reconnect.
-  onError?: (text: string) => void
+// Per-turn state of one session. Dropped when its turn ends.
+// consumed: the inbox ids this turn's start took from the queue (a prompt POST may answer after its start).
+type SessionState = { text: string | null; own: boolean; consumed: Set<string> }
+
+function str(v: unknown): string {
+  return typeof v === 'string' ? v : ''
 }
 
-export class OcEventStream {
-  private readonly endpoint: OcEndpoint
-  private readonly sessionId: string
-  private readonly fetchImpl: typeof fetch
-  private readonly now: () => number
-  private readonly minBackoff: number
-  private readonly maxBackoff: number
-  private readonly onError: (text: string) => void
-  private state: OcActivityState | null = null
-  private backoff: number
-  private stopped = false
-  // True from the first failed connect until a connect succeeds: a long outage warns once, not on every retry.
-  private warned = false
-  private controller: AbortController | null = null
-  private timer: ReturnType<typeof setTimeout> | null = null
-  private wake: (() => void) | null = null
-  private running: Promise<void> | null = null
+export class TurnTracker {
+  // Inbox ids this desk sent, oldest first.
+  private ownIds = new Set<string>()
+  // Enqueued inbox ids per session, not yet consumed by a start, delivery or cancel. Kept across turns.
+  private pending = new Map<string, Set<string>>()
+  private sessions = new Map<string, SessionState>()
 
-  constructor(opts: OcEventStreamOptions) {
-    this.endpoint = opts.endpoint
-    this.sessionId = opts.sessionId
-    this.fetchImpl = opts.fetchImpl ?? fetch
-    this.now = opts.now ?? Date.now
-    this.minBackoff = opts.minBackoffMs ?? 1_000
-    this.maxBackoff = opts.maxBackoffMs ?? 15_000
-    this.onError = opts.onError ?? (() => {})
-    this.backoff = this.minBackoff
+  // Marks an inbox id (from POST /api/session/{id}/prompt) as this desk's prompt.
+  markOwn(inboxId: string): void {
+    this.ownIds.add(inboxId)
+    // The stream may have seen this prompt start before its POST answered.
+    for (const s of this.sessions.values()) if (s.consumed.has(inboxId)) s.own = true
+    if (this.ownIds.size > OWN_CAP) {
+      const oldest = this.ownIds.values().next().value
+      if (oldest !== undefined) {
+        this.ownIds.delete(oldest)
+      }
+    }
   }
 
-  // Starts the loop (once). The promise settles when the stream is stopped.
-  start(): Promise<void> {
-    if (this.running === null) this.running = this.loop()
-    return this.running
-  }
-
-  // Stops the loop: aborts the open connection and cancels a pending reconnect.
-  stop(): void {
-    this.stopped = true
-    this.controller?.abort()
-    if (this.timer !== null) clearTimeout(this.timer)
-    this.timer = null
-    this.wake?.()
-    this.wake = null
-  }
-
-  // The turn state, or null until the first sync.
-  snapshot(): { busy: boolean; lastActiveAt: number } | null {
-    return this.state === null ? null : { busy: this.state.busy, lastActiveAt: this.state.lastActiveAt }
-  }
-
-  private async loop(): Promise<void> {
-    while (!this.stopped) {
-      try {
-        await this.connectOnce()
-      } catch (e) {
-        if (this.stopped) return
-        if (!this.warned) {
-          this.warned = true
-          this.onError(redactText(e, this.endpoint.password))
+  feed(e: OcEvent): TurnFact[] {
+    const d = e.data
+    const sid = str(d.sessionID)
+    if (!sid) return []
+    switch (e.type) {
+      case 'session.inbox.enqueued': {
+        const id = str(d.inboxID)
+        if (id) this.pendingOf(sid).add(id)
+        return [{ kind: 'prompted', sessionId: sid, own: this.ownIds.has(id) }]
+      }
+      case 'session.inbox.delivered': {
+        const id = str(d.inboxID)
+        this.pending.get(sid)?.delete(id)
+        const s = this.state(sid)
+        s.consumed.add(id)
+        if (this.ownIds.has(id)) s.own = true
+        return []
+      }
+      case 'session.inbox.cancelled': {
+        this.pending.get(sid)?.delete(str(d.inboxID))
+        return []
+      }
+      case 'session.execution.started': {
+        const s = this.state(sid)
+        s.text = null
+        // Queue delivery starts with everything waiting, so all of this session's pending ids are consumed here.
+        const waiting = this.pending.get(sid) ?? new Set<string>()
+        for (const id of waiting) if (this.ownIds.has(id)) s.own = true
+        for (const id of waiting) s.consumed.add(id)
+        this.pending.delete(sid)
+        return [{ kind: 'started', sessionId: sid }]
+      }
+      case 'session.text.ended': {
+        if (typeof d.text === 'string') this.state(sid).text = d.text
+        return []
+      }
+      case 'session.execution.succeeded': {
+        const s = this.sessions.get(sid)
+        const fact: TurnFact = {
+          kind: 'ended',
+          sessionId: sid,
+          text: s?.text ?? null,
+          own: s?.own ?? false,
+          // Pending ids here were enqueued after this turn's started.
+          ownQueued: [...(this.pending.get(sid) ?? [])].some((id) => this.ownIds.has(id)),
         }
+        this.sessions.delete(sid)
+        return [fact]
       }
-      if (this.stopped) return
-      await this.pause(this.backoff)
-      this.backoff = Math.min(this.backoff * 2, this.maxBackoff)
-    }
-  }
-
-  // One connection: open the stream, re-sync busy from the server, then apply events until the stream ends (resolves) or
-  // fails (throws). A successful sync resets the backoff.
-  private async connectOnce(): Promise<void> {
-    const ctl = new AbortController()
-    this.controller = ctl
-    try {
-      const { port, password } = this.endpoint
-      const res = await this.fetchImpl(`http://127.0.0.1:${port}/api/event`, {
-        headers: { authorization: basicAuth(password), accept: 'text/event-stream' },
-        signal: ctl.signal,
-      })
-      if (res.status < 200 || res.status >= 300 || res.body === null) throw new Error(`event stream: HTTP ${res.status}`)
-      await this.resync()
-      this.backoff = this.minBackoff
-      this.warned = false
-      const reader = res.body.getReader()
-      const decoder = new TextDecoder()
-      const parser = new SseParser()
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) return
-        for (const payload of parser.feed(decoder.decode(value, { stream: true }))) this.apply(payload)
+      case 'session.execution.failed':
+      case 'session.execution.interrupted': {
+        const err = d.error
+        const message =
+          e.type === 'session.execution.interrupted'
+            ? 'interrupted'
+            : err && typeof err === 'object'
+              ? str((err as { message?: unknown }).message)
+              : ''
+        this.sessions.delete(sid)
+        return [{ kind: 'failed', sessionId: sid, message }]
       }
-    } finally {
-      ctl.abort()
-      if (this.controller === ctl) this.controller = null
+      case 'session.deleted': {
+        this.sessions.delete(sid)
+        this.pending.delete(sid)
+        return [{ kind: 'gone', sessionId: sid }]
+      }
+      default:
+        return []
     }
   }
 
-  private async resync(): Promise<void> {
-    const res = await ocFetch(this.endpoint, 'GET', '/api/session/active', undefined, this.fetchImpl)
-    if (res.status < 200 || res.status >= 300) throw new Error(`session active: HTTP ${res.status}`)
-    const now = this.now()
-    const busy = busyFromActive(res.body, this.sessionId)
-    const prev = this.state ?? initialActivity(this.sessionId, now)
-    this.state = { sessionId: this.sessionId, busy, lastActiveAt: prev.lastActiveAt }
+  // Drops a session's turn and queue state, e.g. when it is detached.
+  forget(sid: string): void {
+    this.sessions.delete(sid)
+    this.pending.delete(sid)
   }
 
-  private apply(payload: string): void {
-    let evt: unknown
-    try {
-      evt = JSON.parse(payload)
-    } catch {
-      return
+  // True when a prompt from this desk is still queued for the session.
+  ownHeld(sid: string): boolean {
+    return [...(this.pending.get(sid) ?? [])].some((id) => this.ownIds.has(id))
+  }
+
+  private pendingOf(sid: string): Set<string> {
+    let p = this.pending.get(sid)
+    if (!p) {
+      p = new Set()
+      this.pending.set(sid, p)
     }
-    const now = this.now()
-    this.state = applyEvent(this.state ?? initialActivity(this.sessionId, now), evt, now)
+    return p
   }
 
-  private pause(ms: number): Promise<void> {
-    return new Promise((resolve) => {
-      this.wake = resolve
-      this.timer = setTimeout(() => {
-        this.timer = null
-        this.wake = null
-        resolve()
-      }, ms)
-      this.timer.unref?.()
-    })
+  private state(sid: string): SessionState {
+    let s = this.sessions.get(sid)
+    if (!s) {
+      s = { text: null, own: false, consumed: new Set() }
+      this.sessions.set(sid, s)
+    }
+    return s
   }
-}
-
-function redactText(e: unknown, password: string): string {
-  const text = e instanceof Error ? e.message : String(e)
-  return password === '' ? text : text.split(password).join('[redacted]')
 }

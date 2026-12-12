@@ -6,6 +6,7 @@ import { onAsk, dropAsk, endAsk, noteAskMessage, onAskResolved } from './ask.ts'
 import { errMsg } from '../log.ts'
 import { outboundKeys } from '../outbound.ts'
 import { resolveOutboundFiles, sendForSession, recordMsg } from '../send.ts'
+import { wireNum } from '../deliver.ts'
 import { parseLevel, LEVEL_ERROR } from '../../brain/notify-level.ts'
 import { ANSWERED_AT_DESK_TEXT, answeredAtDesk, callKey, previewMatches, type CallKey } from '../../brain/posttool.ts'
 import { syncPendingMarker, logSessionOut, pruneRecentPerms } from '../approvals.ts'
@@ -181,7 +182,7 @@ function onCloseSession(router: Router, conn: SocketConn, msg: ChClose): void {
 }
 
 export async function onReply(router: Router, conn: SocketConn, msg: ChReply): Promise<void> {
-  const reply = (r: { ok: boolean; delivered: boolean; error?: string }) =>
+  const reply = (r: { ok: boolean; delivered: boolean; error?: string; messageIds?: string[] }) =>
     conn.send({ t: 'reply_result', reqId: msg.reqId, ...r })
   const s = router.connSession.get(conn)
   if (!s) return reply({ ok: false, delivered: false, error: 'channel not registered with the router' })
@@ -199,7 +200,7 @@ export async function onReply(router: Router, conn: SocketConn, msg: ChReply): P
     if ('error' in out) return reply({ ok: false, delivered: false, error: out.error })
     const sent = await sendForSession(router, s, text, kind, out.paths, 'reply', 'markdown', level)
     if (sent.deduped) return reply({ ok: false, delivered: false, error: 'not sent: an identical message was already sent in this turn' })
-    reply({ ok: true, delivered: true })
+    reply({ ok: true, delivered: true, messageIds: sent.messageIds.map(wireNum) })
   } catch (e) {
     reply({ ok: false, delivered: false, error: errMsg(e) })
   }
@@ -282,32 +283,16 @@ export async function onHook(router: Router, conn: SocketConn, msg: HookMsg): Pr
       case 'UserPromptSubmit':
         markPrompt(s, now)
         return
-      case 'Stop': {
-        const away = await router.platform.isAway()
-        const text = stopForwardText(
-          s,
-          {
-            stop_hook_active: p.stop_hook_active === true,
-            last_assistant_message: str(p.last_assistant_message) ?? null,
-          },
-          away,
-          now,
-        )
-        let forwarded = false
-        if (text) {
-          try {
-            await sendForSession(router, s, text, 'response', [], 'hook')
-            forwarded = true
-          } catch (e) {
-            router.logger.log(`stop forward failed: ${errMsg(e)}`)
-          }
-        }
-        markStop(s, forwarded, now)
-        // The turn is over: the end-of-turn text above was the answer, so later output is no longer a reply to it.
-        s.pendingTg = null
-        advance(router, s, 'stop')
+      case 'Stop':
+        await onTurnEnded(router, s, {
+          stopHookActive: p.stop_hook_active === true,
+          lastMessage: str(p.last_assistant_message) ?? null,
+        })
         return
-      }
+      case 'SessionStart':
+        // A compact or clear: the session's earlier messages are no longer in its context (see contextStamp).
+        s.epoch += 1
+        return
       case 'PostToolUse':
         advance(router, s, 'tool')
         onToolDone(router, pid, p)
@@ -332,6 +317,38 @@ export async function onHook(router: Router, conn: SocketConn, msg: HookMsg): Pr
   } catch (e) {
     router.logger.log(`hook ${String(msg.event)} failed: ${errMsg(e)}`)
   }
+}
+
+// The end of a turn: from the Stop hook, or a backend event (agent-events.ts). Forwards the end-of-turn text when the
+// session is away; `force` forwards it whenever no answer went out this turn (a turn the phone started). Then the turn
+// is over. `keepPending` leaves the pending Telegram message set (another prompt from the phone is still waiting).
+export async function onTurnEnded(
+  router: Router,
+  s: Session,
+  p: { stopHookActive: boolean; lastMessage: string | null; force?: boolean; keepPending?: boolean },
+): Promise<void> {
+  const now = router.clock.now()
+  let text: string | null
+  if (p.force) {
+    const last = (p.lastMessage ?? '').trim()
+    text = last && !s.outbound.repliedThisTurn(now) ? last : null
+  } else {
+    const away = await router.platform.isAway()
+    text = stopForwardText(s, { stop_hook_active: p.stopHookActive, last_assistant_message: p.lastMessage }, away, now)
+  }
+  let forwarded = false
+  if (text) {
+    try {
+      await sendForSession(router, s, text, 'response', [], 'hook')
+      forwarded = true
+    } catch (e) {
+      router.logger.log(`stop forward failed: ${errMsg(e)}`)
+    }
+  }
+  markStop(s, forwarded, now)
+  // The turn is over: the end-of-turn text above was the answer, so later output is no longer a reply to it.
+  if (!p.keepPending) s.pendingTg = null
+  advance(router, s, 'stop')
 }
 
 // A tool finished. When it is the call of a pending permission prompt of this session, that prompt was answered at the

@@ -38,6 +38,16 @@ test('config: an opencodeModel with a control character in the model part is rej
   assert.throws(() => parseTgConfig({ opencodeModel: 'basalt-qwen4/Qwen4\n35B' }), /opencodeModel/)
 })
 
+test('config: opencodeDesk is auto and opencodeFolders is empty when the keys are absent', () => {
+  const cfg = parseTgConfig({})
+  assert.equal(cfg.opencodeDesk, 'auto')
+  assert.deepEqual(cfg.opencodeFolders, [])
+})
+
+test('config: an unknown opencodeDesk value is rejected', () => {
+  assert.throws(() => parseTgConfig({ opencodeDesk: 'on' }), /opencodeDesk/)
+})
+
 test('newSession: a new session is a claude session', () => {
   const s = newSession(1, 'proj', '/home/u/proj', 4242, 0)
   assert.equal(s.agent, 'claude')

@@ -120,7 +120,7 @@ export class OutboundLedger {
     source: OutboundSource
     parts: Part[]
     now: number
-    deliver: (part: Part, index: number) => Promise<MessageId>
+    deliver: (part: Part, index: number) => Promise<MessageId | MessageId[]>
   }): Promise<OutboundResult> {
     this.prune(opts.now)
     let e = this.entries.get(opts.keys.key)
@@ -172,15 +172,16 @@ export class OutboundLedger {
   }
 
   // One store row per part outcome, written as the part finishes (a failed part writes none).
-  private async run(entry: Entry, deliver: (part: Part, index: number) => Promise<MessageId>, now: number): Promise<OutboundResult> {
+  private async run(entry: Entry, deliver: (part: Part, index: number) => Promise<MessageId | MessageId[]>, now: number): Promise<OutboundResult> {
     for (let i = 0; i < entry.parts.length; i++) {
       const ps = entry.parts[i]
       if (ps.done) continue
       try {
-        const id = await deliver(ps.part, i)
+        const ids = await deliver(ps.part, i)
+        const all = Array.isArray(ids) ? ids : [ids]
         ps.done = true
-        entry.messageIds.push(id)
-        this.persist(entry, [id], now)
+        entry.messageIds.push(...all)
+        this.persist(entry, all, now)
       } catch (e) {
         // A part that stopped part-way (a chunk group) reports the chunks that did go out: they are recorded too.
         const sent = (e as { sentIds?: unknown } | null)?.sentIds
@@ -211,10 +212,13 @@ export class OutboundLedger {
     }
   }
 
-  // True when a reply-tool send this turn delivered at least one message. Used by the Stop forward.
+  // True when a reply-tool or tg-notify send this turn delivered at least one message. Used by the Stop forward, so the
+  // owner does not get the same text twice. A hook send does not count.
   repliedThisTurn(now: number): boolean {
     this.prune(now)
-    for (const e of this.entries.values()) if (e.source === 'reply' && e.messageIds.length > 0) return true
+    for (const e of this.entries.values()) {
+      if ((e.source === 'reply' || e.source === 'notify') && e.messageIds.length > 0) return true
+    }
     return false
   }
 

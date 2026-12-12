@@ -13,6 +13,7 @@ import type { Inbound } from '../brain/chat-types.ts'
 import { ChunkSendError } from '../brain/outbound-queue.ts'
 import { DEFAULT_LEVEL, type NotifyLevel } from '../brain/notify-level.ts'
 import { inTopic, outKindFor, sendTarget } from './topics.ts'
+import { contextStamp } from '../brain/msgmap.ts'
 
 // Resolves paths to realpaths and applies the outbound file rules. The realpath is what gets sent.
 export function resolveOutboundFiles(router: Router, files: string[]): { paths: string[] } | { error: string } {
@@ -67,7 +68,7 @@ export async function sendForSession(
   source: OutboundSource,
   format: SessionFormat = 'markdown',
   level: NotifyLevel = DEFAULT_LEVEL,
-): Promise<{ deduped: boolean }> {
+): Promise<{ deduped: boolean; messageIds: MessageId[] }> {
   attachLedger(router, s)
   const texts = text.trim() ? formatForSession(s.name, text, router.secrets, format, textLimit(router.chat)) : []
   const parts: Part[] = [
@@ -113,7 +114,7 @@ export async function sendForSession(
   })
   if (!res.ok) throw new Error(res.error ?? 'send failed')
   if (res.messageIds.length > 0) markSent(s, kind, router.clock.now())
-  return { deduped: res.deduped && res.messageIds.length > 0 }
+  return { deduped: res.deduped && res.messageIds.length > 0, messageIds: res.messageIds }
 }
 
 // The message an answer quotes: the session's pending Telegram message, when this text is the session's answer to it
@@ -127,9 +128,9 @@ function quotedMessage(s: Session, kind: Kind, source: OutboundSource, to: SendT
 }
 
 // The text chunks of one message as one group. A partly sent group keeps only its unsent chunks in the part (the
-// ledger stores that object, so a retry sends the rest). Returns the first message id. The first chunk quotes the
+// ledger stores that object, so a retry sends the rest). Returns the message ids of all chunks. The first chunk quotes the
 // pending message when quotedMessage says so; once it has gone out, that message counts as answered.
-async function sendChunkPart(router: Router, s: Session, kind: Kind, source: OutboundSource, text: string, part: Part, to: SendTarget, format: SessionFormat, level: NotifyLevel): Promise<MessageId> {
+async function sendChunkPart(router: Router, s: Session, kind: Kind, source: OutboundSource, text: string, part: Part, to: SendTarget, format: SessionFormat, level: NotifyLevel): Promise<MessageId[]> {
   const chunks = part.chunks ?? [part.value]
   const quote = quotedMessage(s, kind, source, to)
   const sendTo: SendTarget & { replyTo?: MessageId; format?: 'markdown'; level?: NotifyLevel } = { ...to, ...(quote === undefined ? {} : { replyTo: quote }), ...(format === 'markdown' ? { format: 'markdown' as const } : {}), level }
@@ -147,7 +148,7 @@ async function sendChunkPart(router: Router, s: Session, kind: Kind, source: Out
   if (quote !== undefined && s.pendingTg) s.pendingTg.replied = true
   recordChunks(router, s, kind, chunks, ids, to)
   pushHistory(s, 'agent', text, router.secrets)
-  return ids[0]
+  return ids
 }
 
 // Records, logs and audits each chunk that went out.
@@ -195,7 +196,7 @@ export function mentionedImages(router: Router, text: string, explicit: readonly
 // Records a message a session sent, with the topic it went into (null: General). A topic reply finds its session by the
 // last message written in that topic (see topicSessionFor).
 export function recordMsg(router: Router, s: Session, messageId: MessageId, thread: ThreadId | null): void {
-  const entry: MsgEntry = { key: s.key as SessionKey, name: s.name, cwd: s.cwd, ...(thread !== null ? { thread } : {}) }
+  const entry: MsgEntry = { key: s.key as SessionKey, name: s.name, cwd: s.cwd, ...(thread !== null ? { thread } : {}), ctx: contextStamp(s) }
   router.msgMap.record(messageId, entry)
   scheduleSave(router)
 }

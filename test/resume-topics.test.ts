@@ -168,3 +168,56 @@ test('a session whose channel has gone is not live: /resume starts it again, wit
   assert.equal(h.chat.sent.find((s) => s.text.includes('already live')), undefined, 'no pointer')
   assert.equal(h.agent.startedSessions.length, 1, 'the ended session is resumed')
 })
+
+// /resume typed in a folder topic: the picker of that folder's sessions, in that topic (thread 100).
+const topicChat = (threadId: number) => ({ kind: 'home' as const, id: GROUP_ID, thread: tgThread(threadId) })
+const OTHER = `${HOME}/other`
+const OTHER_SID = '66666666-7777-4888-8999-aaaaaaaaaaaa'
+
+test('/resume@bot in a folder topic sends the picker into that topic, listing only that folder, and starts or delivers nothing', async () => {
+  const h = await groupWithSession()
+  h.agent.transcripts = [
+    ...transcript(h.clock.now() - 60_000),
+    { id: OTHER_SID, path: `${HOME}/o.jsonl`, cwd: OTHER, title: 'Other folder work', mtime: h.clock.now() - 30_000, entrypoint: 'cli' },
+  ]
+  h.platform.dead.add(4242)
+  h.clock.advance(60_000)
+  await flush()
+  const before = h.conn.sent.length
+  await h.chat.inbound(textFrom('/resume@bot', { chat: topicChat(100) }))
+  const list = h.chat.sent.find((s) => s.text.startsWith('Pick a session'))
+  assert.ok(list, 'the picker is sent')
+  assert.equal(list.opts?.thread, tgThread(100), 'into the folder topic')
+  assert.equal(list.opts?.rows?.length, 1, 'only the folder transcript is listed')
+  assert.equal(h.agent.startedSessions.length, 0, 'nothing is spawned')
+  assert.equal(h.conn.sent.length, before, 'nothing is delivered to the session')
+})
+
+test('/resume in a folder topic with no transcripts for that folder says so in the topic, and starts nothing', async () => {
+  const h = await groupWithSession()
+  h.agent.transcripts = [{ id: OTHER_SID, path: `${HOME}/o.jsonl`, cwd: OTHER, title: 'Other folder work', mtime: h.clock.now(), entrypoint: 'cli' }]
+  await h.chat.inbound(textFrom('/resume', { chat: topicChat(100) }))
+  const reply = h.chat.sent.find((s) => s.text === 'No sessions to resume in this folder.')
+  assert.ok(reply, 'the empty notice is sent')
+  assert.equal(reply.opts?.thread, tgThread(100))
+  assert.equal(h.chat.sent.find((s) => s.text.startsWith('Pick a session')), undefined, 'no picker')
+  assert.deepEqual(h.agent.startedSessions, [])
+})
+
+test('a topic picker tap for an ended session says "Resuming" in that topic', async () => {
+  const h = await groupWithSession()
+  h.agent.transcripts = transcript(h.clock.now() - 60_000)
+  h.platform.dead.add(4242)
+  h.clock.advance(60_000)
+  await flush()
+  await h.chat.inbound(textFrom('/resume', { chat: topicChat(100) }))
+  const list = h.chat.sent.find((s) => s.text.startsWith('Pick a session'))
+  assert.ok(list, 'the picker is sent')
+  const data = String(list.opts?.rows?.[0]?.[0]?.data)
+  await h.chat.callback({ pressId: 'cbT', data, message: list.id, from: OWNER, chat: topicChat(100) })
+  await flush()
+  assert.deepEqual(h.agent.startedSessions.map((x) => x.extra), [['--resume', SID]])
+  const status = h.chat.sent.find((s) => s.text.startsWith('🔁 Resuming'))
+  assert.ok(status, 'the Resuming status is sent')
+  assert.equal(status.opts?.thread, tgThread(100), 'to the folder topic')
+})

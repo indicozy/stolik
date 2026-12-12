@@ -13,7 +13,7 @@ import { claudeArgs } from '../../src/adapters/agent/claude-code.ts'
 import type { ChatPort } from '../../src/brain/chat-types.ts'
 import { tgGroupLink, tgMsg, tgNum, tgThread } from '../../src/adapters/chat/tg-ids.ts'
 import type { ChatId, ThreadId } from '../../src/brain/chat-types.ts'
-import { Router } from '../../src/router/core.ts'
+import { Router, type DeskPort } from '../../src/router/core.ts'
 import type { E2e } from '../../src/router/e2e.ts'
 import type { ResolvedProfiles } from '../../src/brain/profiles.ts'
 import type { Backends } from '../../src/router/backends.ts'
@@ -821,8 +821,12 @@ export function harness(opts: {
   opencodeAgent?: FakeAgent
   // A third agent backend, registered as the 'pi' kind (the same way as opencodeAgent).
   piAgent?: FakeAgent
+  // The opencode desk backend, registered as the 'opencode-desk' kind.
+  deskAgent?: FakeAgent
   // The Discord-shaped id profile (DISCORD_FAKE_CAPABILITIES, DISCORD_GUILD, DISCORD_OWNER).
   discord?: boolean
+  // The opencode desk port for /oc and /close (a stub in the test). Absent: the desk is off.
+  desk?: DeskPort
 } = {}): {
   router: Router
   chat: FakeChat
@@ -866,7 +870,8 @@ export function harness(opts: {
     defaultAgent: opts.defaultAgent,
     profiles: opts.profiles,
     backends: opts.backends,
-    agents: opts.opencodeAgent || opts.piAgent ? { ...(opts.opencodeAgent ? { opencode: opts.opencodeAgent } : {}), ...(opts.piAgent ? { pi: opts.piAgent } : {}) } : undefined,
+    desk: opts.desk,
+    agents: { ...(opts.opencodeAgent ? { opencode: opts.opencodeAgent } : {}), ...(opts.piAgent ? { pi: opts.piAgent } : {}), ...(opts.deskAgent ? { 'opencode-desk': opts.deskAgent } : {}) },
   })
   return { router, chat, store, platform, agent, clock, audit, logger }
 }

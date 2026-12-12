@@ -152,6 +152,9 @@ runs. Claude specifics (channel MCP, hooks, `--resume` with `~/.claude/projects`
 
 - **Stateless where possible.** Sessions, threads and ledgers live in the core store, keyed by backend and backend
   session id. In-process connections and caches are allowed case by case.
+- **Desk sessions (opencode).** Plain `opencode` sessions on the shared `opencode serve --service` join stolik when they
+  start a turn in a trusted or listed folder (`opencodeDesk`: auto, manual or off). `/oc` attaches any other recent
+  session. The stolik adapter reads their turn ends and prompts; no `reply` tool and no chat approvals yet.
 - **Later:** Codex CLI, Gemini CLI and chat APIs (backlog). A chat API fits as a headless-only backend.
 - **Names.** Core and chat log say "agent session", not "Claude session". Done during the split.
 
@@ -192,6 +195,8 @@ Attachments: files received or sent in chat go to `~/Documents/notes/telegram/at
 | Idle 60 min (warned 5 min before, `[Keep open]` restarts the time) | The session closes and its terminal closes too; the topic stays open. The next message in the folder starts a fresh session; a Telegram reply quotes the replied-to text into its first prompt |
 
 Sessions without a channel (Remote Control) never register with the bot, so they get no topic. `/resume` shows them with the Remote Control hint (decided 2026-11-14, coordinator).
+
+`/resume` typed in a folder topic shows that folder's sessions in the topic; in General it shows all of them in the picker.
 
 ### 4.2 Where things go
 
@@ -614,3 +619,4 @@ Out of scope: btw (forked side questions; ruled out by the owner, 2026-11-14); f
 | 41 | When the idle state is unknown, Stop summaries and Notifications still go to Telegram; asks go back to the terminal (`UNKNOWN_AWAY_NOTE`) | owner decision, 2026-11-14 |
 | 42 | Idle close for all sessions, desk terminals too: 60 min idle (`idleCloseMinutes`, 0 = off), warning 5 min before with `[Keep open]`; closed only when every busy check says idle, and a check that cannot run counts as busy; start fresh, not auto-resume; `close_session` tool ends a session on the owner's request; a reply starts a session with the quoted text | owner decision, 2026-11-18 |
 | 43 | One topic per folder, created when the first session there connects. The bot never closes or deletes it; a topic deleted by hand gets a new one at the folder's next session. Topics an older build left closed are reopened once at start. Owner, 2026-11-19 | 22 |
+| 44 | opencode desk: sessions started by hand at the desk attach to stolik (`opencodeDesk` auto by default, plus `/oc` and `/close`); the plan is `research/stolik-opencode-desk-fable.md` in the master notes | owner decision, 2026-12-13 |
