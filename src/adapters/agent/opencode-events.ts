@@ -180,6 +180,11 @@ export class TurnTracker {
     }
   }
 
+  // True when a prompt from this desk is still queued for the session.
+  ownHeld(sid: string): boolean {
+    return [...(this.pending.get(sid) ?? [])].some((id) => this.ownIds.has(id))
+  }
+
   private pendingOf(sid: string): Set<string> {
     let p = this.pending.get(sid)
     if (!p) {

@@ -18,16 +18,26 @@ function basic(pw: string): string {
 }
 
 type Seen = { method: string; path: string; auth: string | undefined; body: any }
-type Cfg = { promptStatus?: number; afterPrompt?: object[] }
+// sessions: idle time per session id, or 'gone' (404). active: ids that run now. version: GET /api/info. eventStatus: the stream's status.
+type Cfg = {
+  promptStatus?: number
+  afterPrompt?: object[]
+  sessions?: Record<string, number | 'gone'>
+  active?: string[]
+  version?: string
+  eventStatus?: number
+}
 
 // A fake service: GET /api/event keeps its SSE response open (send pushes events into it); POST .../prompt answers
 // { data: { id: 'inb_1' } } and then pushes cfg.afterPrompt into the stream, 100 ms later (the answer comes first, as it does live).
+// drop() ends the open stream, as a lost connection does.
 async function fakeService(t: { after: (fn: () => void) => void }, cfg: Cfg = {}) {
   const seen: Seen[] = []
   let stream: ServerResponse | null = null
   const send = (events: object[]) => {
     for (const e of events) stream?.write(`data: ${JSON.stringify(e)}\n\n`)
   }
+  const drop = () => stream?.end()
   const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
     let raw = ''
     req.on('data', (c) => (raw += c))
@@ -39,6 +49,26 @@ async function fakeService(t: { after: (fn: () => void) => void }, cfg: Cfg = {}
       if (req.headers.authorization !== basic(PW)) {
         res.writeHead(401, { 'content-type': 'application/json' })
         return res.end('{"name":"UnauthorizedError"}')
+      }
+      if (method === 'GET' && path === '/api/info') {
+        return res.end(JSON.stringify({ version: cfg.version ?? '2.2.6', pid: 1, urls: [] }))
+      }
+      if (method === 'GET' && path === '/api/session/active') {
+        const running = Object.fromEntries((cfg.active ?? []).map((id) => [id, { id }]))
+        return res.end(JSON.stringify({ data: running }))
+      }
+      const m = /^\/api\/session\/([^/?]+)$/.exec(path)
+      if (method === 'GET' && m) {
+        const state = cfg.sessions?.[m[1]] ?? 0
+        if (state === 'gone') {
+          res.writeHead(404, { 'content-type': 'application/json' })
+          return res.end('{}')
+        }
+        return res.end(JSON.stringify({ data: { id: m[1], time: { idle: state } } }))
+      }
+      if (method === 'GET' && path.startsWith('/api/event') && cfg.eventStatus) {
+        res.writeHead(cfg.eventStatus, { 'content-type': 'application/json' })
+        return res.end('{}')
       }
       if (method === 'GET' && path.startsWith('/api/event')) {
         res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -65,7 +95,7 @@ async function fakeService(t: { after: (fn: () => void) => void }, cfg: Cfg = {}
     server.closeAllConnections()
     server.close()
   })
-  return { port, seen, send, streamUp: () => stream !== null }
+  return { port, seen, send, drop, cfg, streamUp: () => stream !== null }
 }
 
 async function waitFor(cond: () => boolean, ms = 3000): Promise<void> {
@@ -83,19 +113,28 @@ function tempDir(t: { after: (fn: () => void) => void }): string {
 }
 
 // A backend on the fake service, with its events and undelivered reports collected.
-function backendFor(t: { after: (fn: () => void) => void }, port: number, stateDir: string) {
+// The port comes from `port()` on every connect, so a test can point the reconnect at another service.
+function backendFor(t: { after: (fn: () => void) => void }, port: number | (() => number), stateDir: string) {
   const events: AgentEvent[] = []
   const errors: Array<{ key: unknown; reason: string }> = []
   const unattached: string[] = []
+  const notices: string[] = []
+  const resolves = { n: 0 }
+  const portOf = typeof port === 'number' ? () => port : port
   const backend = new OpencodeServiceBackend({
     stateDir,
-    resolve: async () => ({ port, password: PW }),
+    resolve: async () => {
+      resolves.n++
+      return { port: portOf(), password: PW }
+    },
     onDeliveryError: (key, reason) => errors.push({ key, reason }),
     onUnattached: (id) => unattached.push(id),
+    onNotice: (text) => notices.push(text),
+    sleep: (_ms, signal) => new Promise((r) => setTimeout(r, signal.aborted ? 0 : 10)),
   })
   backend.onEvent((e) => events.push(e))
   t.after(() => void backend.stop())
-  return { backend, events, errors, unattached }
+  return { backend, events, errors, unattached, notices, resolves }
 }
 
 const enqueued = (sessionID: string, inboxID: string, text: string) => ({ type: 'session.inbox.enqueued', data: { sessionID, inboxID, text } })
@@ -214,4 +253,70 @@ test('sendToSession is false for a session that is not attached or while no stre
   backend.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
   assert.equal(backend.sendToSession('oc:ses_1', 'hi', {}), false)
   assert.equal(svc.seen.length, 0)
+})
+
+test('a turn that ended while the stream was down is emitted once across two reconnects', async (t) => {
+  const svc1 = await fakeService(t, { sessions: { ses_1: 100 } })
+  const svc2 = await fakeService(t, { sessions: { ses_1: 200 } })
+  let current = svc1.port
+  const { backend, events, resolves } = backendFor(t, () => current, tempDir(t))
+  const key = backend.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
+  await backend.start(HANDLER)
+  await waitFor(() => backend.isConnected(key))
+  const before = resolves.n
+  // The turn ends while the stream is down (idle moves to 200), and the reconnect goes to a new service.
+  svc1.drop()
+  current = svc2.port
+  await waitFor(() => events.some((e) => e.type === 'turn-ended'))
+  assert.ok(resolves.n > before, 'resolve is called again on reconnect')
+  await waitFor(() => svc2.streamUp())
+  // A second reconnect: the same idle time is not emitted again.
+  svc2.drop()
+  await waitFor(() => svc2.seen.filter((s) => s.path === '/api/session/ses_1').length >= 2)
+  await waitFor(() => svc2.streamUp())
+  assert.deepEqual(
+    events.filter((e) => e.type === 'turn-ended'),
+    [{ type: 'turn-ended', key, stopHookActive: false, lastMessage: null, fromChat: false, keepPending: false }],
+  )
+})
+
+test('a session deleted while the desk was away is closed and detached', async (t) => {
+  const svc = await fakeService(t, { sessions: { ses_1: 0 } })
+  const { backend, events } = backendFor(t, svc.port, tempDir(t))
+  const key = backend.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
+  await backend.start(HANDLER)
+  await waitFor(() => backend.isConnected(key))
+  svc.cfg.sessions = { ses_1: 'gone' }
+  svc.drop()
+  await waitFor(() => events.some((e) => e.type === 'session-closed'))
+  assert.deepEqual(events, [{ type: 'session-closed', key }])
+  assert.deepEqual(backend.attached(), [])
+})
+
+test('a 404 on the stream gives one API-changed notice, however often it retries', async (t) => {
+  const svc = await fakeService(t)
+  const { backend, notices } = backendFor(t, svc.port, tempDir(t))
+  const key = backend.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
+  await backend.start(HANDLER)
+  await waitFor(() => backend.isConnected(key))
+  svc.cfg.eventStatus = 404
+  svc.drop()
+  await waitFor(() => svc.seen.filter((s) => s.path.startsWith('/api/event')).length >= 4)
+  assert.deepEqual(notices, ['opencode API changed (version 2.2.6): desk sessions may not work'])
+})
+
+test('a changed service version gives one notice', async (t) => {
+  const svc = await fakeService(t)
+  const { backend, notices } = backendFor(t, svc.port, tempDir(t))
+  const key = backend.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
+  await backend.start(HANDLER)
+  await waitFor(() => backend.isConnected(key))
+  svc.cfg.version = '2.3.0'
+  svc.drop()
+  await waitFor(() => notices.length === 1)
+  await waitFor(() => svc.streamUp())
+  svc.drop()
+  await waitFor(() => svc.seen.filter((s) => s.path === '/api/info').length >= 3)
+  await waitFor(() => svc.streamUp())
+  assert.deepEqual(notices, ['opencode API changed (version 2.3.0): desk sessions may not work'])
 })

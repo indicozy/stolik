@@ -38,7 +38,12 @@ export type OpencodeServiceOptions = {
   fetchImpl?: typeof fetch
   // Waits `ms` or until the signal aborts (default: a timer that the signal cancels).
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>
+  // The owner is told the API changed (once per service version).
+  onNotice?: (text: string) => void
 }
+
+// The events that end a turn (succeeded, failed, interrupted).
+const END_TYPES = new Set(['session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted'])
 
 // The session key of a service session.
 export function serviceKey(id: string): string {
@@ -53,10 +58,16 @@ export class OpencodeServiceBackend implements AgentBackend {
   private readonly onUnattached: (sessionId: string) => void
   private readonly fetchImpl: typeof fetch
   private readonly sleep: (ms: number, signal: AbortSignal) => Promise<void>
+  private readonly onNotice: (text: string) => void
   private readonly tracker = new TurnTracker()
   private emit: (e: AgentEvent) => void = () => {}
   // The attached sessions, by key.
   private attachedMap: Map<SessionKey, Attached>
+  // When each attached session last ended (ms), for the catch-up after a reconnect.
+  private lastEndAt = new Map<SessionKey, number>()
+  // The service version last seen, and the versions already noticed.
+  private version: string | null = null
+  private noticed = new Set<string>()
   // The address of the open stream; null while no stream is up.
   private ep: OcEndpoint | null = null
   private controller: AbortController | null = null
@@ -70,6 +81,7 @@ export class OpencodeServiceBackend implements AgentBackend {
     this.onUnattached = opts.onUnattached
     this.fetchImpl = opts.fetchImpl ?? fetch
     this.sleep = opts.sleep ?? sleepUntilAbort
+    this.onNotice = opts.onNotice ?? (() => {})
     this.attachedMap = new Map(loadAttached(this.file).map((a) => [serviceKey(a.id), a]))
   }
 
@@ -99,6 +111,7 @@ export class OpencodeServiceBackend implements AgentBackend {
     next.set(key, { id: info.id, dir: info.dir, title: info.title })
     this.save(next)
     this.attachedMap = next
+    if (!this.lastEndAt.has(key)) void this.baseline(key, info.id)
     return key
   }
 
@@ -131,7 +144,10 @@ export class OpencodeServiceBackend implements AgentBackend {
     const path = `/api/session/${encodeURIComponent(info.id)}/prompt`
     ocFetch(ep, 'POST', path, body, this.fetchImpl).then(
       (res) => {
-        if (res.status < 200 || res.status >= 300) return this.fail(key, `HTTP ${res.status}`)
+        if (res.status < 200 || res.status >= 300) {
+          if (res.status === 404 || res.status === 400) this.apiChanged()
+          return this.fail(key, `HTTP ${res.status}`)
+        }
         const inbox = res.body?.data?.id
         if (typeof inbox === 'string' && inbox !== '') this.tracker.markOwn(inbox)
       },
@@ -159,8 +175,11 @@ export class OpencodeServiceBackend implements AgentBackend {
           if (res.ok && res.body) {
             this.ep = ep
             wait = RETRY_MIN_MS
+            // The catch-up runs before the stream is read, so a turn that ended while it was down is not also read live.
+            await this.catchUp(ep, signal)
             await this.read(res.body, ep, signal)
           } else {
+            if (res.status === 404 || res.status === 400) this.apiChanged()
             void res.body?.cancel().catch(() => {})
           }
         } catch (e) {
@@ -187,8 +206,119 @@ export class OpencodeServiceBackend implements AgentBackend {
       const parsed = parseSse(dec.decode(value, { stream: true }), carry)
       carry = parsed.carry
       for (const e of parsed.events) {
+        const sid = typeof e.data.sessionID === 'string' ? e.data.sessionID : ''
+        if (sid && END_TYPES.has(e.type) && this.attachedMap.has(serviceKey(sid))) this.lastEndAt.set(serviceKey(sid), Date.now())
         for (const fact of this.tracker.feed(e)) await this.handleFact(fact, ep)
       }
+    }
+  }
+
+  // After a reconnect: the service version, then each attached session.
+  private async catchUp(ep: OcEndpoint, signal: AbortSignal): Promise<void> {
+    const v = await this.serverVersion(ep)
+    if (v !== null) this.noteVersion(v)
+    for (const a of this.attached()) {
+      if (signal.aborted) return
+      try {
+        await this.catchUpSession(ep, a)
+      } catch {
+        // A failed check is tried again on the next reconnect.
+      }
+    }
+  }
+
+  // A deleted session is closed. A turn that ended after lastEndAt, with the session not running, is emitted once.
+  private async catchUpSession(ep: OcEndpoint, a: Attached & { key: SessionKey }): Promise<void> {
+    const res = await ocFetch(ep, 'GET', sessionPath(a.id), undefined, this.fetchImpl)
+    if (res.status === 404) {
+      this.lastEndAt.delete(a.key)
+      this.send({ type: 'session-closed', key: a.key })
+      this.detach(a.key)
+      return
+    }
+    if (res.status < 200 || res.status >= 300) return
+    const idle = idleOf(res.body)
+    const last = this.lastEndAt.get(a.key)
+    if (last === undefined) {
+      this.lastEndAt.set(a.key, idle)
+      return
+    }
+    if (idle <= last) return
+    const running = await this.activeIds(ep)
+    if (running === null) return
+    if (!running.has(a.id)) {
+      const lastMessage = await lastAssistantText(ep, this.fetchImpl, a.id)
+      this.send({
+        type: 'turn-ended',
+        key: a.key,
+        stopHookActive: false,
+        lastMessage,
+        fromChat: this.tracker.ownHeld(a.id),
+        keepPending: false,
+      })
+    }
+    this.lastEndAt.set(a.key, idle)
+  }
+
+  // Sets a session's last end from its idle time, when the service can be reached at attach.
+  private async baseline(key: SessionKey, id: string): Promise<void> {
+    try {
+      const ep = await this.resolve()
+      if (!ep) return
+      const res = await ocFetch(ep, 'GET', sessionPath(id), undefined, this.fetchImpl)
+      if (res.status < 200 || res.status >= 300) return
+      if (this.attachedMap.has(key) && !this.lastEndAt.has(key)) this.lastEndAt.set(key, idleOf(res.body))
+    } catch {
+      // Without a baseline the first reconnect sets it.
+    }
+  }
+
+  // The ids of the sessions running now; null when the answer cannot be read.
+  private async activeIds(ep: OcEndpoint): Promise<Set<string> | null> {
+    try {
+      const res = await ocFetch(ep, 'GET', '/api/session/active', undefined, this.fetchImpl)
+      if (res.status < 200 || res.status >= 300) return null
+      const data: unknown = res.body?.data
+      if (Array.isArray(data)) {
+        return new Set(data.flatMap((x) => {
+          const id = idOf(x)
+          return id ? [id] : []
+        }))
+      }
+      if (data && typeof data === 'object') return new Set(Object.keys(data))
+      return null
+    } catch {
+      return null
+    }
+  }
+
+  // The service version from GET /api/info (top level, or under data); null when it is not there.
+  private async serverVersion(ep: OcEndpoint): Promise<string | null> {
+    try {
+      const res = await ocFetch(ep, 'GET', '/api/info', undefined, this.fetchImpl)
+      const v: unknown = res.body?.version ?? res.body?.data?.version
+      return typeof v === 'string' && v !== '' ? v : null
+    } catch {
+      return null
+    }
+  }
+
+  // A version other than the last seen one is an API change.
+  private noteVersion(v: string): void {
+    const prev = this.version
+    this.version = v
+    if (prev !== null && prev !== v) this.apiChanged()
+  }
+
+  // Tells the owner, once per version, that desk sessions may not work.
+  private apiChanged(): void {
+    const v = this.version ?? 'unknown'
+    if (this.noticed.has(v)) return
+    this.noticed.add(v)
+    try {
+      this.onNotice(`opencode API changed (version ${v}): desk sessions may not work`)
+    } catch {
+      // The notice failing must not fail the backend.
     }
   }
 
@@ -305,6 +435,24 @@ export class OpencodeServiceBackend implements AgentBackend {
   trustedFolders(): string[] {
     return []
   }
+}
+
+// The API path of one session.
+function sessionPath(id: string): string {
+  return `/api/session/${encodeURIComponent(id)}`
+}
+
+// The session's idle time (ms), under data or at top level; 0 when it is missing.
+function idleOf(body: any): number {
+  const v: unknown = body?.data?.time?.idle ?? body?.time?.idle
+  return typeof v === 'number' ? v : 0
+}
+
+// A session id from a string or from an object with an id.
+function idOf(x: unknown): string | null {
+  if (typeof x === 'string') return x
+  const id = x && typeof x === 'object' ? (x as { id?: unknown }).id : undefined
+  return typeof id === 'string' ? id : null
 }
 
 // The event stream URL with every event type the tracker reads.
