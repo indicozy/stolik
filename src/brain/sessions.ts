@@ -236,6 +236,12 @@ export class Registry {
     } else if (!channel) {
       // A hook without a pid can only be attributed to a session without a pid in its folder.
       s = mostRecent(this.list(), (x) => x.pid === null && x.cwd === cwd && x.agent === agent && !isExternal(x))
+      // A pid-less notify from a non-Claude agent (an opencode session's own tg-notify) has no claude pid. If exactly one
+      // live non-Claude session is in this folder (e.g. a desk session), it is that session, not a new one.
+      if (!s && agent === 'claude') {
+        const others = this.list().filter((x) => x.agent !== 'claude' && x.cwd === cwd && (x.connected || x.pid !== null))
+        if (others.length === 1) s = others[0]
+      }
     }
     if (!s) {
       const project = basename(cwd) || cwd

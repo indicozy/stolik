@@ -62,13 +62,18 @@ test('sweep keeps a connected external session past NULL_PID_TTL_MS, and drops i
   assert.deepEqual(r.sweep(late, () => false).map((x) => x.key), ['oc:c'])
 })
 
-test('upsertFromHook without a pid in the same folder creates a separate cwd session, not the external one', () => {
+test('a pid-less hook in a folder with one external session goes to that session; two such sessions are not guessed between', () => {
   const r = new Registry()
   const ext = r.registerExternal('oc:d', '/x/x', T0, 'opencode-desk')
-  const hook = r.upsertFromHook(null, '/x/x', T0)
-  assert.notEqual(hook, ext)
-  assert.equal(hook.key, 'cwd:/x/x')
-  assert.equal(hook.agent, 'claude')
+  const hook = r.upsertFromHook(null, '/x/x', T0, 'notify')
+  assert.equal(hook, ext, 'a notify with no claude pid is the one desk session in its folder')
+  assert.equal(r.list().length, 1)
+  const r2 = new Registry()
+  r2.registerExternal('oc:e', '/x/x', T0, 'opencode-desk')
+  r2.registerExternal('oc:f', '/x/x', T0, 'opencode-desk')
+  const amb = r2.upsertFromHook(null, '/x/x', T0, 'notify')
+  assert.equal(amb.key, 'cwd:/x/x', 'ambiguous: two desk sessions in the folder, so a new claude-kind session')
+  assert.equal(amb.agent, 'claude')
   const proc = r.upsertFromHook({ pid: 950, start: 's' }, '/x/x', T0)
   assert.notEqual(proc, ext, 'a hook with a pid does not adopt the external session either')
 })

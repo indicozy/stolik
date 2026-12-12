@@ -251,3 +251,21 @@ test('router stop stops the desk backend', async () => {
   await h.router.stop()
   assert.equal(stops, 1)
 })
+
+test('a notify with no claude pid from the desk folder is the desk session, not a new one; a reply to it routes there', async () => {
+  const { h, desk, texts } = await setup()
+  const note = new FakeConn()
+  h.agent.receive(note, { t: 'notify', claudePid: null, cwd: PROJ, text: 'Own note from the desk.', kind: 'requested' })
+  await flush()
+  assert.equal(note.sent[0]?.delivered, true)
+  assert.equal(h.router.registry.get('cwd:' + PROJ), undefined, 'no pid-less claude session is created')
+  assert.equal(h.router.registry.list().some((x) => x.name.includes('#')), false, 'no vodka#2-style name')
+  const hits = texts('Own note from the desk.')
+  assert.equal(hits.length, 1)
+  const sentId = hits[0].id
+  assert.equal(h.router.msgMap.get(sentId)?.key, KEY, 'the outbound message is recorded under the desk session')
+  await h.chat.inbound(textFrom('and then?', { chat: topicChat, replyToId: sentId, replyToText: 'Own note from the desk.' }))
+  await flush()
+  assert.equal(desk.sent.length, 1)
+  assert.match(desk.sent[0].content, /and then\?$/)
+})
