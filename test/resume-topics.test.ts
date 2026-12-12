@@ -6,7 +6,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 const DAY = 24 * 60 * 60 * 1000
 const WEEK = 7 * DAY
-import { FakeConn, HOME, OWNER, flush, harness, textFrom } from './helpers/fakes.ts'
+import { FakeAgent, FakeConn, HOME, OWNER, flush, harness, textFrom } from './helpers/fakes.ts'
+import { resolveProfiles, type ResolvedProfiles } from '../src/brain/profiles.ts'
 import { tgChat, tgThread } from '../src/adapters/chat/tg-ids.ts'
 import type { ChatLogPort } from '../src/ports.ts'
 import type { ChatLine } from '../src/brain/chatlog.ts'
@@ -33,8 +34,8 @@ class RecordingLog implements ChatLogPort {
 
 // A group-mode router with one channel session in PROJ (pid 4242), its topic created (thread 100). It has announced its
 // backend session id through a hook, so /resume can recognise the transcript as live.
-async function groupWithSession(chatLog?: ChatLogPort) {
-  const h = harness({ groupId: tgChat(GROUP), chatLog })
+async function groupWithSession(chatLog?: ChatLogPort, extra: { piAgent?: FakeAgent; profiles?: ResolvedProfiles } = {}) {
+  const h = harness({ groupId: tgChat(GROUP), chatLog, ...extra })
   await h.router.start()
   h.platform.dirs.add(PROJ)
   h.platform.files.set(TRANSCRIPT, { isFile: true, size: 1 })
@@ -220,4 +221,28 @@ test('a topic picker tap for an ended session says "Resuming" in that topic', as
   const status = h.chat.sent.find((s) => s.text.startsWith('🔁 Resuming'))
   assert.ok(status, 'the Resuming status is sent')
   assert.equal(status.opts?.thread, tgThread(100), 'to the folder topic')
+})
+
+test('a pi /resume tap in a folder topic says "Resuming" in that topic, not in General', async () => {
+  const pi = new FakeAgent()
+  const profiles = resolveProfiles({
+    defaultAgent: 'claude',
+    profiles: { pi: { engine: 'pi', model: 'qwen', pi: { baseUrl: 'http://127.0.0.1:9/v1', contextWindow: 32768, maxTokens: 4096, apiKeyEnv: null, autoResume: false } } },
+  })
+  const h = await groupWithSession(undefined, { piAgent: pi, profiles })
+  const state = '/state/pi/stolik-old1.sqlite'
+  h.platform.files.set(state, { isFile: true, size: 1 })
+  pi.transcripts = [{ id: 'stolik-old1', path: state, cwd: PROJ, title: 'Pi task', mtime: h.clock.now() - 60_000, entrypoint: 'pi', profile: 'pi' }]
+  await h.chat.inbound(textFrom('/resume', { chat: topicChat(100) }))
+  const list = h.chat.sent.find((s) => s.text.startsWith('Pick a session'))
+  assert.ok(list, 'the picker is sent')
+  assert.equal(list.opts?.thread, tgThread(100), 'the picker is in the folder topic')
+  const data = String((list.opts?.rows as Array<Array<{ data: string }>>)[0][0].data)
+  await h.chat.callback({ pressId: 'cbPi', data, message: list.id, from: OWNER, chat: topicChat(100) })
+  await flush()
+  assert.equal(pi.startedSessions.length, 1, 'the pi backend started')
+  const status = h.chat.sent.find((s) => s.text.startsWith('🔁 Resuming'))
+  assert.ok(status, 'the Resuming status is sent')
+  assert.equal(status.opts?.thread, tgThread(100), 'to the folder topic')
+  assert.equal(h.chat.sent.filter((s) => s.text.startsWith('🔁 Resuming') && s.opts?.thread === undefined).length, 0, 'none in General')
 })

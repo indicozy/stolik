@@ -94,6 +94,8 @@ export interface AgentBackend {
   bindToken?(key: SessionKey, spawnToken: string): void
   // Gives a session's process pid (its register message carries it) to a backend that stops its sessions by pid (optional: pi).
   notePid?(key: SessionKey, pid: number): void
+  // The tmux session a bound session runs in (optional: pi).
+  tmuxOf?(key: SessionKey): string | null
   // The session's turn state, for idle close (optional: a backend without a turn feed omits it). `busy` is true while a turn
   // runs; `lastActiveAt` is the epoch ms of the last event seen. Null when the state is not known yet.
   activity?(sessionKey: SessionKey): { busy: boolean; lastActiveAt: number } | null

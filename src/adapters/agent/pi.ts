@@ -202,6 +202,11 @@ export class PiBackend implements AgentBackend {
     if (rec) rec.pid = pid
   }
 
+  // The tmux session of a bound session (its record's name), so the router can stop it by name after a restart.
+  tmuxOf(key: SessionKey): string | null {
+    return this.bindings.get(key)?.name || null
+  }
+
   // A turn started (busy true) or ended (busy false), as the host reports it. `at` is the epoch ms of that change.
   noteTurn(key: SessionKey, busy: boolean, at: number): void {
     const rec = this.bindings.get(key)

@@ -6,7 +6,7 @@ import { MINUTE } from '../../brain/common.ts'
 import { errMsg } from '../log.ts'
 import { logOutgoing, say } from '../send.ts'
 import { newRouteId } from '../shared.ts'
-import { resumeEnded } from '../spawn.ts'
+import { releaseSessionBackend, resumeEnded } from '../spawn.ts'
 import { sendTarget } from '../topics.ts'
 import type { Session } from '../state.ts'
 import { openTopicOfDir } from '../../brain/topics.ts'
@@ -94,15 +94,19 @@ export function notifyCrash(router: Router, s: Session): void {
   const crash = router.agentOf('pi').crashed?.(s.key) ?? null
   if (!crash) return
   crashNotified.add(s)
+  // The host is gone: its backend slot is given back now, not at the next sweep, so a resume is admitted at a full cap.
+  releaseSessionBackend(router, s)
   const now = router.clock.now()
+  // The session's folder topic, where its notice and any resume answer go (General when it has none).
+  const to = sendTarget(router, 'ask', s)
   const item: ResumeItem = { id: crash.stateId, path: crash.path, cwd: crash.dir, title: crash.project, lastActive: now, state: 'ended', engine: 'pi', profile: crash.profile, readOnly: crash.readOnly }
   if (router.profiles.profiles.get(crash.profile)?.pi?.autoResume && autoResumeAllowed(router, crash.stateId, now)) {
-    void resumeEnded(router, item)
+    void resumeEnded(router, item, to)
     return
   }
   const id = newRouteId()
-  putResume(router, id, [item], now)
-  void say(router, `pi run in ${crash.project} was interrupted.`, undefined, sendTarget(router, 'ask', s), [[{ text: 'Resume', data: `rt:u:${id}` }]])
+  putResume(router, id, [item], now, to)
+  void say(router, `pi run in ${crash.project} was interrupted.`, undefined, to, [[{ text: 'Resume', data: `rt:u:${id}` }]])
 }
 
 // The [Resume] button of a crash notice (`rt:u:<id>`): the same resume as a /resume tap.
@@ -113,8 +117,9 @@ export async function onCrashResume(router: Router, cb: ButtonPress, pendingId: 
   router.resumes.delete(pendingId)
   if (!p || !item || router.clock.now() - p.createdAt > RESUME_PENDING_TTL_MS) return answer('expired, send /resume again')
   await answer()
-  if (piLiveStateIds(router).has(item.id)) return say(router, `${item.title} is already running.`)
-  return resumeEnded(router, item)
+  const to = p.to ?? {}
+  if (piLiveStateIds(router).has(item.id)) return say(router, `${item.title} is already running.`, undefined, to)
+  return resumeEnded(router, item, to)
 }
 
 export async function onResumeCallback(router: Router, cb: ButtonPress, r: { pendingId: string; idx: number }): Promise<void> {
@@ -130,8 +135,8 @@ export async function onResumeCallback(router: Router, cb: ButtonPress, r: { pen
   await answer()
   // Checked again on tap: the session may have started or stopped since the list was sent.
   if (item.engine === 'pi') {
-    if (piLiveStateIds(router).has(item.id)) return say(router, `${item.title} is already running.`)
-    return resumeEnded(router, item)
+    if (piLiveStateIds(router).has(item.id)) return say(router, `${item.title} is already running.`, undefined, to)
+    return resumeEnded(router, item, to)
   }
   const live = router.agent.liveSessionIds()
   const channel = channelSessionFor(item.id, channelSessions(router), live)
