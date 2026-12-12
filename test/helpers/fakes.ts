@@ -12,7 +12,7 @@ import type { AgentBackend, Audit, Clock, LedgerRecord, Logger, MlPort, Platform
 import type { ChatPort } from '../../src/brain/chat-types.ts'
 import { tgGroupLink, tgMsg, tgNum, tgThread } from '../../src/adapters/chat/tg-ids.ts'
 import type { ChatId, ThreadId } from '../../src/brain/chat-types.ts'
-import { Router } from '../../src/router/core.ts'
+import { Router, type DeskPort } from '../../src/router/core.ts'
 import type { E2e } from '../../src/router/e2e.ts'
 import type { AddonsPort, ChatLogPort } from '../../src/ports.ts'
 
@@ -814,6 +814,8 @@ export function harness(opts: {
   deskAgent?: FakeAgent
   // The Discord-shaped id profile (DISCORD_FAKE_CAPABILITIES, DISCORD_GUILD, DISCORD_OWNER).
   discord?: boolean
+  // The opencode desk port for /oc and /close (a stub in the test). Absent: the desk is off.
+  desk?: DeskPort
 } = {}): {
   router: Router
   chat: FakeChat
@@ -855,6 +857,7 @@ export function harness(opts: {
     quotaRefusal: opts.quotaRefusal,
     claudeModel: opts.claudeModel,
     defaultAgent: opts.defaultAgent,
+    desk: opts.desk,
     agents: opts.opencodeAgent || opts.deskAgent ? { ...(opts.opencodeAgent ? { opencode: opts.opencodeAgent } : {}), ...(opts.deskAgent ? { 'opencode-desk': opts.deskAgent } : {}) } : undefined,
   })
   return { router, chat, store, platform, agent, clock, audit, logger }
