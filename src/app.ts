@@ -1,17 +1,22 @@
 // Composition root (plan S11): reads config, builds every adapter and hands them to the router as ports. Nothing
 // else builds an adapter. `src/router/main.ts` calls buildRouter and runs the result.
 import { execFile, execFileSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { INBOX_DIR, NOTES_DIR, REPO_DIR, SOCKET_PATH, STATE_DIR, chatLogRoot, currentTgConfig, gpuEnv, pinned, tgConfigDir, type Config } from './config.ts'
 import { Router } from './router/core.ts'
 import { ROUTER_COMMANDS } from './router/state.ts'
-import { audit, configureLog, error as logError, log, debug, warn as logWarn, writeAddonLog } from './router/log.ts'
+import { attachDesk, onAgentEvent } from './router/handlers/agent-events.ts'
+import { makeAutoAttach, restoreDesk } from './router/desk-attach.ts'
+import { say } from './router/send.ts'
+import { audit, configureLog, error as logError, errMsg, log, debug, warn as logWarn, writeAddonLog } from './router/log.ts'
 import { AddonHost } from './addons-host/host.ts'
 import { DbAddonSettings } from './addons-host/settings.ts'
 import { ClaudeCodeBackend } from './adapters/agent/claude-code.ts'
 import { OpencodeBackend, resolveOpencodeBin } from './adapters/agent/opencode.ts'
+import { OpencodeServiceBackend } from './adapters/agent/opencode-service.ts'
+import { getSession, resolveService } from './adapters/agent/opencode-service-client.ts'
 import { FilesChatLog, readChatDays } from './adapters/files.ts'
 import { SqliteStore } from './adapters/store-sqlite.ts'
 import { Stt } from './adapters/stt.ts'
@@ -59,6 +64,17 @@ const LOGS_SCOPE = '_router'
 const LOGS_KEY = 'logs-thread'
 
 // The package version and the git commit of this checkout, read once (for /debug).
+// Runs `opencode service status` (argv[0] is the literal 'opencode') with a 5 s limit. A failed run gives code 1; the
+// error text is not kept, so nothing of the run reaches a log.
+function runDeskCommand(argv: string[], bin: string): Promise<{ code: number; stdout: string }> {
+  const [cmd = '', ...args] = argv
+  return new Promise((done) => {
+    execFile(cmd === 'opencode' ? bin : cmd, args, { timeout: 5000 }, (err, stdout) => {
+      done({ code: err ? 1 : 0, stdout: String(stdout) })
+    })
+  })
+}
+
 function buildInfo(): { version: string; gitSha: string | null } {
   let version = 'unknown'
   try {
@@ -194,7 +210,47 @@ export async function buildRouter(cfg: Config): Promise<Router> {
     opencodeBin: resolveOpencodeBin(process.env, home, existsSync),
     onDeliveryError: (key, reason) => void router.reportDeliveryError(key, reason).catch(() => {}),
   })
-  const router = new Router({
+  // The service's address, read on every call (`opencode service status` and service.json).
+  const deskEndpoint = () =>
+    resolveService(
+      (argv) => runDeskCommand(argv, resolveOpencodeBin(process.env, home, existsSync)),
+      async (path) => readFileSync(path, 'utf8'),
+      home,
+    )
+  // The opencode desk: the sessions of `opencode service`, which stolik attaches to. Off: nothing here runs.
+  const desk = tg.opencodeDesk === 'off'
+    ? null
+    : new OpencodeServiceBackend({
+        stateDir: STATE_DIR,
+        resolve: deskEndpoint,
+        onDeliveryError: (key, reason) => void router.reportDeliveryError(key, reason).catch(() => {}),
+        onUnattached: (id) => {
+          if (tg.opencodeDesk === 'auto') void autoAttach?.(id).catch((e: unknown) => logWarn(`opencode desk attach: ${errMsg(e)}`))
+        },
+        onNotice: (text) => void say(router, text).catch(() => {}),
+      })
+  // Auto-attach of desk sessions (auto only): the decision is in router/desk-attach.ts.
+  const autoAttach =
+    desk && tg.opencodeDesk === 'auto'
+      ? makeAutoAttach({
+          home,
+          folders: tg.opencodeFolders,
+          realpath: (p) => {
+            try {
+              return realpathSync(p)
+            } catch {
+              return null
+            }
+          },
+          isTrusted: (real) => router.agent.isTrusted(real),
+          fetchSession: async (id) => {
+            const ep = await deskEndpoint()
+            return ep ? getSession(ep, fetch, id) : null
+          },
+          attach: (info) => attachDesk(router, desk, info),
+        })
+      : null
+  const router: Router = new Router({
     // Before pairing nobody matches '' (see brain/approvals.ts isOwnerUser).
     ownerId: ownerUserId === null ? ('' as UserId) : dcCfg ? dcUser(ownerUserId) : tgUserOf(ownerUserId),
     ownerAlias: tg.chat?.ownerAlias ?? null,
@@ -208,7 +264,9 @@ export async function buildRouter(cfg: Config): Promise<Router> {
     store,
     platform: createPlatform(tg),
     agent: new ClaudeCodeBackend(home),
-    agents: { opencode },
+    // The desk's sessions come back once the router is up.
+    afterStart: desk ? () => restoreDesk(router, desk) : undefined,
+    agents: { opencode, ...(desk ? { 'opencode-desk': desk } : {}) },
     ml: new Stt(),
     clock: systemClock,
     audit: { event: audit },

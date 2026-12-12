@@ -64,6 +64,8 @@ export type RouterDeps = {
   // The other agent backends by kind (the opencode backend). Each session-keyed call goes to the backend of the session's
   // kind (Router.agentFor). Absent: only the Claude backend runs.
   agents?: Partial<Record<AgentKind, AgentBackend>>
+  // Run at the end of start() (the opencode desk restores its attached sessions here). A failure is logged, not thrown.
+  afterStart?: () => Promise<void>
   ml: Pick<MlPort, 'transcribe' | 'close'>
   clock: Clock
   audit: Audit
@@ -123,6 +125,7 @@ export class Router {
   readonly agent: AgentBackend
   // Every backend by kind; the Claude one is `agent`. See agentOf / agentFor.
   private readonly backends: Partial<Record<AgentKind, AgentBackend>>
+  private readonly afterStart?: () => Promise<void>
   readonly ml: Pick<MlPort, 'transcribe' | 'close'>
   readonly clock: Clock
   readonly audit: Audit
@@ -251,6 +254,7 @@ export class Router {
     this.platform = deps.platform
     this.agent = deps.agent
     this.backends = { ...deps.agents, claude: deps.agent }
+    this.afterStart = deps.afterStart
     this.ml = deps.ml
     this.clock = deps.clock
     this.audit = deps.audit
@@ -354,6 +358,7 @@ export class Router {
     if (!this.paired) this.logger.log('not paired yet: run stolik setup; nothing is sent until the owner pairs')
     void this.logsTopic?.ensure()
     void this.runStartupChecks()
+    if (this.afterStart) await this.afterStart().catch((e: unknown) => this.logger.log(`after start: ${errMsg(e)}`))
   }
 
   // The doctor's checks that need no network, run once at start. Failures and warnings are logged, and the Logs topic

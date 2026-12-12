@@ -5,6 +5,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { tgChat, tgThread } from '../src/adapters/chat/tg-ids.ts'
 import { attachDesk, onAgentEvent, type DeskInfo } from '../src/router/handlers/agent-events.ts'
+import { makeAutoAttach, restoreDesk, REJECTED_CAP } from '../src/router/desk-attach.ts'
+import type { OcSessionInfo } from '../src/adapters/agent/opencode-service-client.ts'
 import type { SessionKey } from '../src/brain/sessions.ts'
 import { FakeAgent, FakeConn, HOME, flush, harness, textFrom } from './helpers/fakes.ts'
 
@@ -103,4 +105,97 @@ test('an unknown session key is ignored', async () => {
   const { h, texts } = await setup()
   await onAgentEvent(h.router, { type: 'turn-ended', key: 'oc:nobody' as SessionKey, stopHookActive: false, lastMessage: 'ghost', fromChat: true })
   assert.equal(texts('ghost').length, 0)
+})
+
+// Auto-attach (T5b): the lookup is a map of sessions; realpath is the identity (the test paths are real).
+function autoRig(h: Awaited<ReturnType<typeof setup>>['h'], desk: DeskStub, sessions: Record<string, OcSessionInfo>, folders: string[] = []) {
+  const calls: string[] = []
+  const auto = makeAutoAttach({
+    home: HOME,
+    folders,
+    realpath: (p) => p,
+    isTrusted: (real) => h.agent.isTrusted(real),
+    fetchSession: async (id) => {
+      calls.push(id)
+      return sessions[id] ?? null
+    },
+    attach: (info) => attachDesk(h.router, desk, info),
+  })
+  return { auto, calls }
+}
+
+function sess(id: string, dir: string, parentID: string | null = null): OcSessionInfo {
+  return { id, title: 't', dir, lastAt: null, parentID }
+}
+
+test('auto: a session in a trusted folder attaches to the registry as an opencode-desk session', async () => {
+  const { h, desk } = await setup()
+  h.agent.trusted.add(PROJ)
+  const { auto } = autoRig(h, desk, { s2: sess('s2', PROJ) })
+  await auto('s2')
+  assert.equal(h.router.registry.get('oc:s2' as SessionKey)?.agent, 'opencode-desk')
+  assert.ok(desk.attached.some((i) => i.id === 's2'))
+})
+
+test('auto: a session in a folder listed in opencodeFolders (~ expanded) attaches', async () => {
+  const { h, desk } = await setup()
+  const dir = `${HOME}/listed`
+  const { auto } = autoRig(h, desk, { s3: sess('s3', dir) }, ['~/listed'])
+  await auto('s3')
+  assert.equal(h.router.registry.get('oc:s3' as SessionKey)?.cwd, dir)
+})
+
+test('auto: an untrusted folder does not attach, and the second event for it makes no request', async () => {
+  const { h, desk } = await setup()
+  const { auto, calls } = autoRig(h, desk, { s4: sess('s4', `${HOME}/other`) })
+  await auto('s4')
+  await auto('s4')
+  assert.equal(h.router.registry.get('oc:s4' as SessionKey), undefined)
+  assert.deepEqual(calls, ['s4'])
+})
+
+test('auto: a session with a parentID (a subagent) does not attach even in a trusted folder', async () => {
+  const { h, desk } = await setup()
+  h.agent.trusted.add(PROJ)
+  const { auto } = autoRig(h, desk, { s5: sess('s5', PROJ, 'parent') })
+  await auto('s5')
+  assert.equal(h.router.registry.get('oc:s5' as SessionKey), undefined)
+})
+
+test('auto: a failed lookup is not remembered, so a later event asks again', async () => {
+  const { h, desk } = await setup()
+  const { auto, calls } = autoRig(h, desk, {})
+  await auto('s6')
+  await auto('s6')
+  assert.deepEqual(calls, ['s6', 's6'])
+})
+
+test('auto: the rejected set is capped, the oldest id is looked up again', async () => {
+  const { h, desk } = await setup()
+  const sessions: Record<string, OcSessionInfo> = {}
+  for (let i = 0; i <= REJECTED_CAP; i++) sessions[`r${i}`] = sess(`r${i}`, `${HOME}/other`)
+  const { auto, calls } = autoRig(h, desk, sessions)
+  for (let i = 0; i <= REJECTED_CAP; i++) await auto(`r${i}`)
+  await auto('r0')
+  assert.equal(calls.filter((c) => c === 'r0').length, 2)
+  await auto(`r${REJECTED_CAP}`)
+  assert.equal(calls.filter((c) => c === `r${REJECTED_CAP}`).length, 1)
+})
+
+test('restoreDesk: a session attached before the restart gets its registry entry back', async () => {
+  const { h } = await setup()
+  const saved = { id: 'ses9', dir: PROJ, title: 'old', key: 'oc:ses9' as SessionKey }
+  const desk = { attached: () => [saved], attach: (i: DeskInfo) => ('oc:' + i.id) as SessionKey }
+  await restoreDesk(h.router, desk)
+  assert.equal(h.router.registry.get('oc:ses9' as SessionKey)?.agent, 'opencode-desk')
+})
+
+test('router stop stops the desk backend', async () => {
+  const { h, desk } = await setup()
+  let stops = 0
+  desk.stop = async () => {
+    stops += 1
+  }
+  await h.router.stop()
+  assert.equal(stops, 1)
 })

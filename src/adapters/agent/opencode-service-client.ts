@@ -45,15 +45,30 @@ export async function listSessions(ep: OcEndpoint, fetchImpl: typeof fetch, limi
   try {
     const res = await ocFetch(ep, 'GET', `/api/session?limit=${limit}&order=desc`, undefined, fetchImpl)
     if (res.status !== 200) return []
-    return items(res.body).map((s: any) => ({
-      id: String(s.id),
-      title: typeof s.title === 'string' ? s.title : '',
-      dir: typeof s.location?.directory === 'string' ? s.location.directory : '',
-      lastAt: numOrNull(s.time?.idle ?? s.time?.updated),
-      parentID: typeof s.parentID === 'string' ? s.parentID : null,
-    }))
+    return items(res.body).map(toInfo)
   } catch {
     return []
+  }
+}
+
+// One session of the service, or null when the request is refused or fails (a failure may be retried later).
+export async function getSession(ep: OcEndpoint, fetchImpl: typeof fetch, id: string): Promise<OcSessionInfo | null> {
+  try {
+    const res = await ocFetch(ep, 'GET', `/api/session/${encodeURIComponent(id)}`, undefined, fetchImpl)
+    if (res.status !== 200 || !res.body || typeof res.body !== 'object') return null
+    return toInfo(res.body)
+  } catch {
+    return null
+  }
+}
+
+function toInfo(s: any): OcSessionInfo {
+  return {
+    id: String(s.id),
+    title: typeof s.title === 'string' ? s.title : '',
+    dir: typeof s.location?.directory === 'string' ? s.location.directory : '',
+    lastAt: numOrNull(s.time?.idle ?? s.time?.updated),
+    parentID: typeof s.parentID === 'string' ? s.parentID : null,
   }
 }
 
