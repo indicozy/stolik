@@ -157,6 +157,11 @@ export function onRegister(router: Router, conn: SocketConn, msg: ChRegister): v
   }
   if (backend !== 'claude' && spawnToken !== null) router.agentOf(backend).bindToken?.(s.key, spawnToken)
   if (backend !== 'claude' && pid !== null) router.agentOf(backend).notePid?.(s.key, pid)
+  // A session that outlived a router restart has no tmux name in the router yet: the backend's record has it.
+  if (backend !== 'claude') {
+    const tn = router.agentOf(backend).tmuxOf?.(s.key)
+    if (tn && !router.tmuxBySession.has(s.key)) router.tmuxBySession.set(s.key, tn)
+  }
   conn.send({ t: 'registered', name: s.name })
   // Only the spawn this register belongs to (by its token) takes a queue; a stopped start's late register is counted.
   const claim = claimSpawn(router, router.platform.realpath(s.cwd), spawnToken, pid, backend)

@@ -58,6 +58,12 @@ class PiLifeAgent extends FakeAgent {
     this.tokenOf.set(key, spawnToken)
   }
 
+  // The tmux name of a bound session, as the real backend keeps it in its record.
+  tmuxOf(key: SessionKey): string | null {
+    const token = this.tokenOf.get(key)
+    return token === undefined ? null : this.tmux.get(token) ?? null
+  }
+
   async killSession(name: string): Promise<void> {
     for (const [token, n] of this.tmux) if (n === name) this.closing.add(token)
     await super.killSession(name)
@@ -188,6 +194,32 @@ test('a session closed with /close is not reported when its host goes away', asy
   assert.ok(h.chat.sent.some((x) => x.text.startsWith('Closed on request')), 'the pi session was closed')
   await hostDies(h)
   await run(h, 2)
+  assert.equal(interrupted(h).length, 0, 'no crash notice after a close')
+  assert.equal(h.pi.specs.length, 1, 'no resume')
+})
+
+// A pi host that re-registers after a router restart: the router has no tmux name for the session, the backend's record does.
+test('a pi session re-registered after a router restart closes by its tmux name, and is not reported as a crash', async () => {
+  const h = await piStarted()
+  const [name] = h.router.tmuxBySession.values()
+  assert.ok(name, 'the started session has a tmux name')
+  h.router.tmuxBySession.clear()
+  h.pi.disconnect(h.conn)
+  await flush()
+  const conn = new FakeConn()
+  h.pi.receive(conn, { t: 'register', claudePid: null, agent: 'pi', agentPid: PI_PID, cwd: STOLIK, spawnToken: h.pi.spawnTokens[0] })
+  await flush()
+  const stopped: string[] = []
+  h.router.stopSession = async (n: string) => {
+    stopped.push(n)
+    return true
+  }
+  await h.chat.inbound(textFrom('/close stolik'))
+  await flush()
+  assert.deepEqual(stopped, [name], 'the session is stopped by its tmux name')
+  h.pi.disconnect(conn)
+  await flush()
+  await run(h, 1)
   assert.equal(interrupted(h).length, 0, 'no crash notice after a close')
   assert.equal(h.pi.specs.length, 1, 'no resume')
 })
