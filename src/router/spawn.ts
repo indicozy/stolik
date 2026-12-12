@@ -327,7 +327,7 @@ export async function resumeEnded(router: Router, it: ResumeItem, to: SendTarget
   const q: SpawnQueue = { project: folder, real, agent: engine, tmuxName: '', items: [], timer: null, resumeOf: it.id, token, panePid: null, spec, profile: profile.name }
   router.spawns.set(real, q)
   if (profile.backend) {
-    if (!(await admitBackend(router, profile.backend, q, undefined, {}))) {
+    if (!(await admitBackend(router, profile.backend, q, undefined, to))) {
       router.resumingIds.delete(it.id)
       return
     }
