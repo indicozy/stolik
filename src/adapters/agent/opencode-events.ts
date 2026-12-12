@@ -84,7 +84,8 @@ function decode(text: string): OcEvent | null {
 }
 
 // Per-turn state of one session. Dropped when its turn ends.
-type SessionState = { text: string | null; own: boolean }
+// consumed: the inbox ids this turn's start took from the queue (a prompt POST may answer after its start).
+type SessionState = { text: string | null; own: boolean; consumed: Set<string> }
 
 function str(v: unknown): string {
   return typeof v === 'string' ? v : ''
@@ -100,6 +101,8 @@ export class TurnTracker {
   // Marks an inbox id (from POST /api/session/{id}/prompt) as this desk's prompt.
   markOwn(inboxId: string): void {
     this.ownIds.add(inboxId)
+    // The stream may have seen this prompt start before its POST answered.
+    for (const s of this.sessions.values()) if (s.consumed.has(inboxId)) s.own = true
     if (this.ownIds.size > OWN_CAP) {
       const oldest = this.ownIds.values().next().value
       if (oldest !== undefined) {
@@ -132,7 +135,9 @@ export class TurnTracker {
         const s = this.state(sid)
         s.text = null
         // Queue delivery starts with everything waiting, so all of this session's pending ids are consumed here.
-        for (const id of this.pending.get(sid) ?? []) if (this.ownIds.has(id)) s.own = true
+        const waiting = this.pending.get(sid) ?? new Set<string>()
+        for (const id of waiting) if (this.ownIds.has(id)) s.own = true
+        s.consumed = new Set(waiting)
         this.pending.delete(sid)
         return [{ kind: 'started', sessionId: sid }]
       }
@@ -187,7 +192,7 @@ export class TurnTracker {
   private state(sid: string): SessionState {
     let s = this.sessions.get(sid)
     if (!s) {
-      s = { text: null, own: false }
+      s = { text: null, own: false, consumed: new Set() }
       this.sessions.set(sid, s)
     }
     return s

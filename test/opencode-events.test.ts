@@ -158,6 +158,23 @@ test('a cancelled own prompt is no longer pending, so the next turn is not own',
   assert.deepEqual(facts[2], { kind: 'ended', sessionId: 'ses_1', text: null, own: false, ownQueued: false })
 })
 
+test('prompt POST answers after its start: markOwn during the turn still gives own: true', () => {
+  const t = new TurnTracker()
+  const facts = run(t, [enqueued('ses_1', 'inb_1', 'x'), started('ses_1')])
+  t.markOwn('inb_1')
+  facts.push(...run(t, [textEnded('ses_1', 'ok.'), succeeded('ses_1')]))
+  assert.deepEqual(facts[2], { kind: 'ended', sessionId: 'ses_1', text: 'ok.', own: true, ownQueued: false })
+})
+
+test('prompt POST answers before its start: markOwn while queued still gives own: true', () => {
+  const t = new TurnTracker()
+  const facts = run(t, [enqueued('ses_1', 'inb_1', 'x')])
+  t.markOwn('inb_1')
+  facts.push(...run(t, [started('ses_1'), succeeded('ses_1')]))
+  assert.deepEqual(facts[1], { kind: 'started', sessionId: 'ses_1' })
+  assert.deepEqual(facts[2], { kind: 'ended', sessionId: 'ses_1', text: null, own: true, ownQueued: false })
+})
+
 test('session.deleted gives gone and drops that session queue', () => {
   const t = new TurnTracker()
   t.markOwn('own_1')
