@@ -21,7 +21,9 @@ import { errMsg } from '../log.ts'
 import { recordMsg, logRouteDecision, say } from '../send.ts'
 import { inboundTarget } from '../topics.ts'
 import { newRouteId, type Answer, type Prepared, type RoutePending } from '../shared.ts'
-import { releaseQueueBackend, spawnFor, startingProfile, startingText } from '../spawn.ts'
+import { autoStartProfile, releaseQueueBackend, spawnFor, startingProfile, startingText } from '../spawn.ts'
+
+export { autoStartProfile }
 import { tmuxNameFor } from '../../adapters/tmux.ts'
 import {
   FORWARD_PREFIX, askOrder, folderLabels, folderPageRows, idleRows, launchRows, pickerRows, profileRows, resolveProject, routeRows, sendRows, startRows, availableProfiles, type LaunchProfile,
@@ -270,12 +272,6 @@ async function startRouted(router: Router, dir: string, m: Inbound, prepared: Pr
   }
 }
 
-// The profile of the bot's own starts: the default profile (config defaultProfile, else defaultAgent), or claude when this
-// router does not run its engine.
-export function autoStartProfile(router: Router): string {
-  const p = router.profiles.profiles.get(router.profiles.defaultName)
-  return p && router.hasAgent(p.engine) ? p.name : 'claude'
-}
 
 // The "wrong one?" button under a start or a delivery confirmation.
 function wrongOneRows(id: string): Rows {

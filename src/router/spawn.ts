@@ -41,6 +41,13 @@ export function effectiveModel(router: Router): { model: string | null; source: 
   return { model: null, source: 'default' }
 }
 
+// The profile of the bot's own starts: the default profile (config defaultProfile, else defaultAgent), or claude when this
+// router does not run its engine. Every start with no named profile uses it (spawnFor, auto-start, topic starts, buttons).
+export function autoStartProfile(router: Router): string {
+  const p = router.profiles.profiles.get(router.profiles.defaultName)
+  return p && router.hasAgent(p.engine) ? p.name : 'claude'
+}
+
 // The profile a start runs with: a Claude start takes the store's `/model` setting over the profile's model.
 export function startingProfile(router: Router, profile: ResolvedProfile): ResolvedProfile {
   if (profile.engine !== 'claude') return profile
@@ -127,7 +134,7 @@ export async function spawnFor(
     await say(router, `Not starting ${project}: ${router.maxSpawnedSessions} router-started sessions are already running.`, m.messageId, inboundTarget(router, m))
     return null
   }
-  const profileName = start.profile ?? router.profiles.defaultName
+  const profileName = start.profile ?? autoStartProfile(router)
   const profile = router.profiles.profiles.get(profileName)
   if (!profile) {
     await say(router, `No profile named ${profileName}.`, m.messageId, inboundTarget(router, m))

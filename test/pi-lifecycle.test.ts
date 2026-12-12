@@ -271,6 +271,19 @@ test('a pi session re-registered after a router restart closes by its tmux name,
   assert.equal(h.pi.specs.length, 1, 'no resume')
 })
 
+// The default profile is pi, but this router does not run pi: a start with no named profile is claude, as an auto-start is.
+test('a /to start with no named profile uses the same profile as an auto-start, not the raw default', async () => {
+  const profiles = resolveProfiles({ defaultAgent: 'claude', defaultProfile: 'pi', profiles: { pi: profileBlock(false) } })
+  const h = harness({ profiles })
+  await h.router.start()
+  h.agent.trusted.add(STOLIK)
+  h.platform.dirs.add(STOLIK)
+  await h.chat.inbound(textFrom('/to stolik hello'))
+  await flush()
+  assert.equal(h.chat.texts().some((t) => t.includes('not available yet')), false, `got: ${JSON.stringify(h.chat.texts())}`)
+  assert.equal(h.agent.startedSessions.length, 1, 'claude started')
+})
+
 test('/resume lists pi and Claude transcripts together, and a pi row resumes the pi backend', async () => {
   const pi = new PiLifeAgent()
   const h = harness({ piAgent: pi, profiles: PROFILES })
