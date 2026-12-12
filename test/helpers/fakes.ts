@@ -810,6 +810,8 @@ export function harness(opts: {
   idleCloseMinutes?: number; maxSpawnedSessions?: number; home?: string
   // A second agent backend, registered as the 'opencode' kind (the Claude backend is always FakeAgent `agent`).
   opencodeAgent?: FakeAgent
+  // The opencode desk backend, registered as the 'opencode-desk' kind.
+  deskAgent?: FakeAgent
   // The Discord-shaped id profile (DISCORD_FAKE_CAPABILITIES, DISCORD_GUILD, DISCORD_OWNER).
   discord?: boolean
 } = {}): {
@@ -853,7 +855,7 @@ export function harness(opts: {
     quotaRefusal: opts.quotaRefusal,
     claudeModel: opts.claudeModel,
     defaultAgent: opts.defaultAgent,
-    agents: opts.opencodeAgent ? { opencode: opts.opencodeAgent } : undefined,
+    agents: opts.opencodeAgent || opts.deskAgent ? { ...(opts.opencodeAgent ? { opencode: opts.opencodeAgent } : {}), ...(opts.deskAgent ? { 'opencode-desk': opts.deskAgent } : {}) } : undefined,
   })
   return { router, chat, store, platform, agent, clock, audit, logger }
 }
