@@ -18,6 +18,7 @@ import { answerAskText } from './ask.ts'
 import { resolvePermission } from './callbacks.ts'
 import { runPrefix } from './prefix.ts'
 import { sendResumeList } from './resume.ts'
+import { sendOcList } from './oc-list.ts'
 import { sendAddonMenu } from './addons.ts'
 import { sendUsage } from './usage.ts'
 import { quotaBlock, routeByContent } from './route.ts'
@@ -158,6 +159,7 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
       const closeArg = parseCloseArg(m.text)
       if (closeArg !== null) return closeInTopic(router, m, topicThread, closeArg)
       if (isResumeCommand(m.text)) return resumeInTopic(router, m, topicThread)
+      if (isOcCommand(m.text)) return ocInTopic(router, m, topicThread)
     }
     if (m.kind === 'text' && m.text.trim() !== '' && !isCommandText(m.text)) {
       // Group mode: a plain General message is not an answer to a pending ask; only a reply to the ask or a message in
@@ -321,6 +323,8 @@ export async function runCommand(router: Router, cmd: string, m: Inbound, now: n
       return say(router, LOCK_TEXT, m.messageId)
     case 'resume':
       return sendResumeList(router, m.messageId)
+    case 'oc':
+      return sendOcList(router, m.messageId)
     case 'addons':
       return sendAddonMenu(router, m.messageId)
     case 'usage':
@@ -344,6 +348,18 @@ async function resumeInTopic(router: Router, m: Inbound, threadId: ThreadId): Pr
   const rec = topicForThread(router, threadId)
   if (!rec || rec.cwd === null) return say(router, NO_FOLDER_TOPIC_TEXT, m.messageId, inboundTarget(router, m))
   return sendResumeList(router, m.messageId, { cwd: rec.cwd, to: inboundTarget(router, m) })
+}
+
+// `/oc` (also `/oc@bot`) in a folder topic: the desk sessions of that folder, with the picker sent into the topic.
+function isOcCommand(text: string): boolean {
+  const c = parseCommandWord(text)
+  return c !== null && c.word.toLowerCase() === 'oc'
+}
+
+async function ocInTopic(router: Router, m: Inbound, threadId: ThreadId): Promise<void> {
+  const rec = topicForThread(router, threadId)
+  if (!rec || rec.cwd === null) return say(router, NO_FOLDER_TOPIC_TEXT, m.messageId, inboundTarget(router, m))
+  return sendOcList(router, m.messageId, { cwd: rec.cwd, to: inboundTarget(router, m) })
 }
 
 // `/close [name]` in a folder topic: the arg is the name of a live session of that folder. Null for any other text.

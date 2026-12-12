@@ -5,7 +5,7 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { INBOX_DIR, NOTES_DIR, REPO_DIR, SOCKET_PATH, STATE_DIR, chatLogRoot, currentTgConfig, gpuEnv, pinned, tgConfigDir, type Config } from './config.ts'
-import { Router } from './router/core.ts'
+import { Router, type DeskPort } from './router/core.ts'
 import { ROUTER_COMMANDS } from './router/state.ts'
 import { attachDesk, onAgentEvent } from './router/handlers/agent-events.ts'
 import { makeAutoAttach, restoreDesk } from './router/desk-attach.ts'
@@ -16,7 +16,7 @@ import { DbAddonSettings } from './addons-host/settings.ts'
 import { ClaudeCodeBackend } from './adapters/agent/claude-code.ts'
 import { OpencodeBackend, resolveOpencodeBin } from './adapters/agent/opencode.ts'
 import { OpencodeServiceBackend } from './adapters/agent/opencode-service.ts'
-import { getSession, resolveService } from './adapters/agent/opencode-service-client.ts'
+import { getSession, lastAssistantText, listSessions, resolveService } from './adapters/agent/opencode-service-client.ts'
 import { FilesChatLog, readChatDays } from './adapters/files.ts'
 import { SqliteStore } from './adapters/store-sqlite.ts'
 import { Stt } from './adapters/stt.ts'
@@ -250,6 +250,28 @@ export async function buildRouter(cfg: Config): Promise<Router> {
           attach: (info) => attachDesk(router, desk, info),
         })
       : null
+  // The desk port for /oc and /close. The endpoint is read here, so the router code never sees the service password.
+  const deskPort: DeskPort | undefined = desk
+    ? {
+        list: async (limit) => {
+          const ep = await deskEndpoint()
+          return ep ? listSessions(ep, fetch, limit) : null
+        },
+        lastText: async (id) => {
+          const ep = await deskEndpoint()
+          return ep ? lastAssistantText(ep, fetch, id) : null
+        },
+        attach: async (info) => {
+          autoAttach?.allow(info.id)
+          await attachDesk(router, desk, info)
+        },
+        detach: (key) => {
+          const a = desk.attached().find((x) => x.key === key)
+          desk.detach(key)
+          if (a) autoAttach?.refuse(a.id)
+        },
+      }
+    : undefined
   const router: Router = new Router({
     // Before pairing nobody matches '' (see brain/approvals.ts isOwnerUser).
     ownerId: ownerUserId === null ? ('' as UserId) : dcCfg ? dcUser(ownerUserId) : tgUserOf(ownerUserId),
@@ -266,6 +288,7 @@ export async function buildRouter(cfg: Config): Promise<Router> {
     agent: new ClaudeCodeBackend(home),
     // The desk's sessions come back once the router is up.
     afterStart: desk ? () => restoreDesk(router, desk) : undefined,
+    desk: deskPort,
     agents: { opencode, ...(desk ? { 'opencode-desk': desk } : {}) },
     ml: new Stt(),
     clock: systemClock,

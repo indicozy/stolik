@@ -36,28 +36,32 @@ export function allowedFolder(s: Pick<OcSessionInfo, 'dir' | 'parentID'>, deps: 
   return null
 }
 
-// The handler for a session id the desk did not attach (the backend's onUnattached). A session already looked at and
-// refused is skipped without a request; a session in flight is not looked up twice.
-export function makeAutoAttach(deps: DeskAttachDeps): (id: string) => Promise<void> {
+// The auto-attach handler: called for a session id the desk did not attach (the backend's onUnattached). `refuse` puts an
+// id in the rejected set (a session the user detached); `allow` takes it out (a session the user attached again).
+export type AutoAttach = ((id: string) => Promise<void>) & { refuse(id: string): void; allow(id: string): void }
+
+// A session already looked at and refused is skipped without a request; a session in flight is not looked up twice.
+export function makeAutoAttach(deps: DeskAttachDeps): AutoAttach {
   const rejected = new Set<string>()
   const busy = new Set<string>()
-  return async (id) => {
+  const refuse = (id: string) => {
+    rejected.add(id)
+    if (rejected.size > REJECTED_CAP) rejected.delete(rejected.values().next().value as string)
+  }
+  const run = async (id: string): Promise<void> => {
     if (rejected.has(id) || busy.has(id)) return
     busy.add(id)
     try {
       const s = await deps.fetchSession(id)
       if (s === null) return
       const real = allowedFolder(s, deps)
-      if (real === null) {
-        rejected.add(id)
-        if (rejected.size > REJECTED_CAP) rejected.delete(rejected.values().next().value as string)
-        return
-      }
+      if (real === null) return refuse(id)
       await deps.attach({ id: s.id, dir: real, title: s.title })
     } finally {
       busy.delete(id)
     }
   }
+  return Object.assign(run, { refuse, allow: (id: string) => void rejected.delete(id) })
 }
 
 // At start, the sessions attached before the restart get their registry entry and topic back.

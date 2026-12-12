@@ -2,6 +2,7 @@
 import { randomBytes } from 'node:crypto'
 import type { Inbound, SendTarget } from '../brain/chat-types.ts'
 import type { ResumeItem } from '../brain/resume.ts'
+import type { OcSessionInfo } from '../adapters/agent/opencode-service-client.ts'
 import type { AgentKind, SocketConn } from '../ports.ts'
 import type { CallKey } from '../brain/posttool.ts'
 import type { AskInput } from './ask.ts'
@@ -79,6 +80,9 @@ export type RecentPerm = {
 // The /resume buttons of one list: the items, by button index. Expires after RESUME_PENDING_TTL_MS.
 // `to` is where the picker was sent (a folder topic, or General when unset): the resume's messages go there too.
 export type PendingResume = { items: ResumeItem[]; createdAt: number; to?: SendTarget }
+
+// The /oc buttons of one list: the desk sessions, by button index. Same expiry and `to` as PendingResume.
+export type PendingOc = { items: OcSessionInfo[]; createdAt: number; to?: SendTarget }
 
 export type SpawnQueue = {
   project: string
