@@ -114,7 +114,7 @@ function tempDir(t: { after: (fn: () => void) => void }): string {
 
 // A backend on the fake service, with its events and undelivered reports collected.
 // The port comes from `port()` on every connect, so a test can point the reconnect at another service.
-function backendFor(t: { after: (fn: () => void) => void }, port: number | (() => number), stateDir: string) {
+function backendFor(t: { after: (fn: () => void) => void }, port: number | (() => number), stateDir: string, onUnattachedHook?: (id: string) => void) {
   const events: AgentEvent[] = []
   const errors: Array<{ key: unknown; reason: string }> = []
   const unattached: string[] = []
@@ -128,7 +128,10 @@ function backendFor(t: { after: (fn: () => void) => void }, port: number | (() =
       return { port: portOf(), password: PW }
     },
     onDeliveryError: (key, reason) => errors.push({ key, reason }),
-    onUnattached: (id) => unattached.push(id),
+    onUnattached: (id) => {
+      unattached.push(id)
+      onUnattachedHook?.(id)
+    },
     onNotice: (text) => notices.push(text),
     sleep: (_ms, signal) => new Promise((r) => setTimeout(r, signal.aborted ? 0 : 10)),
   })
@@ -320,3 +323,61 @@ test('a changed service version gives one notice', async (t) => {
   await waitFor(() => svc.streamUp())
   assert.deepEqual(notices, ['opencode API changed (version 2.3.0): desk sessions may not work'])
 })
+
+test('a detach, a turn while detached, then a re-attach: the reconnect emits no catch-up turn-ended', async (t) => {
+  const svc = await fakeService(t, { sessions: { ses_1: 100 } })
+  const { backend, events } = backendFor(t, svc.port, tempDir(t))
+  const key = backend.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
+  await backend.start(HANDLER)
+  await waitFor(() => backend.isConnected(key))
+  backend.detach(key)
+  // The desk turn ends while the session is detached (idle moves to 200), then the session is attached again.
+  svc.cfg.sessions = { ses_1: 200 }
+  backend.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
+  await new Promise((r) => setTimeout(r, 50))
+  const before = svc.seen.filter((s) => s.path === '/api/session/ses_1').length
+  svc.drop()
+  await waitFor(() => svc.seen.filter((s) => s.path === '/api/session/ses_1').length > before)
+  await waitFor(() => svc.streamUp())
+  await new Promise((r) => setTimeout(r, 100))
+  assert.deepEqual(events.filter((e) => e.type === 'turn-ended'), [])
+})
+
+test('a catch-up turn-ended and the buffered live end of the same turn give one turn-ended', async (t) => {
+  const svc = await fakeService(t, { sessions: { ses_1: 100 } })
+  const { backend, events } = backendFor(t, svc.port, tempDir(t))
+  const key = backend.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
+  await backend.start(HANDLER)
+  await waitFor(() => backend.isConnected(key))
+  // The turn ends while the stream is down: the catch-up emits it on the reconnect.
+  const before = svc.seen.filter((s) => s.path === '/api/session/ses_1').length
+  svc.cfg.sessions = { ses_1: 200 }
+  svc.drop()
+  await waitFor(() => svc.seen.filter((s) => s.path === '/api/session/ses_1').length > before)
+  await waitFor(() => svc.streamUp())
+  // The same end arrives again on the new stream, with no started for it since the connect.
+  svc.send([succeeded('ses_1')])
+  await new Promise((r) => setTimeout(r, 150))
+  assert.deepEqual(events.filter((e) => e.type === 'turn-ended'), [
+    { type: 'turn-ended', key, stopHookActive: false, lastMessage: null, fromChat: false, keepPending: false },
+  ])
+})
+
+test('a fact that throws is logged and skipped: the rest of its chunk and the stream go on', async (t) => {
+  const svc = await fakeService(t)
+  const { backend, events } = backendFor(t, svc.port, tempDir(t), () => {
+    throw new Error('handler broke')
+  })
+  const key = backend.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
+  await backend.start(HANDLER)
+  await waitFor(() => backend.isConnected(key))
+  // An unattached session's start throws in the handler; the attached session's start and end in the same chunk still come through.
+  svc.send([started('ses_other'), started('ses_1'), succeeded('ses_1')])
+  await waitFor(() => events.some((e) => e.type === 'turn-ended'))
+  assert.deepEqual(
+    events.map((e) => e.type),
+    ['user-prompted', 'turn-ended'],
+  )
+  assert.equal(svc.seen.filter((s) => s.path === '/api/event' || s.path.startsWith('/api/event?')).length, 1)
+})
+

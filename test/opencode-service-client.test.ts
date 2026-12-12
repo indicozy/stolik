@@ -5,7 +5,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { ocFetch, type OcEndpoint } from '../src/adapters/agent/opencode-http.ts'
-import { resolveService, listSessions, lastAssistantText } from '../src/adapters/agent/opencode-service-client.ts'
+import { resolveService, listSessions, lastAssistantText, getSession } from '../src/adapters/agent/opencode-service-client.ts'
 
 const PW = 'pw-dummy-t1'
 const HOME = '/home/test-user'
@@ -30,6 +30,7 @@ async function fakeService(t: { after: (fn: () => void) => void }, sessions: unk
     if (req.headers.authorization !== basic(PW)) return reply(401, { name: 'UnauthorizedError' })
     if (path.startsWith('/api/session?')) return reply(200, sessions)
     if (path.startsWith('/api/session/') && path.includes('/message?')) return reply(200, messages)
+    if (req.method === 'GET' && /^\/api\/session\/[^/?]+$/.test(path)) return reply(200, sessions)
     reply(404, { name: 'NotFound' })
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
@@ -125,6 +126,31 @@ test('listSessions also takes a bare array body', async (t) => {
   assert.equal(got.length, 1)
   assert.equal(got[0].id, 'ses_x')
   assert.equal(got[0].lastAt, 7)
+})
+
+// ---------- getSession ----------
+
+test('getSession reads the wrapped body { data: {...} } the live API sends', async (t) => {
+  const body = { data: { id: 'ses_w', title: 'Wrapped', location: { directory: '/work/w' }, time: { idle: 5 }, parentID: null } }
+  const fake = await fakeService(t, body, [])
+  const got = await getSession({ port: fake.port, password: PW }, fetch, 'ses_w')
+  assert.deepEqual(got, { id: 'ses_w', title: 'Wrapped', dir: '/work/w', lastAt: 5, parentID: null })
+  assert.equal(fake.seen[0].path, '/api/session/ses_w')
+})
+
+test('getSession also takes the bare session object', async (t) => {
+  const fake = await fakeService(t, { id: 'ses_b', location: { directory: '/b' }, time: { updated: 9 } }, [])
+  const got = await getSession({ port: fake.port, password: PW }, fetch, 'ses_b')
+  assert.equal(got?.id, 'ses_b')
+  assert.equal(got?.dir, '/b')
+  assert.equal(got?.lastAt, 9)
+})
+
+test('getSession gives null when the body has no non-empty string id', async (t) => {
+  const fake = await fakeService(t, { data: { title: 'No id', location: { directory: '/n' } } }, [])
+  assert.equal(await getSession({ port: fake.port, password: PW }, fetch, 'ses_n'), null)
+  const empty = await fakeService(t, { data: { id: '', location: { directory: '/n' } } }, [])
+  assert.equal(await getSession({ port: empty.port, password: PW }, fetch, 'ses_n'), null)
 })
 
 // ---------- lastAssistantText ----------

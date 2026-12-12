@@ -65,6 +65,9 @@ export class OpencodeServiceBackend implements AgentBackend {
   private attachedMap: Map<SessionKey, Attached>
   // When each attached session last ended (ms), for the catch-up after a reconnect.
   private lastEndAt = new Map<SessionKey, number>()
+  // Per stream (reset at each connect): sessions the catch-up emitted an end for, and sessions with a started fact.
+  private catchUpEnded = new Set<SessionKey>()
+  private startedSince = new Set<SessionKey>()
   // The service version last seen, and the versions already noticed.
   private version: string | null = null
   private noticed = new Set<string>()
@@ -116,11 +119,15 @@ export class OpencodeServiceBackend implements AgentBackend {
   }
 
   detach(key: SessionKey): void {
-    if (!this.attachedMap.has(key)) return
+    const a = this.attachedMap.get(key)
+    if (!a) return
     const next = new Map(this.attachedMap)
     next.delete(key)
     this.save(next)
     this.attachedMap = next
+    // A later attach re-baselines from the idle time then.
+    this.lastEndAt.delete(key)
+    this.tracker.forget(a.id)
   }
 
   // The attached sessions, with their keys.
@@ -175,7 +182,9 @@ export class OpencodeServiceBackend implements AgentBackend {
           if (res.ok && res.body) {
             this.ep = ep
             wait = RETRY_MIN_MS
-            // The catch-up runs before the stream is read, so a turn that ended while it was down is not also read live.
+            // The catch-up runs before the stream is read. The server may still replay that same end live: handleFact drops it.
+            this.catchUpEnded.clear()
+            this.startedSince.clear()
             await this.catchUp(ep, signal)
             await this.read(res.body, ep, signal)
           } else {
@@ -208,7 +217,14 @@ export class OpencodeServiceBackend implements AgentBackend {
       for (const e of parsed.events) {
         const sid = typeof e.data.sessionID === 'string' ? e.data.sessionID : ''
         if (sid && END_TYPES.has(e.type) && this.attachedMap.has(serviceKey(sid))) this.lastEndAt.set(serviceKey(sid), Date.now())
-        for (const fact of this.tracker.feed(e)) await this.handleFact(fact, ep)
+        for (const fact of this.tracker.feed(e)) {
+          // One bad fact is logged and skipped; the rest of the chunk and the stream go on.
+          try {
+            await this.handleFact(fact, ep)
+          } catch (err) {
+            if (!signal.aborted) warn(`opencode service fact: ${redact(errMsg(err), ep.password)}`, 'opencode-service')
+          }
+        }
       }
     }
   }
@@ -248,6 +264,7 @@ export class OpencodeServiceBackend implements AgentBackend {
     if (running === null) return
     if (!running.has(a.id)) {
       const lastMessage = await lastAssistantText(ep, this.fetchImpl, a.id)
+      this.catchUpEnded.add(a.key)
       this.send({
         type: 'turn-ended',
         key: a.key,
@@ -331,9 +348,12 @@ export class OpencodeServiceBackend implements AgentBackend {
     }
     switch (fact.kind) {
       case 'started':
+        this.startedSince.add(key)
         this.send({ type: 'user-prompted', key })
         return
       case 'ended': {
+        // The copy of an end the catch-up already emitted, with no start for it since the connect.
+        if (this.catchUpEnded.delete(key) && !this.startedSince.has(key)) return
         const lastMessage = fact.text ?? (await lastAssistantText(ep, this.fetchImpl, fact.sessionId))
         this.send({ type: 'turn-ended', key, stopHookActive: false, lastMessage, fromChat: fact.own, keepPending: fact.ownQueued })
         return

@@ -124,7 +124,9 @@ export class TurnTracker {
       case 'session.inbox.delivered': {
         const id = str(d.inboxID)
         this.pending.get(sid)?.delete(id)
-        if (this.ownIds.has(id)) this.state(sid).own = true
+        const s = this.state(sid)
+        s.consumed.add(id)
+        if (this.ownIds.has(id)) s.own = true
         return []
       }
       case 'session.inbox.cancelled': {
@@ -137,7 +139,7 @@ export class TurnTracker {
         // Queue delivery starts with everything waiting, so all of this session's pending ids are consumed here.
         const waiting = this.pending.get(sid) ?? new Set<string>()
         for (const id of waiting) if (this.ownIds.has(id)) s.own = true
-        s.consumed = new Set(waiting)
+        for (const id of waiting) s.consumed.add(id)
         this.pending.delete(sid)
         return [{ kind: 'started', sessionId: sid }]
       }
@@ -178,6 +180,12 @@ export class TurnTracker {
       default:
         return []
     }
+  }
+
+  // Drops a session's turn and queue state, e.g. when it is detached.
+  forget(sid: string): void {
+    this.sessions.delete(sid)
+    this.pending.delete(sid)
   }
 
   // True when a prompt from this desk is still queued for the session.

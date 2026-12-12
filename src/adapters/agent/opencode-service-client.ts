@@ -56,7 +56,10 @@ export async function getSession(ep: OcEndpoint, fetchImpl: typeof fetch, id: st
   try {
     const res = await ocFetch(ep, 'GET', `/api/session/${encodeURIComponent(id)}`, undefined, fetchImpl)
     if (res.status !== 200 || !res.body || typeof res.body !== 'object') return null
-    return toInfo(res.body)
+    // The live API wraps one session as { data: {...} }.
+    const raw: any = (res.body as any).data ?? res.body
+    if (typeof raw.id !== 'string' || raw.id === '') return null
+    return toInfo(raw)
   } catch {
     return null
   }

@@ -248,6 +248,7 @@ export async function buildRouter(cfg: Config): Promise<Router> {
             return ep ? getSession(ep, fetch, id) : null
           },
           attach: (info) => attachDesk(router, desk, info),
+          refusedFile: join(STATE_DIR, 'opencode-refused.json'),
         })
       : null
   // The desk port for /oc and /close. The endpoint is read here, so the router code never sees the service password.

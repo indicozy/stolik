@@ -1,3 +1,52 @@
+// An auto-attach over a refused-list file: the lookups are recorded, and a trusted session attaches with no desk.
+function persistRig(h: Awaited<ReturnType<typeof setup>>['h'], file: string, sessions: Record<string, OcSessionInfo>) {
+  const calls: string[] = []
+  const auto = makeAutoAttach({
+    home: HOME,
+    folders: [],
+    realpath: (p) => p,
+    isTrusted: (real) => h.agent.isTrusted(real),
+    fetchSession: async (id) => {
+      calls.push(id)
+      return sessions[id] ?? null
+    },
+    attach: async () => {},
+    refusedFile: file,
+  })
+  return { auto, calls }
+}
+
+test('refuse survives a new instance: an owner detach is not attached again until a tap allows it', async (t) => {
+  const { h } = await setup()
+  h.agent.trusted.add(PROJ)
+  const dir = mkdtempSync(join(tmpdir(), 'oc-refused-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'opencode-refused.json')
+  const sessions = { s20: sess('s20', PROJ) }
+  persistRig(h, file, sessions).auto.refuse('s20')
+  assert.equal((statSync(file).mode & 0o777).toString(8), '600')
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), ['s20'])
+  const restarted = persistRig(h, file, sessions)
+  await restarted.auto('s20')
+  assert.deepEqual(restarted.calls, [])
+  restarted.auto.allow('s20')
+  await restarted.auto('s20')
+  assert.deepEqual(restarted.calls, ['s20'])
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), [])
+})
+
+test('a folder rejection is not persisted: after a restart the session is looked up again', async (t) => {
+  const { h } = await setup()
+  const dir = mkdtempSync(join(tmpdir(), 'oc-refused-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'opencode-refused.json')
+  const sessions = { s21: sess('s21', `${HOME}/other`) }
+  await persistRig(h, file, sessions).auto('s21')
+  const restarted = persistRig(h, file, sessions)
+  await restarted.auto('s21')
+  assert.deepEqual(restarted.calls, ['s21'])
+})
+
 // Opencode desk sessions in the router (T5a): backend events end turns like the Stop hook, a desk session gets its
 // folder topic, and a topic message reaches the backend. Fake ports and a stub backend, group mode.
 import './helpers/isolate.ts'
@@ -6,6 +55,9 @@ import assert from 'node:assert/strict'
 import { tgChat, tgThread } from '../src/adapters/chat/tg-ids.ts'
 import { attachDesk, onAgentEvent, type DeskInfo } from '../src/router/handlers/agent-events.ts'
 import { makeAutoAttach, restoreDesk, REJECTED_CAP } from '../src/router/desk-attach.ts'
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { OcSessionInfo } from '../src/adapters/agent/opencode-service-client.ts'
 import type { SessionKey } from '../src/brain/sessions.ts'
 import { FakeAgent, FakeConn, HOME, flush, harness, textFrom } from './helpers/fakes.ts'

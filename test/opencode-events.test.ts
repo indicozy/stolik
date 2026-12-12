@@ -166,6 +166,14 @@ test('prompt POST answers after its start: markOwn during the turn still gives o
   assert.deepEqual(facts[2], { kind: 'ended', sessionId: 'ses_1', text: 'ok.', own: true, ownQueued: false })
 })
 
+test('a prompt delivered during the turn, whose POST answers late: markOwn backfills own: true', () => {
+  const t = new TurnTracker()
+  const facts = run(t, [started('ses_1'), delivered('ses_1', 'inb_9')])
+  t.markOwn('inb_9')
+  facts.push(...run(t, [succeeded('ses_1')]))
+  assert.deepEqual(facts[1], { kind: 'ended', sessionId: 'ses_1', text: null, own: true, ownQueued: false })
+})
+
 test('prompt POST answers before its start: markOwn while queued still gives own: true', () => {
   const t = new TurnTracker()
   const facts = run(t, [enqueued('ses_1', 'inb_1', 'x')])
