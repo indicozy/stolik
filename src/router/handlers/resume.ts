@@ -6,7 +6,7 @@ import { MINUTE } from '../../brain/common.ts'
 import { errMsg } from '../log.ts'
 import { logOutgoing, say } from '../send.ts'
 import { newRouteId } from '../shared.ts'
-import { resumeEnded } from '../spawn.ts'
+import { releaseSessionBackend, resumeEnded } from '../spawn.ts'
 import { sendTarget } from '../topics.ts'
 import type { Session } from '../state.ts'
 import { openTopicOfDir } from '../../brain/topics.ts'
@@ -94,6 +94,8 @@ export function notifyCrash(router: Router, s: Session): void {
   const crash = router.agentOf('pi').crashed?.(s.key) ?? null
   if (!crash) return
   crashNotified.add(s)
+  // The host is gone: its backend slot is given back now, not at the next sweep, so a resume is admitted at a full cap.
+  releaseSessionBackend(router, s)
   const now = router.clock.now()
   // The session's folder topic, where its notice and any resume answer go (General when it has none).
   const to = sendTarget(router, 'ask', s)

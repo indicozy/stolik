@@ -12,6 +12,7 @@ import { FakeConn, FakeAgent, flush, harness, OWNER, textFrom } from './helpers/
 import type { CrashedSession, StartSpec } from '../src/ports.ts'
 import { SPAWN_FLUSH_DELAY_MS, type SessionKey } from '../src/router/state.ts'
 import { tgMsg } from '../src/adapters/chat/tg-ids.ts'
+import type { Backends } from '../src/router/backends.ts'
 
 const STOLIK = '/home/u/stolik'
 const PI_PID = 7373
@@ -97,6 +98,35 @@ class PiLifeAgent extends FakeAgent {
   }
 }
 
+// A backend pool of one slot per key (a pi profile with a backend): acquire refuses at the cap, release gives a key back.
+class CapBackends {
+  readonly holds = new Map<string, string>()
+  private readonly max: number
+  constructor(max: number) {
+    this.max = max
+  }
+  async acquire(name: string, key: string): Promise<{ ok: boolean; reason?: string }> {
+    if (this.holds.size >= this.max) return { ok: false, reason: `${name} is full (${this.max} sessions)` }
+    this.holds.set(key, name)
+    return { ok: true }
+  }
+  release(_name: string, key: string): void {
+    this.holds.delete(key)
+  }
+  releaseKey(key: string): void {
+    this.holds.delete(key)
+  }
+  claimRestored(): null {
+    return null
+  }
+  status(name: string) {
+    return { up: true, sessions: this.holds.size, startedByStolik: false, stopping: false, graceEndsAt: null, name }
+  }
+  asBackends(): Backends {
+    return this as unknown as Backends
+  }
+}
+
 // Steps the clock in steps of at most five minutes, letting each sweep and message run.
 async function run(h: { clock: { advance: (ms: number) => void } }, minutes: number): Promise<void> {
   for (let left = minutes; left > 0; left -= 5) {
@@ -109,10 +139,10 @@ const interrupted = (h: { chat: { sent: Array<{ text: string }> } }) =>
   h.chat.sent.filter((m) => m.text.startsWith('pi run in '))
 
 // A pi session started from chat in STOLIK and registered by its host (the spawn token echoed back).
-async function piStarted(profiles = PROFILES, opts: { readOnly?: boolean } = {}) {
+async function piStarted(profiles = PROFILES, opts: { readOnly?: boolean; backends?: CapBackends } = {}) {
   const pi = new PiLifeAgent()
   pi.readOnlyNext = opts.readOnly ?? false
-  const h = harness({ piAgent: pi, profiles })
+  const h = harness({ piAgent: pi, profiles, backends: opts.backends?.asBackends() })
   await h.router.start()
   h.agent.trusted.add(STOLIK)
   h.platform.dirs.add(STOLIK)
@@ -183,6 +213,23 @@ test('a profile with autoResume resumes a crashed pi run at once, with no notice
   await hostDies(h)
   await run(h, 1)
   assert.equal(interrupted(h).length, 0, 'no notice')
+  assert.equal(h.pi.specs.length, 2, 'the run restarted')
+  assert.equal(h.pi.specs[1].resumeId, h.stateId)
+})
+
+test('a crashed pi run gives back its backend slot, so autoResume is admitted at a full cap', async () => {
+  const profiles = resolveProfiles({
+    defaultAgent: 'claude',
+    backends: { gpu: { start: null, stop: null, health: null, launchPrefix: [], desk: 'allow', maxSessions: 1, graceMinutes: 5, startTimeoutSec: 60 } },
+    profiles: { pi: { engine: 'pi', model: 'qwen', backend: 'gpu', pi: { baseUrl: 'http://127.0.0.1:9/v1', contextWindow: 32768, maxTokens: 4096, apiKeyEnv: null, autoResume: true } } },
+  })
+  const backends = new CapBackends(1)
+  const h = await piStarted(profiles, { backends })
+  assert.equal(backends.holds.size, 1, 'the first start holds the only slot')
+  h.platform.files.set(h.statePath, { isFile: true, size: 1 })
+  await hostDies(h)
+  await run(h, 1)
+  assert.equal(h.chat.sent.filter((x) => x.text.includes('is full')).length, 0, 'the resume is not refused at the cap')
   assert.equal(h.pi.specs.length, 2, 'the run restarted')
   assert.equal(h.pi.specs[1].resumeId, h.stateId)
 })
