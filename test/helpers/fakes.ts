@@ -8,12 +8,15 @@ import { ChatError, type ChatErrorKind, type ButtonPress, type Capabilities, typ
 import type { StartupOutcome } from '../../src/adapters/tmux.ts'
 import type { IdleAlert, IdleState } from '../../src/brain/away.ts'
 import type { Rows, SessionKey } from '../../src/router/state.ts'
-import type { AgentBackend, Audit, Clock, LedgerRecord, Logger, MlPort, PlatformPort, ResourceMode, SocketConn, SocketHandler, StorePort } from '../../src/ports.ts'
+import type { AgentBackend, Audit, Clock, LedgerRecord, Logger, MlPort, PlatformPort, ResourceMode, SocketConn, SocketHandler, StartSpec, StorePort } from '../../src/ports.ts'
+import { claudeArgs } from '../../src/adapters/agent/claude-code.ts'
 import type { ChatPort } from '../../src/brain/chat-types.ts'
 import { tgGroupLink, tgMsg, tgNum, tgThread } from '../../src/adapters/chat/tg-ids.ts'
 import type { ChatId, ThreadId } from '../../src/brain/chat-types.ts'
 import { Router, type DeskPort } from '../../src/router/core.ts'
 import type { E2e } from '../../src/router/e2e.ts'
+import type { ResolvedProfiles } from '../../src/brain/profiles.ts'
+import type { Backends } from '../../src/router/backends.ts'
 import type { AddonsPort, ChatLogPort } from '../../src/ports.ts'
 
 export const OWNER = 'tg:111'
@@ -673,10 +676,12 @@ export class FakeAgent implements AgentBackend {
     conn.end()
   }
 
-  async startSession(project: string, dir: string, extra: readonly string[] = [], spawnToken?: string): Promise<string> {
-    this.startedSessions.push({ project, dir, extra })
-    if (spawnToken !== undefined) this.spawnTokens.push(spawnToken)
-    return `tg-${project}`
+  async startSession(spec: StartSpec): Promise<string> {
+    // The argv the engine would get: Claude's flags, or opencode's plan agent (the fake stands in for either backend).
+    const extra = spec.profile.engine === 'opencode' ? (spec.readOnly ? ['--agent', 'plan'] : []) : claudeArgs(spec)
+    this.startedSessions.push({ project: spec.project, dir: spec.dir, extra })
+    this.spawnTokens.push(spec.spawnToken)
+    return `tg-${spec.project}`
   }
 
   // Stopped (killed) tmux sessions, in order. `panes` maps a session name to its pane pid (default null).
@@ -807,9 +812,15 @@ export function harness(opts: {
   groupId?: ChatId | null; ownerUserId?: string; chatLog?: ChatLogPort; addons?: AddonsPort; e2e?: E2e
   startWhenNoSession?: boolean; quotaRefusal?: () => Promise<string | null>; claudeModel?: string | null
   defaultAgent?: 'claude' | 'opencode'
+  // The profiles a start can run (RouterDeps.profiles); absent: the built-in claude and opencode profiles.
+  profiles?: ResolvedProfiles
+  // The backend registry (RouterDeps.backends). Absent: a profile with a backend is refused as not available here.
+  backends?: Backends
   idleCloseMinutes?: number; maxSpawnedSessions?: number; home?: string
   // A second agent backend, registered as the 'opencode' kind (the Claude backend is always FakeAgent `agent`).
   opencodeAgent?: FakeAgent
+  // A third agent backend, registered as the 'pi' kind (the same way as opencodeAgent).
+  piAgent?: FakeAgent
   // The opencode desk backend, registered as the 'opencode-desk' kind.
   deskAgent?: FakeAgent
   // The Discord-shaped id profile (DISCORD_FAKE_CAPABILITIES, DISCORD_GUILD, DISCORD_OWNER).
@@ -857,8 +868,10 @@ export function harness(opts: {
     quotaRefusal: opts.quotaRefusal,
     claudeModel: opts.claudeModel,
     defaultAgent: opts.defaultAgent,
+    profiles: opts.profiles,
+    backends: opts.backends,
     desk: opts.desk,
-    agents: opts.opencodeAgent || opts.deskAgent ? { ...(opts.opencodeAgent ? { opencode: opts.opencodeAgent } : {}), ...(opts.deskAgent ? { 'opencode-desk': opts.deskAgent } : {}) } : undefined,
+    agents: { ...(opts.opencodeAgent ? { opencode: opts.opencodeAgent } : {}), ...(opts.piAgent ? { pi: opts.piAgent } : {}), ...(opts.deskAgent ? { 'opencode-desk': opts.deskAgent } : {}) },
   })
   return { router, chat, store, platform, agent, clock, audit, logger }
 }

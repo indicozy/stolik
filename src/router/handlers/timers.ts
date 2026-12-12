@@ -7,6 +7,8 @@ import { legacyMsgId, storedId } from '../../adapters/legacy-ids.ts'
 import type { MessageId } from '../../brain/chat-types.ts'
 import { announceTerminated, inTopic, sendTarget } from '../topics.ts'
 import type { Session } from '../state.ts'
+import { releaseSessionBackend } from '../spawn.ts'
+import { notifyCrash } from './resume.ts'
 import { expireRoute } from './route.ts'
 import { errMsg } from '../log.ts'
 import { ASK_BACK_TEXT, lastMessageId, type PendingPerm, type PendingAsk } from '../shared.ts'
@@ -113,6 +115,7 @@ export function sweep(router: Router): void {
     // The backend is read before the session leaves the registry (agentFor falls back to Claude for a missing key).
     const backend = router.agentFor(s.key)
     if (s.pid === null || backend.isInteractive(s.pid)) continue
+    releaseSessionBackend(router, s)
     router.registry.remove(s.key)
     backend.dropSession(s.key)
     for (const [conn, owner] of router.connSession) if (owner === s) router.connSession.delete(conn)
@@ -123,10 +126,15 @@ export function sweep(router: Router): void {
     const now = router.platform.processStart(pid)
     return start === '' || now === null || now === start
   }
-  for (const s of router.registry.sweep(now, alive)) announceTerminated(router, s)
+  for (const s of router.registry.sweep(now, alive)) {
+    releaseSessionBackend(router, s)
+    announceTerminated(router, s)
+    notifyCrash(router, s)
+  }
   // After the registry sweep, so a session that just died is not warned or closed.
   sweepIdle(router, now)
   void checkIdleSource(router)
+  void checkDeskFlip(router, now)
   const live = router.registry.list()
   for (const [id, p] of router.pending) {
     if (permissionExpired(p, now) || !live.includes(p.session)) {
@@ -176,6 +184,32 @@ export async function checkIdleSource(router: Router): Promise<void> {
     logOutgoing(router, { kind: 'notice', text, tg_message_id: id })
   } catch (e) {
     router.logger.log(`idle alert failed: ${errMsg(e)}`)
+  }
+}
+
+// Reads the resource mode at most once a minute. On a change from away to desk while stolik still runs a backend on
+// the GPU, posts one warning in General; it is not repeated until the mode goes back to away.
+export async function checkDeskFlip(router: Router, now: number): Promise<void> {
+  const pool = router.backendPool
+  if (pool === undefined || now - router.deskCheckAt < 60_000) return
+  router.deskCheckAt = now
+  let mode: 'desk' | 'away'
+  try {
+    mode = await router.platform.resourceMode()
+  } catch {
+    return
+  }
+  const was = router.lastDesk
+  router.lastDesk = mode
+  if (was !== 'away' || mode !== 'desk') return
+  const names = pool.stolikStarted()
+  if (names.length === 0) return
+  const text = `The PC is in desk mode and stolik's ${names.join(', ')} still run on the GPU. Send /backends stop ${names[0]} to stop it.`
+  try {
+    const id = await router.chat.sendText(text)
+    logOutgoing(router, { kind: 'notice', text, tg_message_id: id })
+  } catch (e) {
+    router.logger.log(`desk warning failed: ${errMsg(e)}`)
   }
 }
 

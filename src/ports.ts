@@ -14,12 +14,27 @@ import type { IdleAlert, IdleState } from './brain/away.ts'
 import type { UsageRecord } from './brain/usage.ts'
 import type { ChatId, MessageId, ThreadId } from './brain/chat-types.ts'
 import type { StartupOutcome } from './adapters/tmux.ts'
+import type { ResolvedProfile } from './brain/profiles.ts'
 
 // ---------- Agent backend ----------
 
 // The kind of agent a session runs: Claude Code, or opencode. Routing by kind is in the later opencode tasks.
 // 'opencode-desk' is a session a desk service reports (no process of ours, no socket); it never spawns.
-export type AgentKind = 'claude' | 'opencode' | 'opencode-desk'
+export type AgentKind = 'claude' | 'opencode' | 'pi' | 'opencode-desk'
+
+// A session that died without a stop: what a resume needs (profile by name, state id, state file path).
+export type CrashedSession = { project: string; dir: string; profile: string; stateId: string; path: string; readOnly: boolean }
+
+// What a start runs: the project and its folder, the resolved profile (engine, effective model, env), whether the session
+// is read-only (plan mode), the id of an earlier session to resume, and the token the session echoes when it registers.
+export type StartSpec = {
+  project: string
+  dir: string
+  profile: ResolvedProfile
+  readOnly: boolean
+  resumeId?: string
+  spawnToken: string
+}
 
 // A connection to a local client (channel server, hook, tg-notify, ctl). The framing and the socket stay in the
 // adapter; the brain only sends objects and ends the connection.
@@ -77,6 +92,15 @@ export interface AgentBackend {
   // Gives a session's spawn token to the backend that started it (optional: only a backend with router-started sessions
   // that register with a token needs it). Called right after attachSession when the register carries a token.
   bindToken?(key: SessionKey, spawnToken: string): void
+  // Gives a session's process pid (its register message carries it) to a backend that stops its sessions by pid (optional: pi).
+  notePid?(key: SessionKey, pid: number): void
+  // The tmux session a bound session runs in (optional: pi).
+  tmuxOf?(key: SessionKey): string | null
+  // The session's turn state, for idle close (optional: a backend without a turn feed omits it). `busy` is true while a turn
+  // runs; `lastActiveAt` is the epoch ms of the last event seen. Null when the state is not known yet.
+  activity?(sessionKey: SessionKey): { busy: boolean; lastActiveAt: number } | null
+  // Records a turn change a session's host reported (optional: pi). `at` is the epoch ms of the change.
+  noteTurn?(sessionKey: SessionKey, busy: boolean, at: number): void
   isConnected(key: SessionKey): boolean
   // Delivers an inbound user message to a connected session. Returns false when the session is not connected.
   sendToSession(key: SessionKey, content: string, meta: Record<string, string>): boolean
@@ -85,11 +109,11 @@ export interface AgentBackend {
   // Ends a PermissionRequest hook's pending ask on its connection. A decision answers it; no decision (null)
   // releases it to the terminal dialog.
   respondToAsk(conn: SocketConn, decision: AskDecision | null): void
-  // Starts a new session in `dir` (router-started, in tmux). Returns the tmux session name. `spawnToken` is handed to the
-  // session, which echoes it when it registers (see spawn.ts).
-  startSession(project: string, dir: string, extraArgs?: readonly string[], spawnToken?: string): Promise<string>
+  // Starts a new session in `spec.dir` (router-started, in tmux). Returns the tmux session name. `spec.spawnToken` is handed to
+  // the session, which echoes it when it registers (see spawn.ts).
+  startSession(spec: StartSpec): Promise<string>
   // The command line startSession runs, for forensics (optional: a backend that cannot show it omits it).
-  startCommand?(project: string, dir: string, extraArgs: readonly string[]): string[]
+  startCommand?(spec: StartSpec): string[]
   // Watches a starting session's startup dialog until it registers, its tmux session disappears, or `timeoutMs` passes.
   // `onMiss` is called once when the pane names the development channels but the dialog matcher does not see the dialog.
   watchStartup(name: string, timeoutMs: number, isRegistered: () => boolean, onMiss?: (pane: string[]) => void): Promise<StartupOutcome>
@@ -103,6 +127,10 @@ export interface AgentBackend {
   liveSessionIds(): Map<string, number>
   // Ended and live transcripts the backend can resume, newest first (raw, before the brain's pure list logic).
   listTranscripts(): Promise<TranscriptMeta[]>
+  // State ids (resume keys) of the sessions this backend runs now and that are not closing. Optional: only pi has them.
+  liveStateIds?(): Set<string>
+  // The session under a key when its process died without a stop (not closing), or null. Pure: it does not forget the session.
+  crashed?(key: SessionKey): CrashedSession | null
   // Whether the agent trusts a folder (so a session may start there without the trust dialog).
   isTrusted(realFolder: string): boolean
   // Folders the agent trusts, absolute paths.

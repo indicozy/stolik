@@ -6,35 +6,32 @@
 // New…, quick, read, web. Forwarded messages skip (1) to (3) and get the buttons. Config routerAutoStart "off" skips
 // (2) and (3). quick, read and web are handed to the modes addon through its prefix dispatch (addons.general); with no
 // addon they say which addon would answer it (or "not installed"). New… opens the folder picker. Also the prefix
-// "new <project>:" (startNewFromPrefix) and "oc <project>:" (startOpencodeFromPrefix). Every decision is audited as a
+// "new <project>:" (startNewFromPrefix) and a profile word such as "oc <project>:" (startProfileFromPrefix). Every decision is audited as a
 // `route` event.
 import { basename, join } from 'node:path'
 import type { ButtonPress, Inbound } from '../../brain/chat-types.ts'
 import type { MessageId } from '../../brain/chat-types.ts'
 import { autoStartAllowed, folderPage, lastActivity, orderFolders, plainTarget } from '../../brain/route.ts'
+import { hasUserProfiles, profileByWord } from '../../brain/profiles.ts'
+import { PROFILE_NAME_RE } from '../../config.ts'
 import { nameHit, quoteData } from '../../brain/route-match.ts'
-import type { AgentKind, RoutePayload } from '../../ports.ts'
+import type { RoutePayload } from '../../ports.ts'
 import { startableDirs, prepare, send, deliverable } from '../deliver.ts'
 import { errMsg } from '../log.ts'
 import { recordMsg, logRouteDecision, say } from '../send.ts'
 import { inboundTarget } from '../topics.ts'
 import { newRouteId, type Answer, type Prepared, type RoutePending } from '../shared.ts'
-import { effectiveModel, spawnFor, startingText } from '../spawn.ts'
+import { autoStartProfile, releaseQueueBackend, spawnFor, startingProfile, startingText } from '../spawn.ts'
+
+export { autoStartProfile }
 import { tmuxNameFor } from '../../adapters/tmux.ts'
 import {
-  FORWARD_PREFIX, askOrder, folderLabels, folderPageRows, idleRows, launchRows, pickerRows, resolveProject, routeRows, sendRows, startRows,
+  FORWARD_PREFIX, askOrder, folderLabels, folderPageRows, idleRows, launchRows, pickerRows, profileRows, resolveProject, routeRows, sendRows, startRows, availableProfiles, type LaunchProfile,
   type RouteCallback, type RouteMode, type Rows, type Session,
 } from '../state.ts'
 import type { Router } from '../core.ts'
+import { onCrashResume } from './resume.ts'
 
-// Args for a Read-only session: claude starts in plan mode, opencode with its plan agent.
-export const READ_ONLY_ARGS: readonly string[] = ['--permission-mode', 'plan']
-export const OPENCODE_READ_ONLY_ARGS: readonly string[] = ['--agent', 'plan']
-// The args of a start of the harness `agent`, Read-only or full.
-export function startArgs(agent: AgentKind, readOnly: boolean): readonly string[] {
-  if (!readOnly) return []
-  return agent === 'opencode' ? OPENCODE_READ_ONLY_ARGS : READ_ONLY_ARGS
-}
 export const OC_UNAVAILABLE_TEXT = 'opencode is not available here.'
 export const OC_USAGE = 'Usage: oc <name>: <text>. <name> is a trusted folder (see /list).'
 export const ASK_TEXT = 'Which one?'
@@ -135,14 +132,17 @@ async function routeByName(router: Router, live: Session[], alive: Session[], m:
 // Why an auto-start may not happen now: the quota gate first (a refusal, or an unknown quota, gives its reason), then the
 // one-per-5-minutes cap. Null when the auto-start may go ahead.
 async function autoStartBlock(router: Router): Promise<string | null> {
-  const quota = await quotaBlock(router)
+  const quota = await quotaBlock(router, autoStartProfile(router))
   if (quota !== null) return quota
   if (!autoStartAllowed(router.lastAutoStartAt, router.clock.now())) return 'one auto-start every 5 minutes'
   return null
 }
 
 // The quota gate alone (an explicit folder, such as a topic, has no 5-minute cap): the refusal reason, or null.
-export async function quotaBlock(router: Router): Promise<string | null> {
+// `profile` is the profile that will actually start (after any claude fallback), not necessarily the configured default.
+export async function quotaBlock(router: Router, profile: string): Promise<string | null> {
+  // The gate is for a start on the claude quota: a profile with quota none starts without it.
+  if (router.profiles.profiles.get(profile)?.quota !== 'claude') return null
   const refusal = await router.quotaRefusal({ retry: true }).catch(() => 'the quota is not known')
   if (refusal !== null) return refusal || 'the quota refused'
   return null
@@ -229,7 +229,7 @@ async function askStart(
   const id = newRouteId()
   const text = `Start ${await folderLabel(router, dir)}?${notice ? ` (not started by itself: ${notice})` : ''}`
   const messageId = await router.chat
-    .sendText(text, { replyTo: m.messageId, ...inboundTarget(router, m), rows: startRows(id, router.hasAgent('opencode')) })
+    .sendText(text, { replyTo: m.messageId, ...inboundTarget(router, m), rows: startRows(id, availableProfiles(router).length > 1) })
     .catch((e) => {
       router.logger.log(`start confirm failed: ${errMsg(e)}`)
       return null
@@ -245,9 +245,10 @@ async function askStart(
 // offers Stop it and the folder picker.
 async function startRouted(router: Router, dir: string, m: Inbound, prepared: Prepared): Promise<void> {
   const project = basename(dir)
-  const agent = autoStartAgent(router)
-  const model = agent === 'claude' ? effectiveModel(router).model : null
-  const text = startingText(tmuxNameFor(project), project, model)
+  const profileName = autoStartProfile(router)
+  const profile = router.profiles.profiles.get(profileName)
+  const model = profile && profile.engine === 'claude' ? startingProfile(router, profile).model : null
+  const text = startingText(tmuxNameFor(project), project, model, profile ?? null)
   const id = newRouteId()
   router.lastAutoStartAt = router.clock.now()
   const messageId = await router.chat
@@ -261,20 +262,16 @@ async function startRouted(router: Router, dir: string, m: Inbound, prepared: Pr
       m, prepared, mode: 'started', messageId, text, candidates: [], folders: [], folder: dir, createdAt: router.clock.now(),
     })
   }
-  const tmuxName = await spawnFor(router, project, dir, m, prepared.body, prepared, [], { announce: false, agent })
+  const tmuxName = await spawnFor(router, project, dir, m, prepared.body, prepared, { profile: profileName }, { announce: false })
   const p = router.routePending.get(id)
   if (tmuxName !== null && p) p.tmuxName = tmuxName
   // The name was taken (a -2 suffix), so the start message names the instance that really runs. Its buttons stay.
   if (tmuxName !== null && p && tmuxName !== tmuxNameFor(project)) {
-    p.text = startingText(tmuxName, project, model)
+    p.text = startingText(tmuxName, project, model, profile ?? null)
     await router.chat.editRows(p.messageId, p.text, wrongOneRows(id)).catch(() => {})
   }
 }
 
-// The harness of the bot's own starts: config defaultAgent, or claude when this router does not run it.
-export function autoStartAgent(router: Router): AgentKind {
-  return router.hasAgent(router.defaultAgent) ? router.defaultAgent : 'claude'
-}
 
 // The "wrong one?" button under a start or a delivery confirmation.
 function wrongOneRows(id: string): Rows {
@@ -321,6 +318,13 @@ export async function askWhich(router: Router, sessions: Session[], m: Inbound, 
 // `new <project>:` (or `new:` alone). A named project goes straight to [Read-only] [Full]; no name opens the folder picker.
 // The text after the prefix is the new session's first message.
 export async function startNewFromPrefix(router: Router, name: string | undefined, body: string, m: Inbound, prepared?: Prepared): Promise<void> {
+  // "new <project> @profile:" starts that folder with the named profile, at once (no buttons).
+  const found = name === undefined ? null : /^(.*?)\s+@([^\s@]+)$/.exec(name)
+  // An unknown word is plain text (the project name) unless the config has profiles of its own, then it is refused.
+  const mention = found && PROFILE_NAME_RE.test(found[2].toLowerCase()) ? found : null
+  if (mention && (profileByWord(router.profiles, mention[2]) !== null || hasUserProfiles(router.profiles))) {
+    return startProfileFromPrefix(router, mention[2], mention[1], body, m, prepared)
+  }
   const ready: Prepared | null = prepared ? { body, meta: prepared.meta } : await prepare(router, m, body)
   if (!ready) return
   const target = inboundTarget(router, m)
@@ -335,17 +339,22 @@ export async function startNewFromPrefix(router: Router, name: string | undefine
   return askLaunch(router, m, ready, r.dir)
 }
 
-// `oc <name>:` (or `new oc <name>:`): a new opencode session in the named trusted folder, in full, at once (no question),
-// with the text as its first message. Plan mode is in the new-prefix question's opencode plan button.
-export async function startOpencodeFromPrefix(router: Router, name: string, body: string, m: Inbound, prepared?: Prepared): Promise<void> {
+// `<word> <name>:` for a profile word (`oc <name>:` is the word "opencode"; `new oc <name>:` too): a new session of that
+// profile in the named trusted folder, in full, at once (no question), with the text as its first message. Plan mode is in
+// the new-prefix question's opencode plan button.
+export async function startProfileFromPrefix(router: Router, word: string, name: string, body: string, m: Inbound, prepared?: Prepared): Promise<void> {
   const target = inboundTarget(router, m)
-  if (!router.hasAgent('opencode')) return say(router, OC_UNAVAILABLE_TEXT, m.messageId, target)
+  const profile = profileByWord(router.profiles, word)
+  if (!profile) return say(router, `No profile named ${word}. /profiles lists them.`, m.messageId, target)
+  if (!router.hasAgent(profile.engine)) {
+    return say(router, profile.engine === 'opencode' ? OC_UNAVAILABLE_TEXT : `${profile.engine} is not available here.`, m.messageId, target)
+  }
   const ready: Prepared | null = prepared ? { body, meta: prepared.meta } : await prepare(router, m, body)
   if (!ready) return
   const r = resolveProject(name, startableDirs(router))
   if (r.status === 'none') return say(router, `No trusted folder named "${name}". See /list for the folders.`, m.messageId, target)
   if (r.status === 'ambiguous') return say(router, r.error, m.messageId, target)
-  await spawnFor(router, basename(r.dir), r.dir, m, ready.body, ready, [], { agent: 'opencode' })
+  await spawnFor(router, basename(r.dir), r.dir, m, ready.body, ready, { profile: profile.name })
 }
 
 // The folder picker (page 0), as a new message replying to `m`.
@@ -368,8 +377,10 @@ async function askFolder(router: Router, m: Inbound, prepared: Prepared, folders
 async function askLaunch(router: Router, m: Inbound, prepared: Prepared, dir: string): Promise<void> {
   const id = newRouteId()
   const text = launchText(dir)
+  const def = autoStartProfile(router)
+  const label = def === 'claude' ? 'Claude' : def
   const messageId = await router.chat
-    .sendText(text, { replyTo: m.messageId, ...inboundTarget(router, m), rows: launchRows(id, router.hasAgent('opencode')) })
+    .sendText(text, { replyTo: m.messageId, ...inboundTarget(router, m), rows: launchRows(id, label, availableProfiles(router).length > 1) })
     .catch((e) => {
       router.logger.log(`launch prompt failed: ${errMsg(e)}`)
       return null
@@ -397,6 +408,8 @@ export function expireRoute(router: Router, id: string, p: RoutePending): void {
 
 export async function onRouteCallback(router: Router, cb: ButtonPress, r: RouteCallback): Promise<void> {
   const answer: Answer = (t?: string) => router.chat.ackButton(cb.pressId, t).catch(() => {})
+  // A crash notice's [Resume] keeps its entry in the resume list, not in routePending.
+  if (r.kind === 'u') return onCrashResume(router, cb, r.pendingId)
   const p = router.routePending.get(r.pendingId)
   if (!p) return answer('expired, resend')
   if (router.routePending.isExpired(p, router.clock.now())) {
@@ -423,8 +436,13 @@ export async function onRouteCallback(router: Router, cb: ButtonPress, r: RouteC
       return startFolder(router, r.pendingId, p, r.idx, r.kind === 'r', answer)
     case 'm':
       return runMode(router, r.pendingId, p, r.mode, answer)
-    case 'l':
-      return launch(router, r.pendingId, p, r.agent, r.readOnly, answer)
+    case 'q':
+      return showProfiles(router, r.pendingId, p, answer)
+    case 'l': {
+      const name = resolveLaunchProfile(router, r.profile)
+      if (name === null) return answer('That profile list is out of date. Start again.')
+      return launch(router, r.pendingId, p, name, r.readOnly, answer)
+    }
   }
 }
 
@@ -491,6 +509,7 @@ export async function stopStarted(router: Router, id: string, p: RoutePending, a
   const q = router.spawns.get(folder)
   if (q && q.tmuxName === tmuxName) {
     if (q.timer !== null) router.clock.clearTimer(q.timer)
+    releaseQueueBackend(router, q)
     router.spawns.delete(folder)
   }
   p.tmuxName = undefined
@@ -602,23 +621,40 @@ export async function startFolder(router: Router, id: string, p: RoutePending, i
   router.routePending.delete(id)
   const project = basename(dir)
   void router.chat.editRows(p.messageId, `→ starting ${project} (${readOnly ? 'read-only' : 'full'})`, []).catch(() => {})
-  await spawnFor(router, project, dir, p.m, p.prepared.body, p.prepared, readOnly ? READ_ONLY_ARGS : [])
+  await spawnFor(router, project, dir, p.m, p.prepared.body, p.prepared, { readOnly })
   return answer()
 }
 
 // [Claude] / [opencode] (with read-only or plan) of the `new <name>:` prefix, or of a folder confirm: starts the session in
 // the chosen folder with the chosen harness.
-export async function launch(router: Router, id: string, p: RoutePending, agent: AgentKind, readOnly: boolean, answer: Answer): Promise<void> {
+// The profile a launch button means: the default (autoStartProfile), a position in the profile list, or a name.
+// Null when the position is past the list.
+export function resolveLaunchProfile(router: Router, choice: LaunchProfile): string | null {
+  if (choice.kind === 'default') return autoStartProfile(router)
+  if (choice.kind === 'name') return choice.name
+  return availableProfiles(router)[choice.idx] ?? null
+}
+
+// Profile…: the message becomes the profile list (one row per available profile).
+export async function showProfiles(router: Router, id: string, p: RoutePending, answer: Answer): Promise<void> {
   if ((p.mode !== 'launch' && p.mode !== 'confirm') || !p.folder) return answer('Nothing to start.')
-  if (!router.hasAgent(agent)) return answer(`${agent} is not available here.`)
+  await router.chat.editRows(p.messageId, p.text, profileRows(id, availableProfiles(router))).catch(() => {})
+  return answer()
+}
+
+export async function launch(router: Router, id: string, p: RoutePending, profileName: string, readOnly: boolean, answer: Answer): Promise<void> {
+  if ((p.mode !== 'launch' && p.mode !== 'confirm') || !p.folder) return answer('Nothing to start.')
+  const profile = router.profiles.profiles.get(profileName)
+  if (!profile || !router.hasAgent(profile.engine)) return answer(`${profileName} is not available here.`)
   router.routePending.delete(id)
   const dir = p.folder
   const project = basename(dir)
   if (p.mode === 'confirm') {
     router.audit.event({ event: 'route', decision: 'start', source: p.via?.source ?? 'model', folder: project, reason: 'confirmed' })
   }
-  const how = agent === 'opencode' ? `opencode, ${readOnly ? 'read-only' : 'full'}` : readOnly ? 'read-only' : 'full'
+  const mode = readOnly ? 'read-only' : 'full'
+  const how = profileName === 'claude' ? mode : `${profileName}, ${mode}`
   await router.chat.editRows(p.messageId, `→ starting ${project} (${how})`, []).catch(() => {})
-  await spawnFor(router, project, dir, p.m, p.prepared.body, p.prepared, startArgs(agent, readOnly), { agent })
+  await spawnFor(router, project, dir, p.m, p.prepared.body, p.prepared, { profile: profileName, readOnly })
   return answer()
 }

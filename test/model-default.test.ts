@@ -6,7 +6,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Router } from '../src/router/core.ts'
 import { spawnFor, resumeEnded } from '../src/router/spawn.ts'
+import { claudeArgs } from '../src/adapters/agent/claude-code.ts'
 import { parseTgConfig } from '../src/config.ts'
+import { resolveProfiles } from '../src/brain/profiles.ts'
 import { tgMsg } from '../src/adapters/chat/tg-ids.ts'
 import {
   FakeAgent, FakeAudit, FakeClock, FakeLogger, FakePlatform, FakeStore, FakeChat, HOME, OWNER, flush, harness, textFrom,
@@ -31,7 +33,9 @@ test('a new start gets --model from the /model setting, and the queue keeps the 
   await h.chat.inbound(textFrom('/to proj first', { messageId: tgMsg(10) }))
   await flush()
   assert.deepEqual(h.agent.startedSessions, [{ project: 'proj', dir: PROJ, extra: ['--model', 'sonnet'] }])
-  assert.deepEqual(h.router.spawns.get(PROJ)?.extraArgs, ['--model', 'sonnet'], 'startCommand shows what ran')
+  const q = h.router.spawns.get(PROJ)
+  assert.ok(q, 'the queue is kept until the session registers')
+  assert.deepEqual(claudeArgs(q.spec), ['--model', 'sonnet'], 'the queued spec shows what ran')
 })
 
 test('config claudeModel is used when no /model setting is saved, and the /model setting wins over it', async () => {
@@ -53,15 +57,10 @@ test('with no model set anywhere, a new start passes no --model flag (Claude Cod
   assert.deepEqual(h.agent.startedSessions[0].extra, [])
 })
 
-test('a model already in the extra arguments is kept, and no second --model is added', async () => {
-  const h = await started({ model: 'sonnet' })
-  await spawnFor(h.router, 'proj', PROJ, textFrom('hi', { messageId: tgMsg(10) }), 'hi', undefined, ['--model', 'haiku'])
-  assert.deepEqual(h.agent.startedSessions[0].extra, ['--model', 'haiku'])
-  assert.deepEqual(h.router.spawns.get(PROJ)?.extraArgs, ['--model', 'haiku'])
-
-  const eq = await started({ model: 'sonnet' })
-  await spawnFor(eq.router, 'proj', PROJ, textFrom('hi', { messageId: tgMsg(11) }), 'hi', undefined, ['--model=haiku'])
-  assert.deepEqual(eq.agent.startedSessions[0].extra, ['--model=haiku'])
+test('a start carries one --model: the /model setting replaces the profile model, no second flag is added', async () => {
+  const h = await started({ claudeModel: 'haiku', model: 'sonnet' })
+  await spawnFor(h.router, 'proj', PROJ, textFrom('hi', { messageId: tgMsg(10) }), 'hi', undefined, { profile: 'claude' })
+  assert.deepEqual(h.agent.startedSessions[0].extra, ['--model', 'sonnet'])
 })
 
 test('a resumed session keeps its own model: resume adds no --model flag', async () => {
@@ -194,7 +193,7 @@ test('a start whose tmux name was taken edits its start message to the name that
   h.agent.trusted.add(IMG)
   h.platform.dirs.add(IMG)
   // The plain name is taken, so the session runs as the -2 instance.
-  h.agent.startSession = async (project: string) => `tg-${project}-2`
+  h.agent.startSession = async (spec: { project: string }) => `tg-${spec.project}-2`
   await h.router.start()
   await h.chat.inbound(textFrom('imgtune: resize the hero', { messageId: tgMsg(20) }))
   await flush()
@@ -204,4 +203,17 @@ test('a start whose tmux name was taken edits its start message to the name that
   assert.equal(edit?.text, '🆕 Starting new instance tg-imgtune-2 (imgtune)…')
   assert.deepEqual(edit?.rows[0].map((b) => b.text), ['↩ wrong one?'])
   assert.deepEqual(edit?.rows[0].map((b) => b.data), start?.opts?.rows?.[0].map((b: { data: string }) => b.data))
+})
+
+test('a read-only profile starts in plan mode, even from a writable start, and resumes read-only', async () => {
+  const h = harness({ profiles: resolveProfiles(parseTgConfig({ profiles: { ro: { engine: 'claude', readOnly: true } } })) })
+  await h.router.start()
+  h.agent.trusted.add(PROJ)
+  h.platform.dirs.add(PROJ)
+  await h.chat.inbound(textFrom('new proj @ro: hi', { messageId: tgMsg(30) }))
+  await flush()
+  const q = h.router.spawns.get(PROJ)
+  assert.ok(q, 'the queue is kept until the session registers')
+  assert.equal(q.spec.readOnly, true)
+  assert.deepEqual(claudeArgs(q.spec).slice(0, 2), ['--permission-mode', 'plan'])
 })

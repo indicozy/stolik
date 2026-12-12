@@ -13,11 +13,12 @@ import { pathToFileURL } from 'node:url'
 import { REPO_DIR } from '../../config.ts'
 import type { SessionKey } from '../../brain/sessions.ts'
 import type { TranscriptMeta } from '../../brain/resume.ts'
-import type { AgentBackend, AgentEvent, SocketConn, SocketHandler } from '../../ports.ts'
+import type { AgentBackend, AgentEvent, SocketConn, SocketHandler, StartSpec } from '../../ports.ts'
 import { errMsg, warn } from '../../router/log.ts'
 import { pidAlive } from '../platform/process.ts'
 import { exactTarget, killTmuxSession, paneTail as tmuxPaneTail, paneTailLines, runTmux, startTmux, tmuxPanePid, type ServerLauncher, type StartupOutcome, type TmuxRun } from '../tmux.ts'
 import { ocFetch, redact, type OcEndpoint } from './opencode-http.ts'
+import { OcEventStream } from './opencode-stream.ts'
 
 // The file of the running servers, in the state folder.
 export const SERVERS_FILE = 'opencode-servers.json'
@@ -48,8 +49,6 @@ type Queued = { key: SessionKey; content: string; meta: Record<string, string> }
 export type OpencodeBackendOptions = {
   // The state folder (SERVERS_FILE lives here).
   stateDir: string
-  // The model of new sessions, as provider/model, or null for opencode's own default.
-  model: string | null
   // The router socket the session's channel reports to.
   socketPath: string
   // The built channel script (dist/channel.js), run by the serve as its stolik MCP server.
@@ -200,7 +199,6 @@ function sleep(ms: number): Promise<void> {
 export class OpencodeBackend implements AgentBackend {
   private readonly stateDir: string
   private readonly file: string
-  private readonly model: string | null
   private readonly socketPath: string
   private readonly channelScript: string
   private readonly bin: string
@@ -216,11 +214,12 @@ export class OpencodeBackend implements AgentBackend {
   private readonly sessions = new Map<SessionKey, SocketConn>()
   // A server whose boot is running -> the messages held for it. An entry is removed when the boot posts them or gives up.
   private readonly booting = new Map<OcServer, Queued[]>()
+  // A server -> the event stream of its session (started once the session exists, stopped when the server is forgotten).
+  private readonly streams = new Map<OcServer, OcEventStream>()
 
   constructor(opts: OpencodeBackendOptions) {
     this.stateDir = opts.stateDir
     this.file = join(opts.stateDir, SERVERS_FILE)
-    this.model = opts.model
     this.socketPath = opts.socketPath
     this.channelScript = opts.channelScript
     this.bin = opts.opencodeBin ?? 'opencode'
@@ -230,6 +229,8 @@ export class OpencodeBackend implements AgentBackend {
     this.onDeliveryError = opts.onDeliveryError
     this.now = opts.now ?? Date.now
     this.servers = loadServers(this.file)
+    // A record from an earlier run keeps its session: its turn state is followed again (activity() needs the stream).
+    for (const rec of this.servers) if (rec.sessionId !== null) this.watch(rec, rec.sessionId)
   }
 
   // The opencode backend has no socket of its own: its channels connect to the router socket.
@@ -244,7 +245,19 @@ export class OpencodeBackend implements AgentBackend {
     return pid === null || pidAlive(pid)
   }
 
-  sweep(): void {}
+  sweep(): void {
+    void this.reapDeadSessions()
+  }
+
+  // Forgets the server of every record whose tmux session is gone (the serve died with it, or was killed by hand): its record,
+  // its event stream and its bindings go. Records are read after each check, so a forget made meanwhile is not repeated.
+  async reapDeadSessions(): Promise<void> {
+    for (const rec of [...this.servers]) {
+      if (!this.servers.includes(rec)) continue
+      const r = await this.tmux('tmux', ['has-session', '-t', `=${rec.tmuxName}`]).catch(() => null)
+      if (r !== null && r.code !== 0 && this.servers.includes(rec)) this.forget(rec)
+    }
+  }
 
   attachSession(key: SessionKey, conn: SocketConn): void {
     this.sessions.set(key, conn)
@@ -262,6 +275,11 @@ export class OpencodeBackend implements AgentBackend {
 
   dropSession(key: SessionKey): void {
     this.sessions.delete(key)
+    const rec = this.bindings.get(key)
+    if (!rec) return
+    void this.tmux('tmux', ['has-session', '-t', `=${rec.tmuxName}`]).then((r) => {
+      if (r.code !== 0 && this.servers.includes(rec)) this.forget(rec)
+    }, () => {})
   }
 
   bindToken(key: SessionKey, spawnToken: string): void {
@@ -271,6 +289,13 @@ export class OpencodeBackend implements AgentBackend {
 
   isConnected(key: SessionKey): boolean {
     return this.sessions.has(key)
+  }
+
+  // The turn state of a session, from its server's event stream (null until the first sync, or when it has no session).
+  activity(key: SessionKey): { busy: boolean; lastActiveAt: number } | null {
+    const rec = this.bindings.get(key)
+    const stream = rec ? this.streams.get(rec) : undefined
+    return stream?.snapshot() ?? null
   }
 
   // True when the server's tmux session is one this backend started (its record is kept here).
@@ -333,16 +358,16 @@ export class OpencodeBackend implements AgentBackend {
 
   // Starts the serve in a new tmux session and returns its name. The session is created and the TUI opened in the background
   // (see boot); the session registers through its stolik channel when the server runs it.
-  async startSession(project: string, dir: string, extraArgs: readonly string[] = [], spawnToken?: string): Promise<string> {
+  async startSession(spec: StartSpec): Promise<string> {
     const port = await freePort()
     const password = randomBytes(24).toString('base64url')
-    const token = spawnToken ?? randomBytes(16).toString('hex')
+    const token = spec.spawnToken
     const config = { mcp: { stolik: { type: 'local', command: [process.execPath, this.channelScript] } } }
     const envFile = this.envPath(token)
     writeAtomic(envFile, `export OPENCODE_PASSWORD=${shQuote(password)}\n`)
     let name: string
     try {
-      name = await startTmux(project, dir, [], this.tmux, token, this.launcher, {
+      name = await startTmux(spec.project, spec.dir, [], this.tmux, token, this.launcher, {
         prefix: 'oc-',
         socket: this.socketPath,
         command: ['sh', '-c', envScript(envFile, [this.bin, 'serve', '--hostname', '127.0.0.1', '--port', String(port)])],
@@ -352,23 +377,23 @@ export class OpencodeBackend implements AgentBackend {
       this.removeEnv(token)
       throw new Error(redact(errMsg(e), password))
     }
-    const rec: OcServer = { token, tmuxName: name, port, password, sessionId: null, dir, agent: agentOfArgs(extraArgs) }
+    const rec: OcServer = { token, tmuxName: name, port, password, sessionId: null, dir: spec.dir, agent: spec.readOnly ? 'plan' : 'build' }
     this.servers.push(rec)
     this.save()
     this.booting.set(rec, [])
-    void this.boot(rec, project)
+    void this.boot(rec, spec.project, spec.profile.model)
     return name
   }
 
   // Waits for the server, creates its session, loads the skill and opens the TUI. Messages sent meanwhile are held and posted
   // once the skill is loaded (or dropped with a report when the boot fails). A failure is logged; the session then never
   // registers, and the router's spawn timeout reports it.
-  private async boot(rec: OcServer, project: string): Promise<void> {
+  private async boot(rec: OcServer, project: string, model: string | null): Promise<void> {
     try {
       if (!(await this.waitHealthy(rec))) return
       const body: Record<string, unknown> = { title: project, agent: rec.agent, location: { directory: rec.dir } }
-      const model = splitModel(this.model)
-      if (model) body.model = model
+      const split = splitModel(model)
+      if (split) body.model = split
       const created = await ocFetch(rec, 'POST', '/api/session', body, this.fetchImpl)
       const id: unknown = created.body?.data?.id
       if (created.status < 200 || created.status >= 300 || typeof id !== 'string') throw new Error(`session create: HTTP ${created.status}`)
@@ -383,6 +408,7 @@ export class OpencodeBackend implements AgentBackend {
         warn(`opencode session ${rec.tmuxName} runs without the stolik skill: ${redact(errMsg(e), rec.password)}`, 'opencode')
       }
       if (!this.servers.includes(rec)) return
+      this.watch(rec, id)
       this.flushHeld(rec)
       await this.openTui(rec)
     } catch (e) {
@@ -437,7 +463,22 @@ export class OpencodeBackend implements AgentBackend {
     if (rec) this.forget(rec)
   }
 
+  // Follows the session's turn state: its server's event stream (a failure is logged, and the stream reconnects).
+  private watch(rec: OcServer, sessionId: string): void {
+    const stream = new OcEventStream({
+      endpoint: rec,
+      sessionId,
+      fetchImpl: this.fetchImpl,
+      now: this.now,
+      onError: (text) => warn(`opencode session ${rec.tmuxName} event stream: ${text}`, 'opencode'),
+    })
+    this.streams.set(rec, stream)
+    void stream.start()
+  }
+
   private forget(rec: OcServer): void {
+    this.streams.get(rec)?.stop()
+    this.streams.delete(rec)
     this.removeEnv(rec.token)
     this.servers = this.servers.filter((r) => r !== rec)
     for (const [key, bound] of this.bindings) if (bound === rec) this.bindings.delete(key)

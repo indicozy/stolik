@@ -1,0 +1,46 @@
+// Example profiles and backends for stolik's config.json (see README, "Profiles and local models").
+// This file is JSON with // comments. Copy the parts you need into your config; all keys are optional.
+{
+  // The profile a new session uses when none is named. "claude" is the implicit profile (Claude Code, the claudeModel
+  // setting). Leave this out to use defaultAgent, as before.
+  "defaultProfile": "claude",
+
+  "profiles": {
+    // An opencode session on a local model. "qw stolik: fix the tests" or "new stolik @qwen-local" picks it.
+    "qwen-local": {
+      "engine": "opencode",                      // "claude" | "opencode" | "pi"
+      "model": "basalt-qwen4/Qwen4 35B A3B",     // opencode's provider/model, as opencode names it
+      "aliases": ["qw"],                         // words that select this profile as a prefix
+      "backend": "basalt-qwen4",                 // the model server; started on demand
+      "quota": "none"                            // no Claude quota check for a local model
+    },
+
+    // A pi session on the same model server. pi-durable runs it; it needs the optional packages (README).
+    "pi-qwen": {
+      "readOnly": false,                        // true: every start runs in plan mode (read-only), even a writable ask
+      "engine": "pi",
+      "model": "Qwen4 35B A3B",
+      "backend": "basalt-qwen4",
+      "pi": {
+        "baseUrl": "http://127.0.0.1:8081/v1",   // the OpenAI-compatible endpoint of the server
+        "contextWindow": 131072,
+        "maxTokens": 8192,
+        "apiKeyEnv": null,                       // name of an env var holding the key; null: none
+        "autoResume": false                      // true: resume a pi session at once after a crash
+      }
+    }
+  },
+
+  "backends": {
+    "basalt-qwen4": {
+      "start": ["/mnt/ai_models/llm-bench/serve/run-qwen4.sh"],  // argv, never a shell string
+      "stop": null,                                 // null: stolik stops the process it started (SIGTERM)
+      "health": "http://127.0.0.1:8081/health",  // Basalt answers 503 while it registers its models, then 200
+      "launchPrefix": [],                           // extra argv before start, e.g. ["ai-run", "nice", "-n", "19"]
+      "desk": "refuse",                             // desk mode: refuse to start it (or "allow")
+      "maxSessions": 2,                             // sessions that may use it at once
+      "graceMinutes": 5,                            // stop it this long after the last session ends
+      "startTimeoutSec": 180                        // give up on a start after this many seconds
+    }
+  }
+}

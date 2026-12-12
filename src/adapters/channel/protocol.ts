@@ -4,11 +4,13 @@ export type Kind = 'response' | 'requested' | 'proactive'
 // channel server -> router (persistent connection)
 // spawnToken: the STOLIK_SPAWN_TOKEN the router put in this session's tmux environment (router-started sessions only).
 // agent / agentPid: an opencode session registers with agent 'opencode' and the pid of its opencode process (no claudePid).
-export type ChRegister = { t: 'register'; claudePid: number | null; cwd: string; spawnToken?: string; agent?: 'opencode'; agentPid?: number }
+export type ChRegister = { t: 'register'; claudePid: number | null; cwd: string; spawnToken?: string; agent?: 'opencode' | 'pi'; agentPid?: number }
 // level: how loud the message is (src/brain/notify-level.ts); absent means 'default'. `kind` is separate.
 export type ChReply = { t: 'reply'; reqId: string; text: string; files?: string[]; kind: Kind; level?: NotifyLevel }
 // close_session: the session ends on request (the router answers close_result, then closes it a moment later).
 export type ChClose = { t: 'close'; reqId: string }
+// turn: a pi session reports each turn start (busy true) and end (busy false); `at` is the host's time (ms) of that change.
+export type ChTurn = { t: 'turn'; busy: boolean; at: number }
 export type ChPermReq = { t: 'permission_request'; request_id: string; tool_name: string; description: string; input_preview: string }
 // router -> channel server
 export type RtRegistered = { t: 'registered'; name: string }

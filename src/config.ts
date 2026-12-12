@@ -3,6 +3,7 @@ import { homedir } from 'node:os'
 import { isAbsolute, join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
+import { resolveProfiles } from './brain/profiles.ts'
 
 // The Telegram settings the router runs with. ownerUserId is null on a fresh install until the owner pairs (see
 // brain/pairing.ts): the router then starts in pairing-only mode and answers nobody.
@@ -209,7 +210,8 @@ const CUDA_LIST_RE = /^(\d+(,\d+)*)?$/
 // dash, so it can never be read as another flag.
 export const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:\[\]-]*$/
 // An opencode model as provider/model (the provider part and the model part, which may hold further slashes).
-export const OPENCODE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._:/-]+$/
+// The model part is any printable text after the first /, spaces included (a local server's name may have them).
+export const OPENCODE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\/[^\x00-\x1f\x7f]+$/
 
 // The chat section (plan 5.1, inventory A). `app` picks the chat app; only telegram runs today. chat.telegram.homeId is the
 // group id as "tg:<n>" (the store's home id still wins at run time, as groupId does).
@@ -237,6 +239,74 @@ export const ChatSchema = z
   .strict()
 
 export type ChatConfig = z.infer<typeof ChatSchema>
+
+// Profiles and backends (plan Config). A profile name, backend name and alias match PROFILE_NAME_RE.
+export const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/
+export const ENGINE_NAMES = ['claude', 'opencode', 'pi'] as const
+const NO_CONTROL_RE = /^[^\x00-\x1f\x7f]+$/
+const profileName = z
+  .string()
+  .regex(PROFILE_NAME_RE, 'must be 1 to 32 characters: lower-case letters, digits and dashes, starting with a letter or digit')
+const argv = z.array(z.string().min(1))
+// A URL the router or a pi host calls: http or https only (ftp and file URLs load but never work).
+const HTTP_URL = z.string().url().refine((u) => /^https?:\/\//.test(u), 'must be an http:// or https:// URL')
+// An env key a profile may pass to the claude process: a shell name, not STOLIK_* (those are stolik's own).
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+const EnvKey = z
+  .string()
+  .regex(ENV_KEY_RE, 'must be an environment variable name (letters, digits, underscore; not starting with a digit)')
+  .refine((k) => !k.startsWith('STOLIK_'), 'must not start with STOLIK_ (stolik sets those)')
+const PiSchema = z
+  .object({
+    baseUrl: HTTP_URL,
+    contextWindow: z.number().int().positive(),
+    maxTokens: z.number().int().positive(),
+    apiKeyEnv: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'must be an environment variable name').nullable().default(null),
+    autoResume: z.boolean().default(false),
+  })
+  .strict()
+export const ProfileSchema = z
+  .object({
+    engine: z.enum(ENGINE_NAMES),
+    model: z
+      .string()
+      .min(1)
+      .max(200)
+      .regex(NO_CONTROL_RE, 'must be 1 to 200 characters with no control characters')
+      .optional(),
+    backend: profileName.optional(),
+    aliases: z.array(profileName).optional(),
+    quota: z.enum(['claude', 'none']).optional(),
+    env: z.record(EnvKey, z.string()).optional(),
+    pi: PiSchema.optional(),
+    readOnly: z.boolean().optional(),
+  })
+  .strict()
+  .superRefine((p, ctx) => {
+    // The model must suit the engine: a claude model is an alias or id after --model; an opencode model is provider/model.
+    if (p.model === undefined) return
+    if (p.engine === 'claude' && !MODEL_RE.test(p.model)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['model'], message: 'a claude model must be an alias or id such as sonnet (no leading dash)' })
+    }
+    if (p.engine === 'opencode' && !OPENCODE_MODEL_RE.test(p.model)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['model'], message: 'an opencode model must be provider/model' })
+    }
+  })
+export const BackendSchema = z
+  .object({
+    // argv, never a shell string. Null: stolik does not start this backend.
+    start: argv.min(1).nullable().default(null),
+    // Null: stolik SIGTERMs the process group it started.
+    stop: argv.min(1).nullable().default(null),
+    health: HTTP_URL.nullable().default(null),
+    launchPrefix: argv.default([]),
+    desk: z.enum(['refuse', 'allow']).default('refuse'),
+    maxSessions: z.number().int().min(1).max(50).default(2),
+    graceMinutes: z.number().int().min(0).max(1440).default(5),
+    startTimeoutSec: z.number().int().min(1).max(3600).default(180),
+  })
+  .strict()
+  .refine((b) => b.start === null || b.health !== null, { message: 'a backend with start needs a health URL to tell when it is up', path: ['health'] })
 
 export const TgConfigSchema = z
   .object({
@@ -328,7 +398,7 @@ export const TgConfigSchema = z
     // The model for opencode sessions, as provider/model. Null: opencode's own default.
     opencodeModel: z
       .string()
-      .regex(OPENCODE_MODEL_RE, 'must be provider/model, such as "openrouter/qwen/qwen3-coder" (letters, digits, . _ - and / : after the first /)')
+      .regex(OPENCODE_MODEL_RE, 'must be provider/model, such as "openrouter/qwen/qwen3-coder": the provider is letters, digits, . _ - (not starting with a dash); the model is any printable text after the first / (no control characters)')
       .nullable()
       .default(null),
     // The opencode desk: sessions of the opencode service. auto attaches on activity, manual only through /oc, off not at all.
@@ -337,6 +407,11 @@ export const TgConfigSchema = z
     opencodeFolders: z.array(z.string()).default([]),
     // The chat section (see ChatSchema). Absent in every config written before v3 chat support.
     chat: ChatSchema.optional(),
+    // Profiles and backends (docs/plan-profiles.md, Config). All optional: absent, the router behaves as before.
+    // The profile a new session starts with. Absent: defaultAgent (the implicit claude or opencode profile).
+    defaultProfile: profileName.optional(),
+    profiles: z.record(profileName, ProfileSchema).optional(),
+    backends: z.record(profileName, BackendSchema).optional(),
   })
   .strict()
 
@@ -350,8 +425,9 @@ export function chatLogRoot(cfg: Pick<TgConfig, 'logRoot'>, home: string = homed
 // Validates a parsed JSON value. Throws an Error naming each bad field.
 export function parseTgConfig(raw: unknown): TgConfig {
   const r = TgConfigSchema.safeParse(raw)
-  if (r.success) return r.data
-  throw new Error(r.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; '))
+  if (!r.success) throw new Error(r.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; '))
+  resolveProfiles(r.data) // throws on a profile set that cannot run (unknown backend, alias clash, ...)
+  return r.data
 }
 
 // $XDG_CONFIG_HOME/stolik, or ~/.config/stolik. A relative XDG_CONFIG_HOME is ignored.

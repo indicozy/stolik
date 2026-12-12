@@ -13,6 +13,7 @@ import type { TraceSink } from './traced-chat.ts'
 import type { LogsTopic } from './logs-topic.ts'
 import type { ForensicsRequest } from './forensics.ts'
 import type { DebugExtras } from './handlers/debug.ts'
+import { resolveProfiles, type ResolvedProfiles } from '../brain/profiles.ts'
 import { MsgMap, Registry, RateLimiter, loadMsgMap, type MsgEntry, type Session } from './state.ts'
 import { RoutePendingStore, type RouterAutoStart } from '../brain/route.ts'
 import {
@@ -41,6 +42,7 @@ import type { E2e } from './e2e.ts'
 import { Holds } from './gate.ts'
 import { ButtonTokens } from '../addons-host/tokens.ts'
 import type { IdleWarning } from './shared.ts'
+import type { Backends } from './backends.ts'
 
 // Everything the router reaches outside itself. src/app.ts builds the real adapters and passes them in.
 // What the router needs from the opencode desk. The lookups return null when the service endpoint cannot be resolved.
@@ -122,6 +124,10 @@ export type RouterDeps = {
   idleCloseMinutes?: number
   // How many router-started sessions may run at once (config maxSpawnedSessions). Default 12.
   maxSpawnedSessions?: number
+  // The resolved profiles (config, see brain/profiles.ts). Absent: the built-in claude and opencode profiles from claudeModel.
+  profiles?: ResolvedProfiles
+  // The backend registry (router/backends.ts). Absent: a profile with a backend is refused as not available here.
+  backends?: Backends
 }
 
 export class Router {
@@ -164,6 +170,10 @@ export class Router {
   readonly configModel: string | null
   // The config `defaultAgent` (see RouterDeps.defaultAgent). Default 'claude'.
   readonly defaultAgent: AgentKind
+  // The profiles a start can run (see RouterDeps.profiles). defaultName is the profile a start uses when none is named.
+  readonly profiles: ResolvedProfiles
+  // The backend registry (see RouterDeps.backends). Undefined: profiles with a backend are refused.
+  readonly backendPool: Backends | undefined
   // Asked before an auto-start (see RouterDeps.quotaRefusal). Public so the handlers and tests can call it.
   quotaRefusal: (opts?: { retry?: boolean }) => Promise<string | null> = async () => 'the quota is not known'
   // Stops a tmux session (see RouterDeps.stopSession). Public so tests can replace it.
@@ -245,6 +255,9 @@ export class Router {
   bootTimer: unknown = null
   // The trace map is pruned once an hour (sweep).
   lastTracePrune = 0
+  // The desk-flip watcher (timers.ts checkDeskFlip): the last resource mode read, and when it was last read.
+  lastDesk: 'desk' | 'away' | null = null
+  deskCheckAt = -Infinity
   // The tmux session of each router-started session (for /debug), by session key.
   readonly tmuxBySession = new Map<SessionKey, string>()
   // The queue of the instance a bare `/new` started in a folder topic (by thread id), until a message reaches it. Without
@@ -292,6 +305,9 @@ export class Router {
     this.startWhenNoSession = deps.startWhenNoSession ?? true
     this.configModel = deps.claudeModel ?? null
     this.defaultAgent = deps.defaultAgent ?? 'claude'
+    // The config profile set has no pi or desk default (neither is a profile in the built-in set): claude then.
+    this.profiles = deps.profiles ?? resolveProfiles({ claudeModel: deps.claudeModel ?? null, opencodeModel: null, defaultAgent: this.defaultAgent === 'opencode' ? 'opencode' : 'claude' })
+    this.backendPool = deps.backends
     if (deps.quotaRefusal) this.quotaRefusal = deps.quotaRefusal
     if (deps.stopSession) this.stopSession = deps.stopSession
     this.idleCloseMinutes = deps.idleCloseMinutes ?? 60

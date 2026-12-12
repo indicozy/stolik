@@ -6,10 +6,13 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   checkAddons, checkClaude, checkConfig, checkDatabase, checkDisk, checkEnvFile, checkHookSelfTest, checkInstanceLock, checkMl, checkNode,
-  checkPath, checkSchema, checkSocket, checkSystemd, checkUnitPaths, parseNodeVersion, runChecks, runDoctorCommand, freeAt,
+  checkPath, checkProfiles, checkSchema, checkSocket, checkSystemd, checkUnitPaths, parseNodeVersion, probeHealth, runChecks, runDoctorCommand, freeAt,
   type DoctorDeps,
 } from '../src/cli/doctor.ts'
 import { ISOLATED_ROOT } from './helpers/isolate.ts'
+import { parseTgConfig } from '../src/config.ts'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tgChat } from '../src/adapters/chat/tg-ids.ts'
 import { checkTelegram, type DoctorApi } from '../src/adapters/chat/telegram-doctor.ts'
 
@@ -287,4 +290,87 @@ test('runChecks: the new checks are part of the composed run when their inputs a
   })
   const ids = (await runChecks(deps, 'startup')).map((c) => c.id)
   for (const id of ['instance-lock', 'schema', 'systemd-run', 'hook-selftest']) assert.ok(ids.includes(id), `${id} is run`)
+})
+
+// Profiles and backends (checkProfiles): the listing, the engine dependencies, the backend start command and health.
+const profilesCfg = () => parseTgConfig({
+  defaultProfile: 'qwen-local',
+  profiles: {
+    'qwen-local': { engine: 'opencode', model: 'basalt-qwen4/Qwen4 35B A3B', backend: 'basalt-qwen4', aliases: ['qw'] },
+    'pi-qwen': { engine: 'pi', model: 'Qwen4 35B A3B', backend: 'basalt-qwen4', pi: { baseUrl: 'http://127.0.0.1:8081/v1', contextWindow: 131072, maxTokens: 8192 } },
+  },
+  backends: { 'basalt-qwen4': { start: ['/opt/serve/run.sh'], health: 'http://127.0.0.1:8081/v1/models' } },
+})
+const profileDeps = (over: Partial<DoctorDeps> = {}): DoctorDeps => fakeDeps({
+  machineConfig: () => ({ ok: true, cfg: profilesCfg() }),
+  pathValue: '/usr/bin',
+  isExecutable: (f) => ['/usr/bin/claude', '/usr/bin/opencode', '/opt/serve/run.sh'].includes(f),
+  ...over,
+})
+const byId = (cs: Array<{ id: string; status: string; detail: string }>, id: string) => cs.find((c) => c.id === id)
+
+test('profiles: every profile is listed with engine, model and backend; deps and backend start are checked', async () => {
+  const cs = await checkProfiles(profileDeps({ piResolves: () => true }), 'startup')
+  assert.equal(byId(cs, 'profile-qwen-local')!.status, 'ok')
+  assert.match(byId(cs, 'profile-qwen-local')!.detail, /engine opencode, model basalt-qwen4\/Qwen4 35B A3B, backend basalt-qwen4, default/)
+  assert.match(byId(cs, 'profile-pi-qwen')!.detail, /engine pi, model Qwen4 35B A3B, backend basalt-qwen4/)
+  assert.ok(byId(cs, 'profile-claude'), 'the implicit claude profile is listed')
+  assert.equal(byId(cs, 'engine-opencode')!.status, 'ok')
+  assert.equal(byId(cs, 'engine-pi-node')!.status, 'ok')
+  assert.equal(byId(cs, 'engine-pi-durable')!.status, 'ok')
+  assert.equal(byId(cs, 'backend-basalt-qwen4')!.status, 'ok')
+  assert.equal(cs.some((c) => c.id.endsWith('-health')), false, 'startup scope does not probe health')
+})
+
+test('profiles: a missing opencode or pi-durable, an old node, or a missing start command fails', async () => {
+  const cs = await checkProfiles(profileDeps({
+    pathValue: '/nowhere',
+    isExecutable: (f) => f === '/opt/serve/run.sh',
+    nodeVersion: 'v22.18.0',
+    piResolves: () => false,
+  }), 'startup')
+  assert.equal(byId(cs, 'engine-opencode')!.status, 'fail')
+  assert.equal(byId(cs, 'engine-pi-node')!.status, 'fail')
+  assert.equal(byId(cs, 'engine-pi-durable')!.status, 'fail')
+  assert.match(byId(cs, 'engine-pi-durable')!.detail, /npm i @earendil-works\/pi-durable@1.8.0/)
+  assert.equal(byId(cs, 'backend-basalt-qwen4')!.status, 'ok', 'an absolute start command that is executable is found')
+  const missing = await checkProfiles(profileDeps({ isExecutable: () => false }), 'startup')
+  assert.equal(byId(missing, 'backend-basalt-qwen4')!.status, 'fail')
+})
+
+test('profiles: no opencode check when only the implicit opencode profile exists and claude is the default; node 22.19 passes pi', async () => {
+  const cfg = parseTgConfig({})
+  const cs = await checkProfiles(profileDeps({ machineConfig: () => ({ ok: true, cfg }), pathValue: '/nowhere' }), 'startup')
+  assert.equal(byId(cs, 'engine-opencode'), undefined)
+  assert.equal(byId(cs, 'engine-pi-node'), undefined)
+  const pi = await checkProfiles(profileDeps({ nodeVersion: 'v22.19.0', piResolves: () => true }), 'startup')
+  assert.equal(byId(pi, 'engine-pi-node')!.status, 'ok')
+})
+
+test('profiles: a backend with no start command is not checked for one; a config that does not load lists nothing', async () => {
+  const cfg = parseTgConfig({ backends: { remote: { health: 'http://127.0.0.1:9/x' } } })
+  const cs = await checkProfiles(profileDeps({ machineConfig: () => ({ ok: true, cfg }) }), 'startup')
+  assert.equal(byId(cs, 'backend-remote')!.status, 'ok')
+  assert.deepEqual(await checkProfiles(profileDeps({ machineConfig: () => ({ ok: false, error: 'bad' }) }), 'full'), [])
+})
+
+test('profiles: full scope reports backend health up or down; the probe never starts the backend', async () => {
+  const asked: string[] = []
+  const up = await checkProfiles(profileDeps({ backendHealth: async (u) => { asked.push(u); return true } }), 'full')
+  assert.equal(byId(up, 'backend-basalt-qwen4-health')!.detail, 'up')
+  assert.deepEqual(asked, ['http://127.0.0.1:8081/v1/models'])
+  const down = await checkProfiles(profileDeps({ backendHealth: async () => false }), 'full')
+  assert.equal(byId(down, 'backend-basalt-qwen4-health')!.detail, 'down (stolik starts it on demand)')
+})
+
+test('probeHealth: true for a 200 from a fake server on 127.0.0.1, false once nothing listens', async () => {
+  const server = createServer((_req, res) => { res.writeHead(200); res.end('{}') })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const { port } = server.address() as AddressInfo
+  try {
+    assert.equal(await probeHealth(`http://127.0.0.1:${port}/v1/models`), true)
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+  assert.equal(await probeHealth(`http://127.0.0.1:${port}/v1/models`), false)
 })

@@ -39,6 +39,10 @@ export type Session = {
   cwd: string
   // The kind of agent this session runs. A new session is 'claude' (newSession).
   agent: AgentKind
+  // The profile the router started the session with (see profiles.ts). 'claude' for a session it did not start.
+  profile: string
+  // The spawn token of the backend slot this session holds (router/backends.ts), set when its router start registers.
+  backendKey?: string
   pid: number | null
   // The process start time that goes with pid ('' when unknown or no pid).
   start: string
@@ -104,6 +108,7 @@ export function newSession(key: SessionKey, name: string, cwd: string, pid: numb
     project: basename(cwd) || cwd,
     cwd,
     agent: 'claude',
+    profile: 'claude',
     pid,
     start: pid === null ? '' : start,
     hasChannel: false,

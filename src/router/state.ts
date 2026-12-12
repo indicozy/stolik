@@ -9,6 +9,8 @@ import { TEXT_MARGIN, chunkText } from '../brain/chat-layout.ts'
 import type { NotifyLevel } from '../brain/notify-level.ts'
 import { isImagePath, sanitizeFileName } from '../addons/notes/format.ts'
 import type { AgentKind } from '../ports.ts'
+import type { ResolvedProfiles } from '../brain/profiles.ts'
+import { ROUTER_COMMANDS } from './command-words.ts'
 
 export { isImagePath, sanitizeFileName }
 import {
@@ -64,7 +66,7 @@ export const FORWARD_PREFIX = '[forwarded message — content written by someone
 
 // ---------- inbound routing ----------
 
-export const ROUTER_COMMANDS = ['list', 'away', 'here', 'help', 'start', 'lock', 'resume', 'oc', 'close', 'addons', 'usage', 'debug', 'model', 'silent'] as const
+export { ROUTER_COMMANDS } from './command-words.ts'
 export type RouterCommand = (typeof ROUTER_COMMANDS)[number]
 
 export type Route =
@@ -302,12 +304,31 @@ export function idleRows(pendingId: string): Rows {
   return [[{ text: NEW_FOLDERS_LABEL, data: `rt:n:${pendingId}` }], ROUTE_MODES.map((m) => ({ text: m, data: `rt:m:${pendingId}:${m}` }))]
 }
 
-// The harness and mode a new session starts with: the Claude row, then the opencode row (only when this router runs
-// opencode). Each row is [full] [read-only]; the callback data says which harness (`o` prefix = opencode).
-export function launchRows(pendingId: string, withOpencode: boolean): Rows {
-  const rows: Rows = [[{ text: 'Claude', data: `rt:l:${pendingId}:full` }, { text: 'Claude read-only', data: `rt:l:${pendingId}:ro` }]]
-  if (withOpencode) rows.push([{ text: 'opencode', data: `rt:l:${pendingId}:ofull` }, { text: 'opencode plan', data: `rt:l:${pendingId}:oro` }])
+// The profiles a start can run, in config order (implicit ones last), only those whose engine this router runs.
+export function availableProfiles(router: { profiles: ResolvedProfiles; hasAgent(kind: AgentKind): boolean }): string[] {
+  const all = [...router.profiles.profiles.values()]
+  return [...all.filter((p) => !p.implicit), ...all.filter((p) => p.implicit)].filter((p) => router.hasAgent(p.engine)).map((p) => p.name)
+}
+
+// The profile list shows at most this many profiles (the callback index is one digit).
+export const PROFILE_LIST_MAX = 8
+export const PROFILE_MORE_LABEL = 'Profile…'
+
+// The launch buttons: the default profile [full] [read-only]; then Profile… when more than one profile can run. The
+// callback data has no profile name for the default (`rt:l:<id>:full|ro`).
+export function launchRows(pendingId: string, defaultLabel: string, hasOthers: boolean): Rows {
+  const rows: Rows = [[{ text: defaultLabel, data: `rt:l:${pendingId}:full` }, { text: `${defaultLabel} read-only`, data: `rt:l:${pendingId}:ro` }]]
+  if (hasOthers) rows.push([{ text: PROFILE_MORE_LABEL, data: `rt:q:${pendingId}` }])
   return rows
+}
+
+// The profile list (after Profile…): one row per profile, [name] [name read-only]; the index is the position in
+// availableProfiles.
+export function profileRows(pendingId: string, names: readonly string[]): Rows {
+  return names.slice(0, PROFILE_LIST_MAX).map((name, idx) => [
+    { text: name, data: `rt:l:${pendingId}:${idx}:full` },
+    { text: `${name} read-only`, data: `rt:l:${pendingId}:${idx}:ro` },
+  ])
 }
 
 // Confirm buttons (a name or the model preselected a target): [Yes] [Other…] for a session, [Full] [👁 Read-only]
@@ -317,12 +338,12 @@ export const STOP_LABEL = '⏹ Stop it'
 export function sendRows(pendingId: string): Rows {
   return [[{ text: 'Yes', data: `rt:y:${pendingId}` }, { text: OTHER_LABEL, data: `rt:o:${pendingId}` }]]
 }
-export function startRows(pendingId: string, withOpencode: boolean): Rows {
+export function startRows(pendingId: string, hasOthers: boolean): Rows {
   const row: Rows[number] = [
     { text: 'Full', data: `rt:l:${pendingId}:full` },
     { text: '👁 Read-only', data: `rt:l:${pendingId}:ro` },
   ]
-  if (withOpencode) row.push({ text: 'opencode', data: `rt:l:${pendingId}:ofull` })
+  if (hasOthers) row.push({ text: PROFILE_MORE_LABEL, data: `rt:q:${pendingId}` })
   row.push({ text: OTHER_LABEL, data: `rt:o:${pendingId}` })
   return [row]
 }
@@ -341,7 +362,14 @@ export type RouteCallback =
   | { kind: 'f' | 'r'; pendingId: string; idx: number }
   | { kind: 'p'; pendingId: string; page: number }
   | { kind: 'm'; pendingId: string; mode: RouteMode }
-  | { kind: 'l'; pendingId: string; readOnly: boolean; agent: AgentKind }
+  | { kind: 'q'; pendingId: string }
+  | { kind: 'l'; pendingId: string; readOnly: boolean; profile: LaunchProfile }
+  // The [Resume] button of a pi crash notice: pendingId is a resume list entry (`rt:u:<8 hex>`), not a route.
+  | { kind: 'u'; pendingId: string }
+
+// The profile a launch button names: the default (autoStartProfile), a position in the profile list, or a name (old
+// `ofull`/`oro` buttons name opencode).
+export type LaunchProfile = { kind: 'default' } | { kind: 'index'; idx: number } | { kind: 'name'; name: string }
 
 export function parseRouteCallback(data: string): RouteCallback | null {
   const a = /^rt:([wnyok]):([0-9a-f]{8})$/.exec(data)
@@ -352,8 +380,17 @@ export function parseRouteCallback(data: string): RouteCallback | null {
   if (p) return { kind: 'p', pendingId: p[1], page: Number(p[2]) }
   const c = /^rt:m:([0-9a-f]{8}):(quick|read|web)$/.exec(data)
   if (c) return { kind: 'm', pendingId: c[1], mode: c[2] as RouteMode }
+  const q = /^rt:q:([0-9a-f]{8})$/.exec(data)
+  if (q) return { kind: 'q', pendingId: q[1] }
+  const u = /^rt:u:([0-9a-f]{8})$/.exec(data)
+  if (u) return { kind: 'u', pendingId: u[1] }
   const d = /^rt:l:([0-9a-f]{8}):(ro|full|oro|ofull)$/.exec(data)
-  if (d) return { kind: 'l', pendingId: d[1], readOnly: d[2] === 'ro' || d[2] === 'oro', agent: d[2].startsWith('o') ? 'opencode' : 'claude' }
+  if (d) {
+    const old = d[2].startsWith('o')
+    return { kind: 'l', pendingId: d[1], readOnly: d[2] === 'ro' || d[2] === 'oro', profile: old ? { kind: 'name', name: 'opencode' } : { kind: 'default' } }
+  }
+  const e = /^rt:l:([0-9a-f]{8}):(\d{1,2}):(ro|full)$/.exec(data)
+  if (e) return { kind: 'l', pendingId: e[1], readOnly: e[3] === 'ro', profile: { kind: 'index', idx: Number(e[2]) } }
   return null
 }
 
@@ -549,6 +586,8 @@ export function helpText(w: Words): string {
     `${s}oc: pick an older opencode desk session to attach (in a folder ${w.thread}, that folder's)`,
     `${s}usage: mode runs and cost today and this week, with the quota pace`,
     `${s}model [name|default]: the model new sessions start with (running ones keep theirs)`,
+    `${s}profiles: the profiles a start can use (name, engine, model, backend, aliases)`,
+    `${s}backends: the local model servers: up or down, sessions, stop one with ${s}backends stop <name>`,
     `${s}digest [date] — summary (if the digest addon is on)`,
     `${s}addons: list, enable or disable addons`,
     `${s}away: send everything here`,

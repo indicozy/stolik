@@ -2,10 +2,11 @@
 // Pure: no I/O. Only General messages are parsed; inside a session topic nothing is (ticket 07).
 // Also here: name matching for `to` and `new` (matchName), and the legacy note reader kept for test/notes.test.ts.
 
-export type PrefixKind = 'to' | 'new' | 'oc' | 'note' | 'quick' | 'read' | 'web'
+// 'profile' is a profile alias used as a prefix ("qw stolik: hi"); its word is in `word`.
+export type PrefixKind = 'to' | 'new' | 'oc' | 'profile' | 'note' | 'quick' | 'read' | 'web'
 
 // `name` is set for the kinds that take one (to, new); it is absent when the name is empty.
-export type Prefix = { kind: PrefixKind; name?: string; body: string }
+export type Prefix = { kind: PrefixKind; name?: string; body: string; word?: string }
 
 // The words per kind, lower case. Spoken forms with a second word ("quick question", "web search", "send to") are
 // listed as phrases; whitespace inside a phrase matches any run of spaces.
@@ -13,13 +14,14 @@ export const PREFIX_WORDS: Readonly<Record<PrefixKind, readonly string[]>> = {
   to: ['to', 'send to', 'отправь в'],
   new: ['new', 'новая', 'новый'],
   oc: ['oc', 'opencode'],
+  profile: [],
   note: ['note', 'заметка', 'запиши'],
   quick: ['quick', 'quick question', 'question', 'вопрос', 'быстро'],
   read: ['read', 'check', 'почитай', 'проверь'],
   web: ['web', 'web search', 'search', 'поиск', 'загугли'],
 }
 
-const NAME_KINDS: ReadonlySet<PrefixKind> = new Set(['to', 'new', 'oc'])
+const NAME_KINDS: ReadonlySet<PrefixKind> = new Set(['to', 'new', 'oc', 'profile'])
 
 // The phrases that start opencode after the word "new" ("new oc stolik: hi"). They are oc, not new.
 const OC_PHRASES: readonly string[] = ['new oc', 'new opencode']
@@ -75,11 +77,29 @@ function splitBody(rest: string): { body: string } | null {
   return after === null ? null : { body: after.trim() }
 }
 
+// A profile alias is a prefix only with a name after it, like the built-in name kinds. Built-in words always win.
+function parseAliasPrefix(text: string, aliases: readonly string[]): Prefix | null {
+  if (aliases.length === 0) return null
+  const re = new RegExp(
+    `^\\s*(${[...new Set(aliases.map((a) => normWord(a)))]
+      .sort((a, b) => b.length - a.length)
+      .map((a) => escapeRe(a).replace(/ /g, '\\s+'))
+      .join('|')})(?![\\p{L}\\p{N}_])`,
+    'iu',
+  )
+  const m = re.exec(text)
+  if (!m) return null
+  const parts = splitName(text.slice(m[0].length))
+  if (!parts || parts.name === undefined) return null
+  return { kind: 'profile', word: normWord(m[1]), name: parts.name, body: parts.body }
+}
+
 // The prefix of a General message, or null. The word is case-insensitive, must be followed by a colon, comma or
 // dash, and must start the message (after whitespace). "note that the build failed" has no separator, so it is not a prefix.
-export function parsePrefix(text: string): Prefix | null {
+// `aliases` are the profile aliases (lower case words) that also start a prefix. Empty by default.
+export function parsePrefix(text: string, aliases: readonly string[] = []): Prefix | null {
   const w = WORD_RE.exec(text)
-  if (!w) return null
+  if (!w) return parseAliasPrefix(text, aliases)
   const kind = PHRASE_KIND.get(normWord(w[1]))
   if (!kind) return null
   const rest = text.slice(w[0].length)
@@ -96,8 +116,8 @@ export function parsePrefix(text: string): Prefix | null {
 
 // The entry point for a General message (text or a voice transcript). Inside a session topic the caller does not
 // call it at all.
-export function parseGeneral(text: string): Prefix | null {
-  return text === '' ? null : parsePrefix(text)
+export function parseGeneral(text: string, aliases: readonly string[] = []): Prefix | null {
+  return text === '' ? null : parsePrefix(text, aliases)
 }
 
 // ---------- name matching ----------

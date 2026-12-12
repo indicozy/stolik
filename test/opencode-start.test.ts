@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { ButtonPress } from '../src/brain/chat-types.ts'
 import { parsePrefix } from '../src/brain/prefixes.ts'
-import { launchRows, parseRouteCallback, startRows } from '../src/router/state.ts'
+import { launchRows, parseRouteCallback, profileRows, startRows } from '../src/router/state.ts'
 import { FakeAgent, HOME, OWNER, flush, harness, textFrom } from './helpers/fakes.ts'
 import { tgMsg } from '../src/adapters/chat/tg-ids.ts'
 
@@ -37,29 +37,39 @@ test('parsePrefix: oc with no project is not a prefix, so the message routes as 
   assert.equal(parsePrefix('new oc: hi'), null)
 })
 
-test('parseRouteCallback: the harness is in the callback data (ofull and oro are opencode)', () => {
-  assert.deepEqual(parseRouteCallback('rt:l:0123abcd:ofull'), { kind: 'l', pendingId: '0123abcd', readOnly: false, agent: 'opencode' })
-  assert.deepEqual(parseRouteCallback('rt:l:0123abcd:oro'), { kind: 'l', pendingId: '0123abcd', readOnly: true, agent: 'opencode' })
-  assert.deepEqual(parseRouteCallback('rt:l:0123abcd:ro'), { kind: 'l', pendingId: '0123abcd', readOnly: true, agent: 'claude' })
-  assert.deepEqual(parseRouteCallback('rt:l:0123abcd:full'), { kind: 'l', pendingId: '0123abcd', readOnly: false, agent: 'claude' })
+test('parseRouteCallback: the default profile, a list index, Profile…, and the old ofull/oro buttons (opencode)', () => {
+  assert.deepEqual(parseRouteCallback('rt:l:0123abcd:ofull'), { kind: 'l', pendingId: '0123abcd', readOnly: false, profile: { kind: 'name', name: 'opencode' } })
+  assert.deepEqual(parseRouteCallback('rt:l:0123abcd:oro'), { kind: 'l', pendingId: '0123abcd', readOnly: true, profile: { kind: 'name', name: 'opencode' } })
+  assert.deepEqual(parseRouteCallback('rt:l:0123abcd:ro'), { kind: 'l', pendingId: '0123abcd', readOnly: true, profile: { kind: 'default' } })
+  assert.deepEqual(parseRouteCallback('rt:l:0123abcd:full'), { kind: 'l', pendingId: '0123abcd', readOnly: false, profile: { kind: 'default' } })
+  assert.deepEqual(parseRouteCallback('rt:l:0123abcd:2:ro'), { kind: 'l', pendingId: '0123abcd', readOnly: true, profile: { kind: 'index', idx: 2 } })
+  assert.deepEqual(parseRouteCallback('rt:q:0123abcd'), { kind: 'q', pendingId: '0123abcd' })
   assert.equal(parseRouteCallback('rt:l:0123abcd:x'), null)
 })
 
-test('launchRows and startRows: the harness labels; opencode buttons only when the backend runs', () => {
-  assert.deepEqual(launchRows('0a1b2c3d', true), [
+test('launchRows and startRows: the default profile buttons; Profile… only when more than one profile runs', () => {
+  assert.deepEqual(launchRows('0a1b2c3d', 'Claude', true), [
     [{ text: 'Claude', data: 'rt:l:0a1b2c3d:full' }, { text: 'Claude read-only', data: 'rt:l:0a1b2c3d:ro' }],
-    [{ text: 'opencode', data: 'rt:l:0a1b2c3d:ofull' }, { text: 'opencode plan', data: 'rt:l:0a1b2c3d:oro' }],
+    [{ text: 'Profile…', data: 'rt:q:0a1b2c3d' }],
   ])
-  assert.deepEqual(launchRows('0a1b2c3d', false), [
+  assert.deepEqual(launchRows('0a1b2c3d', 'Claude', false), [
     [{ text: 'Claude', data: 'rt:l:0a1b2c3d:full' }, { text: 'Claude read-only', data: 'rt:l:0a1b2c3d:ro' }],
   ])
   assert.deepEqual(startRows('0a1b2c3d', true)[0].map((b) => [b.text, b.data]), [
     ['Full', 'rt:l:0a1b2c3d:full'],
     ['👁 Read-only', 'rt:l:0a1b2c3d:ro'],
-    ['opencode', 'rt:l:0a1b2c3d:ofull'],
+    ['Profile…', 'rt:q:0a1b2c3d'],
     ['Other…', 'rt:o:0a1b2c3d'],
   ])
   assert.deepEqual(startRows('0a1b2c3d', false)[0].map((b) => b.text), ['Full', '👁 Read-only', 'Other…'])
+})
+
+test('profileRows: one row per profile with its list index; at most eight rows', () => {
+  assert.deepEqual(profileRows('0a1b2c3d', ['claude', 'opencode']), [
+    [{ text: 'claude', data: 'rt:l:0a1b2c3d:0:full' }, { text: 'claude read-only', data: 'rt:l:0a1b2c3d:0:ro' }],
+    [{ text: 'opencode', data: 'rt:l:0a1b2c3d:1:full' }, { text: 'opencode read-only', data: 'rt:l:0a1b2c3d:1:ro' }],
+  ])
+  assert.equal(profileRows('0a1b2c3d', Array.from({ length: 10 }, (_, i) => `p${i}`)).length, 8)
 })
 
 test('oc stolik: hi starts opencode in full at once, and Claude does not start', async () => {
@@ -86,15 +96,50 @@ test('new stolik: hi asks first; the Claude button starts Claude only', async ()
   assert.deepEqual(opencodeAgent.startedSessions, [])
 })
 
-test('the opencode plan button starts opencode with its plan agent', async () => {
+test('the opencode profile starts opencode with its plan agent (Profile… list, then its read-only button)', async () => {
   const opencodeAgent = new FakeAgent()
   const h = harness({ opencodeAgent })
   await h.router.start()
   trustStolik(h)
-  await h.chat.inbound(textFrom('new stolik: hi', { messageId: tgMsg(82) }))
+  await h.chat.inbound(textFrom('new stolik: hi', { messageId: tgMsg(85) }))
   const prompt = h.chat.sent.find((s) => s.text === 'Start stolik: read-only or full?')!
-  await tap(h, prompt.opts!.rows![1][1].data, prompt.id) // opencode plan
+  await tap(h, prompt.opts!.rows![1][0].data, prompt.id) // Profile…
+  const list = h.chat.rowEdits.at(-1)!
+  assert.deepEqual(list.rows.map((r) => r.map((b) => b.text)), [['claude', 'claude read-only'], ['opencode', 'opencode read-only']])
+  await tap(h, list.rows[1][1].data, prompt.id) // opencode read-only (plan)
   assert.deepEqual(opencodeAgent.startedSessions, [{ project: 'stolik', dir: STOLIK, extra: ['--agent', 'plan'] }])
+  assert.deepEqual(h.agent.startedSessions, [])
+})
+
+test('a profile list index starts that profile; an index past the list is refused', async () => {
+  const opencodeAgent = new FakeAgent()
+  const h = harness({ opencodeAgent })
+  await h.router.start()
+  trustStolik(h)
+  await h.chat.inbound(textFrom('new stolik: hi', { messageId: tgMsg(86) }))
+  const prompt = h.chat.sent.find((s) => s.text === 'Start stolik: read-only or full?')!
+  const pid = prompt.opts!.rows![0][0].data.split(':')[2]
+  await tap(h, `rt:l:${pid}:9:full`, prompt.id)
+  assert.deepEqual(h.chat.answers.at(-1)?.text, 'That profile list is out of date. Start again.')
+  assert.deepEqual(h.agent.startedSessions, [])
+  assert.deepEqual(opencodeAgent.startedSessions, [])
+  await tap(h, `rt:q:${pid}`, prompt.id)
+  await tap(h, `rt:l:${pid}:0:full`, prompt.id) // claude by index
+  assert.deepEqual(h.agent.startedSessions, [{ project: 'stolik', dir: STOLIK, extra: [] }])
+  assert.deepEqual(opencodeAgent.startedSessions, [])
+
+})
+
+test('an old ofull button (sent before the profile list) still starts opencode', async () => {
+  const opencodeAgent = new FakeAgent()
+  const h = harness({ opencodeAgent })
+  await h.router.start()
+  trustStolik(h)
+  await h.chat.inbound(textFrom('new stolik: hi', { messageId: tgMsg(88) }))
+  const prompt = h.chat.sent.find((s) => s.text === 'Start stolik: read-only or full?')!
+  const pid = prompt.opts!.rows![0][0].data.split(':')[2]
+  await tap(h, `rt:l:${pid}:ofull`, prompt.id)
+  assert.deepEqual(opencodeAgent.startedSessions, [{ project: 'stolik', dir: STOLIK, extra: [] }])
   assert.deepEqual(h.agent.startedSessions, [])
 })
 

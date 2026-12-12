@@ -10,7 +10,7 @@ export const RESUME_PENDING_CAP = 20
 const LABEL_MAX = 64
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-export type ResumeState = 'ended' | 'live-channel' | 'live-no-channel'
+export type ResumeState = 'ended' | 'live-channel' | 'live-no-channel' | 'live-pi'
 
 // What the scanner reads from one transcript. `path` is the file it came from.
 export type TranscriptMeta = {
@@ -20,6 +20,10 @@ export type TranscriptMeta = {
   title: string
   mtime: number
   entrypoint: string | null
+  // pi sessions only: the profile name the session runs under.
+  profile?: string
+  // pi sessions only: the session was started read-only (a missing sidecar field counts as read-only).
+  readOnly?: boolean
 }
 
 export type ResumeItem = {
@@ -29,7 +33,15 @@ export type ResumeItem = {
   title: string
   lastActive: number
   state: ResumeState
+  // Which engine the session runs on: 'claude' (a transcript) or 'pi' (a pi state file).
+  engine: 'claude' | 'pi'
+  profile?: string
+  // pi only: a resume keeps the read-only choice of the run.
+  readOnly?: boolean
 }
+
+// A pi state id (the session's resume key) is a file name; a UUID is a Claude session id, so it is never a pi one.
+export const PI_STATE_ID_RE = /^[A-Za-z0-9._-]+$/
 
 export function isResumeId(id: string): boolean {
   return UUID_RE.test(id)
@@ -51,31 +63,47 @@ export function pickTitle(parts: { aiTitle?: string | null; lastPrompt?: string 
   return '(untitled session)'
 }
 
-// Newest first, at most RESUME_LIST_MAX. Keeps only interactive (entrypoint cli) transcripts with a usable id and
-// cwd. A session id that is live in a channel session is 'live-channel'; live without one is 'live-no-channel'.
+// Newest first, at most RESUME_LIST_MAX. Keeps only interactive (entrypoint cli) Claude transcripts with a usable id and
+// cwd, and pi state entries (entrypoint pi) with a pi state id. A Claude session id that is live in a channel session is
+// 'live-channel'; live without one is 'live-no-channel'. A pi state id in piLiveIds is 'live-pi'.
 export function listResumable(
   entries: readonly TranscriptMeta[],
   liveSessionIds: ReadonlySet<string>,
   channelSessionIds: ReadonlySet<string>,
   now: number,
+  piLiveIds: ReadonlySet<string> = new Set(),
 ): ResumeItem[] {
   const newest = new Map<string, TranscriptMeta>()
   for (const e of entries) {
-    if (!isResumeId(e.id) || e.entrypoint !== 'cli' || e.cwd === '') continue
-    const prev = newest.get(e.id)
-    if (!prev || e.mtime > prev.mtime) newest.set(e.id, e)
+    const ok =
+      e.entrypoint === 'pi'
+        ? PI_STATE_ID_RE.test(e.id) && !isResumeId(e.id) && e.cwd !== ''
+        : isResumeId(e.id) && e.entrypoint === 'cli' && e.cwd !== ''
+    if (!ok) continue
+    const key = `${e.entrypoint}:${e.id}`
+    const prev = newest.get(key)
+    if (!prev || e.mtime > prev.mtime) newest.set(key, e)
   }
   return [...newest.values()]
     .sort((a, b) => b.mtime - a.mtime)
     .slice(0, RESUME_LIST_MAX)
-    .map((e) => ({
-      id: e.id,
-      path: e.path,
-      cwd: e.cwd,
-      title: e.title,
-      lastActive: Math.min(e.mtime, now),
-      state: channelSessionIds.has(e.id) ? 'live-channel' : liveSessionIds.has(e.id) ? 'live-no-channel' : 'ended',
-    }))
+    .map((e) => {
+      const pi = e.entrypoint === 'pi'
+      const state: ResumeState = pi
+        ? piLiveIds.has(e.id) ? 'live-pi' : 'ended'
+        : channelSessionIds.has(e.id) ? 'live-channel' : liveSessionIds.has(e.id) ? 'live-no-channel' : 'ended'
+      return {
+        id: e.id,
+        path: e.path,
+        cwd: e.cwd,
+        title: e.title,
+        lastActive: Math.min(e.mtime, now),
+        state,
+        engine: pi ? 'pi' : 'claude',
+        ...(pi && e.profile !== undefined ? { profile: e.profile } : {}),
+        ...(pi ? { readOnly: e.readOnly !== false } : {}),
+      }
+    })
 }
 
 // The channel session that runs transcript `id`: its hook reported the id, or its live pid is the one that
@@ -102,6 +130,7 @@ const STATE_MARK: Record<ResumeState, string> = {
   ended: '',
   'live-channel': ' · live',
   'live-no-channel': ' · live, no channel',
+  'live-pi': ' · live',
 }
 
 // Button text: "title · folder · 3 h ago" plus the live mark. Only the title is shortened, to fit Telegram's

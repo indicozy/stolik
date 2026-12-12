@@ -1,5 +1,5 @@
 // Router socket handlers: messages from channel servers and hooks (register, reply, permission, hook, notify, ctl).
-import type { AskMsg, ChClose, ChPermReq, ChRegister, ChReply, HookMsg, NotifyMsg } from '../../adapters/channel/protocol.ts'
+import type { AskMsg, ChClose, ChPermReq, ChRegister, ChReply, ChTurn, HookMsg, NotifyMsg } from '../../adapters/channel/protocol.ts'
 import type { SocketConn } from '../../ports.ts'
 import type { MessageId, SendTarget } from '../../brain/chat-types.ts'
 import { onAsk, dropAsk, endAsk, noteAskMessage, onAskResolved } from './ask.ts'
@@ -17,6 +17,7 @@ import { onE2e } from './e2e.ts'
 import { closeSession } from '../close.ts'
 import { advance } from '../reactions.ts'
 import { announceTerminated, inTopic, onSessionRegistered, sendTarget } from '../topics.ts'
+import { notifyCrash } from './resume.ts'
 import { detachedSession, markNotification, markPrompt, markStop, notificationText, permissionPromptText, permissionRedacted, shouldDeliverReply, stopForwardText, SPAWN_FLUSH_DELAY_MS, validSessionId, type PermissionDetails, type Session } from '../state.ts'
 import type { RecentPerm } from '../shared.ts'
 import type { Router } from '../core.ts'
@@ -61,6 +62,8 @@ export function onSocket(router: Router, conn: SocketConn, msg: any): void {
     case 'ask_resolved':
       if (typeof msg.raceId === 'string' && typeof msg.verdict === 'string') onAskResolved(router, msg.raceId.slice(0, 100), msg.verdict.slice(0, 1000))
       return
+    case 'turn':
+      return onTurn(router, conn, msg as ChTurn)
     case 'e2e':
       return onE2e(router, conn, msg)
   }
@@ -87,10 +90,13 @@ export function onSocketClose(router: Router, conn: SocketConn): void {
   const key = detachAny(router, conn)
   if (s && key !== null) s.connected = false
   // The sweep would find a dead session later; this check is for speed, and it only acts on a process that is gone.
-  if (s?.pendingTg) {
+  // A pi session has no pid to check here: its host is gone when it is not connected (a crash, see notifyCrash).
+  if (s && (s.pendingTg || s.agent === 'pi')) {
     router.clock.setTimer(() => {
-      if (s.pid === null || router.platform.pidAlive(s.pid) || router.agentFor(s.key).isConnected(s.key)) return
+      if (router.agentFor(s.key).isConnected(s.key)) return
+      if (s.pid === null ? s.agent !== 'pi' : router.platform.pidAlive(s.pid)) return
       announceTerminated(router, s)
+      notifyCrash(router, s)
     }, TERMINATED_CHECK_MS)
   }
 }
@@ -100,31 +106,65 @@ export function bind(router: Router, conn: SocketConn, s: Session): void {
   router.connSession.set(conn, s)
 }
 
+// A turn message from a pi host: a turn started or ended. The backend records it for idle close, and the session is active now.
+export function onTurn(router: Router, conn: SocketConn, msg: ChTurn): void {
+  const s = router.connSession.get(conn)
+  if (!s || s.agent !== 'pi' || typeof msg.busy !== 'boolean' || !router.hasAgent('pi')) return
+  // The host's clock is not trusted past now: a future `at` would keep the session "recently active" forever.
+  const now = router.clock.now()
+  const at = typeof msg.at === 'number' && Number.isFinite(msg.at) ? Math.min(msg.at, now) : now
+  router.agentOf('pi').noteTurn?.(s.key, msg.busy, at)
+  s.lastActive = now
+  s.lastActiveBy = 'turn'
+}
+
+// The profile a restored hold runs: its own profile when that still exists, else one on the same backend, else the current one.
+function heldProfile(router: Router, backend: string, profile: string, current: string): string {
+  if (router.profiles.profiles.has(profile)) return profile
+  for (const [name, p] of router.profiles.profiles) if (p.backend === backend) return name
+  return current
+}
+
 export function onRegister(router: Router, conn: SocketConn, msg: ChRegister): void {
-  const opencode = msg.agent === 'opencode'
-  if (opencode && !router.hasAgent('opencode')) {
-    // An opencode session with no opencode backend in this router: refused like a print-mode claude.
+  // An opencode or pi session registers with its agent name and the pid of its own process (no claude process).
+  const backend: 'claude' | 'opencode' | 'pi' = msg.agent === 'opencode' ? 'opencode' : msg.agent === 'pi' ? 'pi' : 'claude'
+  if (backend !== 'claude' && !router.hasAgent(backend)) {
+    // A session of a backend this router does not have: refused like a print-mode claude.
     conn.send({ t: 'registered', name: '' })
-    router.audit.event({ event: 'register_ignored', reason: 'no-opencode-backend' })
+    router.audit.event({ event: 'register_ignored', reason: `no-${backend}-backend` })
     return
   }
-  const pidField = opencode ? msg.agentPid : msg.claudePid
-  const pid = typeof pidField === 'number' ? pidField : null
-  // An opencode session has no claude process to check: its pid is the opencode process.
-  if (!opencode && !router.agent.isInteractive(pid)) {
+  // A pid from a non-claude host is signalled later (kill, pidAlive): only an integer above 1 is kept (0 and -1 address groups).
+  const pid = backend !== 'claude'
+    ? (Number.isInteger(msg.agentPid) && msg.agentPid! > 1 ? msg.agentPid! : null)
+    : (typeof msg.claudePid === 'number' ? msg.claudePid : null)
+  // A non-claude session has no claude process to check.
+  if (backend === 'claude' && !router.agent.isInteractive(pid)) {
     // Non-interactive claude (print mode): no session, no routing, no /list entry.
     conn.send({ t: 'registered', name: '' })
     router.audit.event({ event: 'register_ignored', reason: 'non-interactive' })
     return
   }
-  const s = router.registry.registerChannel(procRef(pid, (p) => router.platform.processStart(p)), str(msg.cwd) ?? '', router.clock.now(), opencode ? 'opencode' : 'claude')
+  const s = router.registry.registerChannel(procRef(pid, (p) => router.platform.processStart(p)), str(msg.cwd) ?? '', router.clock.now(), backend)
   // The kind is set by the registry before bind, so the connection is attached to the backend of that kind.
   bind(router, conn, s)
   const spawnToken = str(msg.spawnToken) ?? null
-  if (opencode && spawnToken !== null) router.agentOf('opencode').bindToken?.(s.key, spawnToken)
+  // A session that ran before a router restart: its restored hold gives it back its backend and profile, so its end releases the slot.
+  const held = spawnToken !== null ? router.backendPool?.claimRestored(spawnToken) ?? null : null
+  if (held && spawnToken !== null) {
+    s.backendKey = spawnToken
+    s.profile = heldProfile(router, held.backend, held.profile, s.profile)
+  }
+  if (backend !== 'claude' && spawnToken !== null) router.agentOf(backend).bindToken?.(s.key, spawnToken)
+  if (backend !== 'claude' && pid !== null) router.agentOf(backend).notePid?.(s.key, pid)
+  // A session that outlived a router restart has no tmux name in the router yet: the backend's record has it.
+  if (backend !== 'claude') {
+    const tn = router.agentOf(backend).tmuxOf?.(s.key)
+    if (tn && !router.tmuxBySession.has(s.key)) router.tmuxBySession.set(s.key, tn)
+  }
   conn.send({ t: 'registered', name: s.name })
   // Only the spawn this register belongs to (by its token) takes a queue; a stopped start's late register is counted.
-  const claim = claimSpawn(router, router.platform.realpath(s.cwd), spawnToken, pid, opencode ? 'opencode' : 'claude')
+  const claim = claimSpawn(router, router.platform.realpath(s.cwd), spawnToken, pid, backend)
   if (claim?.kind === 'late') s.spawned = true
   const queue = claim?.kind === 'queue' ? claim.q : null
   void onSessionRegistered(router, s)

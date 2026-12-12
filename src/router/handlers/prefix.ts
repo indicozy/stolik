@@ -8,7 +8,7 @@ import { say, traceInbound } from '../send.ts'
 import type { Prepared } from '../shared.ts'
 import { liveSummary, type Session } from '../state.ts'
 import { noteViaAddon, saveNote } from './notes.ts'
-import { OC_USAGE, askWhich, runModeText, startNewFromPrefix, startOpencodeFromPrefix } from './route.ts'
+import { OC_USAGE, askWhich, runModeText, startNewFromPrefix, startProfileFromPrefix } from './route.ts'
 import type { Router } from '../core.ts'
 
 export const TO_USAGE = 'Usage: to <name>: <text>. <name> is a session name (see /list).'
@@ -30,7 +30,10 @@ export async function runPrefix(router: Router, p: Prefix, m: Inbound, prepared?
       return startNewFromPrefix(router, p.name, p.body, m, prepared)
     case 'oc':
       if (p.name === undefined) return say(router, OC_USAGE, m.messageId)
-      return startOpencodeFromPrefix(router, p.name, p.body, m, prepared)
+      return startProfileFromPrefix(router, 'opencode', p.name, p.body, m, prepared)
+    case 'profile':
+      if (p.word === undefined || p.name === undefined) return say(router, OC_USAGE, m.messageId)
+      return startProfileFromPrefix(router, p.word, p.name, p.body, m, prepared)
     case 'quick':
     case 'read':
     case 'web':

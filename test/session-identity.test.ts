@@ -225,8 +225,8 @@ test('a /resume reserves its transcript and its folder before the start; both ar
   const id = '11111111-2222-4333-8444-555555555555'
   const item = { id, path: '/fake/a.jsonl', cwd: PROJ, title: 'Fix the parser', lastActive: 0, state: 'ended' as const }
   let release: (name: string) => void = () => {}
-  h.agent.startSession = (_p: string, _d: string, _x: readonly string[] = [], token?: string) => {
-    if (token !== undefined) h.agent.spawnTokens.push(token)
+  h.agent.startSession = (spec: { spawnToken: string }) => {
+    h.agent.spawnTokens.push(spec.spawnToken)
     return new Promise<string>((r) => (release = r))
   }
 

@@ -18,7 +18,7 @@ import { join } from 'node:path'
 import type { SessionKey } from '../../brain/sessions.ts'
 import type { TranscriptMeta } from '../../brain/resume.ts'
 import { hasTrustAccepted, trustedDirs } from '../../router/state.ts'
-import type { AgentBackend, AgentEvent, SocketConn, SocketHandler } from '../../ports.ts'
+import type { AgentBackend, AgentEvent, SocketConn, SocketHandler, StartSpec } from '../../ports.ts'
 import type { AskDecision, AskResult } from '../channel/protocol.ts'
 import { LineConn } from '../channel/ipc.ts'
 import { closeSocketServer, startSocketServer } from '../channel/server.ts'
@@ -54,6 +54,21 @@ class LineSocket implements SocketConn {
   get destroyed(): boolean {
     return this.line.socket.destroyed
   }
+}
+
+// The arguments of a Claude Code start: a resume takes only `--resume <id>`; otherwise the profile's model (if any) comes
+// first, then plan mode for a read-only start. Pure, so the argv is testable.
+export function claudeArgs(spec: StartSpec): string[] {
+  if (spec.resumeId !== undefined) return ['--resume', spec.resumeId]
+  const args: string[] = []
+  if (spec.profile.model !== null) args.push('--model', spec.profile.model)
+  if (spec.readOnly) args.push('--permission-mode', 'plan')
+  return args
+}
+
+// The profile's env as NAME=VALUE pairs for the tmux session.
+function claudeEnv(spec: StartSpec): string[] {
+  return Object.entries(spec.profile.env ?? {}).map(([k, v]) => `${k}=${v}`)
 }
 
 export class ClaudeCodeBackend implements AgentBackend {
@@ -145,13 +160,13 @@ export class ClaudeCodeBackend implements AgentBackend {
     conn.end()
   }
 
-  startSession(project: string, dir: string, extraArgs: readonly string[] = [], spawnToken?: string): Promise<string> {
-    return startTmux(project, dir, extraArgs, undefined, spawnToken ?? null)
+  startSession(spec: StartSpec): Promise<string> {
+    return startTmux(spec.project, spec.dir, claudeArgs(spec), undefined, spec.spawnToken, undefined, { env: claudeEnv(spec) })
   }
 
   // The command line startSession runs (forensics): tmux new-session with the launcher and its arguments.
-  startCommand(project: string, dir: string, extraArgs: readonly string[] = []): string[] {
-    return ['tmux', ...tmuxNewSessionArgs(tmuxNameFor(project), dir, extraArgs)]
+  startCommand(spec: StartSpec): string[] {
+    return ['tmux', ...tmuxNewSessionArgs(tmuxNameFor(spec.project), spec.dir, claudeArgs(spec), undefined, null, undefined, claudeEnv(spec))]
   }
 
   async killSession(name: string): Promise<void> {

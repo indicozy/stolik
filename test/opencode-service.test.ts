@@ -363,6 +363,48 @@ test('a catch-up turn-ended and the buffered live end of the same turn give one 
   ])
 })
 
+test('a catch-up end on connection 1, a drop before its live copy: the reconnect keeps the mark, one turn-ended', async (t) => {
+  const svc = await fakeService(t, { sessions: { ses_1: 100 } })
+  const { backend, events } = backendFor(t, svc.port, tempDir(t))
+  const key = backend.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
+  // The baseline (idle 100) is read at attach; the turn then ends before the first connection's catch-up runs.
+  await waitFor(() => svc.seen.some((s) => s.path === '/api/session/ses_1'))
+  svc.cfg.sessions = { ses_1: 200 }
+  await backend.start(HANDLER)
+  await waitFor(() => events.some((e) => e.type === 'turn-ended'))
+  const before = svc.seen.filter((s) => s.path === '/api/session/ses_1').length
+  svc.drop()
+  await waitFor(() => svc.seen.filter((s) => s.path === '/api/session/ses_1').length > before)
+  await waitFor(() => svc.streamUp())
+  svc.send([succeeded('ses_1')])
+  await new Promise((r) => setTimeout(r, 150))
+  assert.deepEqual(events.filter((e) => e.type === 'turn-ended'), [
+    { type: 'turn-ended', key, stopHookActive: false, lastMessage: null, fromChat: false, keepPending: false },
+  ])
+})
+
+test('a mark from an earlier connection is dropped when the session runs during the reconnect: a new turn ends', async (t) => {
+  const svc = await fakeService(t, { sessions: { ses_1: 100 } })
+  const { backend, events } = backendFor(t, svc.port, tempDir(t))
+  const key = backend.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
+  await waitFor(() => svc.seen.some((s) => s.path === '/api/session/ses_1'))
+  svc.cfg.sessions = { ses_1: 200 }
+  await backend.start(HANDLER)
+  await waitFor(() => events.some((e) => e.type === 'turn-ended'))
+  // A new turn runs while the stream is down: the reconnect sees the session active, so its end is a new one.
+  svc.cfg.active = ['ses_1']
+  const before = svc.seen.filter((s) => s.path === '/api/session/ses_1').length
+  svc.drop()
+  await waitFor(() => svc.seen.filter((s) => s.path === '/api/session/ses_1').length > before)
+  await waitFor(() => svc.streamUp())
+  svc.cfg.active = []
+  svc.send([succeeded('ses_1')])
+  await waitFor(() => events.filter((e) => e.type === 'turn-ended').length === 2)
+  const ends = events.filter((e) => e.type === 'turn-ended')
+  assert.equal(ends.length, 2)
+  assert.equal(ends[1].key, key)
+})
+
 test('a fact that throws is logged and skipped: the rest of its chunk and the stream go on', async (t) => {
   const svc = await fakeService(t)
   const { backend, events } = backendFor(t, svc.port, tempDir(t), () => {

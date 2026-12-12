@@ -65,7 +65,8 @@ export class OpencodeServiceBackend implements AgentBackend {
   private attachedMap: Map<SessionKey, Attached>
   // When each attached session last ended (ms), for the catch-up after a reconnect.
   private lastEndAt = new Map<SessionKey, number>()
-  // Per stream (reset at each connect): sessions the catch-up emitted an end for, and sessions with a started fact.
+  // catchUpEnded: sessions whose end a catch-up emitted and whose live copy has not been seen; kept across reconnects.
+  // startedSince: per stream.
   private catchUpEnded = new Set<SessionKey>()
   private startedSince = new Set<SessionKey>()
   // The service version last seen, and the versions already noticed.
@@ -127,6 +128,8 @@ export class OpencodeServiceBackend implements AgentBackend {
     this.attachedMap = next
     // A later attach re-baselines from the idle time then.
     this.lastEndAt.delete(key)
+    this.catchUpEnded.delete(key)
+    this.startedSince.delete(key)
     this.tracker.forget(a.id)
   }
 
@@ -183,7 +186,6 @@ export class OpencodeServiceBackend implements AgentBackend {
             this.ep = ep
             wait = RETRY_MIN_MS
             // The catch-up runs before the stream is read. The server may still replay that same end live: handleFact drops it.
-            this.catchUpEnded.clear()
             this.startedSince.clear()
             await this.catchUp(ep, signal)
             await this.read(res.body, ep, signal)
@@ -259,9 +261,18 @@ export class OpencodeServiceBackend implements AgentBackend {
       this.lastEndAt.set(a.key, idle)
       return
     }
-    if (idle <= last) return
+    if (idle <= last) {
+      // No newer end. A mark from an earlier connection stays only while the session is known to be idle: a turn that
+      // runs now started while the stream was down, so its end is a new one.
+      if (this.catchUpEnded.has(a.key)) {
+        const active = await this.activeIds(ep)
+        if (active === null || active.has(a.id)) this.catchUpEnded.delete(a.key)
+      }
+      return
+    }
     const running = await this.activeIds(ep)
     if (running === null) return
+    if (running.has(a.id)) this.catchUpEnded.delete(a.key)
     if (!running.has(a.id)) {
       const lastMessage = await lastAssistantText(ep, this.fetchImpl, a.id)
       this.catchUpEnded.add(a.key)
