@@ -48,12 +48,12 @@ test('parseRouteCallback: the default profile, a list index, Profile…, and the
 })
 
 test('launchRows and startRows: the default profile buttons; Profile… only when more than one profile runs', () => {
-  assert.deepEqual(launchRows('0a1b2c3d', 'claude', true), [
-    [{ text: 'claude', data: 'rt:l:0a1b2c3d:full' }, { text: 'claude read-only', data: 'rt:l:0a1b2c3d:ro' }],
+  assert.deepEqual(launchRows('0a1b2c3d', 'Claude', true), [
+    [{ text: 'Claude', data: 'rt:l:0a1b2c3d:full' }, { text: 'Claude read-only', data: 'rt:l:0a1b2c3d:ro' }],
     [{ text: 'Profile…', data: 'rt:q:0a1b2c3d' }],
   ])
-  assert.deepEqual(launchRows('0a1b2c3d', 'claude', false), [
-    [{ text: 'claude', data: 'rt:l:0a1b2c3d:full' }, { text: 'claude read-only', data: 'rt:l:0a1b2c3d:ro' }],
+  assert.deepEqual(launchRows('0a1b2c3d', 'Claude', false), [
+    [{ text: 'Claude', data: 'rt:l:0a1b2c3d:full' }, { text: 'Claude read-only', data: 'rt:l:0a1b2c3d:ro' }],
   ])
   assert.deepEqual(startRows('0a1b2c3d', true)[0].map((b) => [b.text, b.data]), [
     ['Full', 'rt:l:0a1b2c3d:full'],
@@ -153,7 +153,7 @@ test('without an opencode backend: oc says it is not available and starts nothin
 
   await h.chat.inbound(textFrom('new stolik: hi', { messageId: tgMsg(84) }))
   const prompt = h.chat.sent.find((s) => s.text === 'Start stolik: read-only or full?')!
-  assert.deepEqual(prompt.opts!.rows!.map((r) => r.map((b) => b.text)), [['claude', 'claude read-only']])
+  assert.deepEqual(prompt.opts!.rows!.map((r) => r.map((b) => b.text)), [['Claude', 'Claude read-only']])
 })
 
 test('claudeModel applies to Claude starts only, never to an opencode start', async () => {

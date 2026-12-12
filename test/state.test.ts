@@ -260,11 +260,11 @@ test('folderPageRows: one row per folder on the page (＋ and 👁), the index i
 })
 
 test('launchRows: the default profile full and read-only (the new-prefix question); Profile… only when more than one profile runs', () => {
-  assert.deepEqual(launchRows('0a1b2c3d', 'claude', false), [[
-    { text: 'claude', data: 'rt:l:0a1b2c3d:full' },
-    { text: 'claude read-only', data: 'rt:l:0a1b2c3d:ro' },
+  assert.deepEqual(launchRows('0a1b2c3d', 'Claude', false), [[
+    { text: 'Claude', data: 'rt:l:0a1b2c3d:full' },
+    { text: 'Claude read-only', data: 'rt:l:0a1b2c3d:ro' },
   ]])
-  assert.equal(launchRows('0a1b2c3d', 'claude', true).length, 2)
+  assert.equal(launchRows('0a1b2c3d', 'Claude', true).length, 2)
 })
 
 test('folderLabels: the basename, and parent/basename where two folders share one', () => {

@@ -381,8 +381,10 @@ async function askFolder(router: Router, m: Inbound, prepared: Prepared, folders
 async function askLaunch(router: Router, m: Inbound, prepared: Prepared, dir: string): Promise<void> {
   const id = newRouteId()
   const text = launchText(dir)
+  const def = autoStartProfile(router)
+  const label = def === 'claude' ? 'Claude' : def
   const messageId = await router.chat
-    .sendText(text, { replyTo: m.messageId, ...inboundTarget(router, m), rows: launchRows(id, autoStartProfile(router), availableProfiles(router).length > 1) })
+    .sendText(text, { replyTo: m.messageId, ...inboundTarget(router, m), rows: launchRows(id, label, availableProfiles(router).length > 1) })
     .catch((e) => {
       router.logger.log(`launch prompt failed: ${errMsg(e)}`)
       return null
