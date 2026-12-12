@@ -481,7 +481,7 @@ it('health() makes a fresh GET and updates the status', async t => {
   assert.equal(b.status('big').up, false)
 })
 
-it('restore re-adopts a live, healthy process and arms no grace until a session comes and goes', async t => {
+it('restore re-adopts a live, healthy process and arms a grace timer when no session holds it', async t => {
   const h = await harness()
   t.after(() => h.close())
   h.st.up = true
@@ -490,12 +490,25 @@ it('restore re-adopts a live, healthy process and arms no grace until a session 
   const b = h.open(h.cfg({ graceMinutes: 1 }))
   await b.restore()
   assert.equal(b.status('big').startedByStolik, true)
-  await h.advance(120_000)
-  assert.deepEqual(sigs(h), [], 'no grace timer after a restore')
-  assert.deepEqual(await h.drive(b.acquire('big', 'k1')), { ok: true })
-  b.release('big', 'k1')
   await h.advance(60_000)
-  assert.deepEqual(sigs(h), [[-pid, 'SIGTERM']])
+  assert.deepEqual(sigs(h), [[-pid, 'SIGTERM']], 'the grace after a restore stops an unused backend')
+})
+
+it('restore with a restored hold does not stop the backend before the claim window ends', async t => {
+  const h = await harness()
+  t.after(() => h.close())
+  h.st.up = true
+  const pid = h.addLive()
+  // A restored hold: the session that ran before the restart has not registered yet.
+  h.writeState({ version: 2, backends: { big: { pid, startedAt: `start-${pid}` } }, holds: { tok1: { backend: 'big', profile: '' } } })
+  const b = h.open(h.cfg({ graceMinutes: 1 }))
+  await b.restore()
+  await h.advance(60_000)
+  assert.deepEqual(sigs(h), [], 'no signal while the restored hold is inside its claim window')
+  await h.advance(4 * 60_000)
+  assert.deepEqual(sigs(h), [], 'the claim window ends at 5 minutes; the grace then runs for 1 more')
+  await h.advance(60_000)
+  assert.deepEqual(sigs(h), [[-pid, 'SIGTERM']], 'the grace starts once the claim window ends')
 })
 
 it('restore drops a dead pid and rewrites state.json', async t => {

@@ -136,7 +136,8 @@ export class Backends {
   }
 
   // Re-adopts the backends recorded in state.json whose pid is alive, still has the start time it was spawned with,
-  // and whose health answers. Others are dropped. A re-adopted backend gets no grace timer: its next release arms one.
+  // and whose health answers. Others are dropped. A re-adopted backend with no session gets its grace timer at the end
+  // of restore, so it is stopped if no session comes to use it.
   // The holds (sessions that ran before the restart) count as sessions until they register again or RESTORED_CLAIM_MS passes.
   async restore(): Promise<void> {
     let raw: unknown
@@ -193,6 +194,7 @@ export class Backends {
       }
     }
     if (this.pending.size > 0) this.deps.setTimer(() => this.dropUnclaimed(), RESTORED_CLAIM_MS)
+    for (const name of this.running.keys()) this.maybeGrace(name)
     this.save()
   }
 
