@@ -1,0 +1,217 @@
+// The opencode desk backend (T4a): attach and the attached file, prompts to the service, and the turn facts as events.
+// A fake service on 127.0.0.1:0 scripts the SSE body and answers the prompt; the password is a dummy. No real opencode.
+import './helpers/isolate.ts'
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { OpencodeServiceBackend } from '../src/adapters/agent/opencode-service.ts'
+import type { AgentEvent, SocketHandler } from '../src/ports.ts'
+
+const PW = 'pw-dummy-t4a'
+const HANDLER: SocketHandler = { message() {}, close() {} }
+
+function basic(pw: string): string {
+  return 'Basic ' + Buffer.from(`opencode:${pw}`).toString('base64')
+}
+
+type Seen = { method: string; path: string; auth: string | undefined; body: any }
+type Cfg = { promptStatus?: number; afterPrompt?: object[] }
+
+// A fake service: GET /api/event keeps its SSE response open (send pushes events into it); POST .../prompt answers
+// { data: { id: 'inb_1' } } and then pushes cfg.afterPrompt into the stream, 100 ms later (the answer comes first, as it does live).
+async function fakeService(t: { after: (fn: () => void) => void }, cfg: Cfg = {}) {
+  const seen: Seen[] = []
+  let stream: ServerResponse | null = null
+  const send = (events: object[]) => {
+    for (const e of events) stream?.write(`data: ${JSON.stringify(e)}\n\n`)
+  }
+  const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    let raw = ''
+    req.on('data', (c) => (raw += c))
+    req.on('end', () => {
+      const method = req.method ?? ''
+      const path = req.url ?? ''
+      const body = raw === '' ? undefined : JSON.parse(raw)
+      seen.push({ method, path, auth: req.headers.authorization, body })
+      if (req.headers.authorization !== basic(PW)) {
+        res.writeHead(401, { 'content-type': 'application/json' })
+        return res.end('{"name":"UnauthorizedError"}')
+      }
+      if (method === 'GET' && path.startsWith('/api/event')) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write(': open\n\n')
+        stream = res
+        res.on('close', () => {
+          if (stream === res) stream = null
+        })
+        return
+      }
+      if (method === 'POST' && path.endsWith('/prompt')) {
+        res.writeHead(cfg.promptStatus ?? 200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(cfg.promptStatus ? { name: 'Failed' } : { data: { id: 'inb_1' } }))
+        if (cfg.afterPrompt) setTimeout(() => send(cfg.afterPrompt ?? []), 100)
+        return
+      }
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end('{}')
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as { port: number }).port
+  t.after(() => {
+    server.closeAllConnections()
+    server.close()
+  })
+  return { port, seen, send, streamUp: () => stream !== null }
+}
+
+async function waitFor(cond: () => boolean, ms = 3000): Promise<void> {
+  const end = Date.now() + ms
+  while (!cond()) {
+    if (Date.now() > end) throw new Error('timed out waiting')
+    await new Promise((r) => setTimeout(r, 10))
+  }
+}
+
+function tempDir(t: { after: (fn: () => void) => void }): string {
+  const dir = mkdtempSync(join(tmpdir(), 'oc-service-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+// A backend on the fake service, with its events and undelivered reports collected.
+function backendFor(t: { after: (fn: () => void) => void }, port: number, stateDir: string) {
+  const events: AgentEvent[] = []
+  const errors: Array<{ key: unknown; reason: string }> = []
+  const unattached: string[] = []
+  const backend = new OpencodeServiceBackend({
+    stateDir,
+    resolve: async () => ({ port, password: PW }),
+    onDeliveryError: (key, reason) => errors.push({ key, reason }),
+    onUnattached: (id) => unattached.push(id),
+  })
+  backend.onEvent((e) => events.push(e))
+  t.after(() => void backend.stop())
+  return { backend, events, errors, unattached }
+}
+
+const enqueued = (sessionID: string, inboxID: string, text: string) => ({ type: 'session.inbox.enqueued', data: { sessionID, inboxID, text } })
+const started = (sessionID: string) => ({ type: 'session.execution.started', data: { sessionID } })
+const textEnded = (sessionID: string, text: string) => ({ type: 'session.text.ended', data: { sessionID, text } })
+const succeeded = (sessionID: string) => ({ type: 'session.execution.succeeded', data: { sessionID } })
+
+test('attach, then a prompt posts the path and body with no header text', async (t) => {
+  const svc = await fakeService(t)
+  const { backend } = backendFor(t, svc.port, tempDir(t))
+  const key = backend.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
+  assert.equal(key, 'oc:ses_1')
+  await backend.start(HANDLER)
+  await waitFor(() => backend.isConnected(key))
+  assert.equal(backend.sendToSession(key, 'hi there', {}), true)
+  await waitFor(() => svc.seen.some((s) => s.method === 'POST'))
+  const post = svc.seen.find((s) => s.method === 'POST')!
+  assert.equal(post.path, '/api/session/ses_1/prompt')
+  assert.equal(post.auth, basic(PW))
+  assert.deepEqual(post.body, { text: 'hi there', delivery: 'queue' })
+  assert.ok(!String(post.body.text).includes('[stolik]'))
+})
+
+test('the probed sequence emits user-prompted then turn-ended with fromChat true', async (t) => {
+  const svc = await fakeService(t, {
+    afterPrompt: [enqueued('ses_1', 'inb_1', 'hi'), started('ses_1'), textEnded('ses_1', 'ok.'), succeeded('ses_1')],
+  })
+  const { backend, events, errors } = backendFor(t, svc.port, tempDir(t))
+  const key = backend.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
+  await backend.start(HANDLER)
+  await waitFor(() => backend.isConnected(key))
+  backend.sendToSession(key, 'hi', {})
+  await waitFor(() => events.some((e) => e.type === 'turn-ended'))
+  assert.deepEqual(
+    events.map((e) => e.type),
+    ['user-prompted', 'turn-ended'],
+  )
+  assert.deepEqual(events[1], { type: 'turn-ended', key, stopHookActive: false, lastMessage: 'ok.', fromChat: true, keepPending: false })
+  assert.deepEqual(errors, [])
+})
+
+test('a prompt from the desk itself gives fromChat false', async (t) => {
+  const svc = await fakeService(t)
+  const { backend, events } = backendFor(t, svc.port, tempDir(t))
+  const key = backend.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
+  await backend.start(HANDLER)
+  await waitFor(() => backend.isConnected(key))
+  svc.send([enqueued('ses_1', 'inb_desk', 'from desk'), started('ses_1'), textEnded('ses_1', 'done.'), succeeded('ses_1')])
+  await waitFor(() => events.some((e) => e.type === 'turn-ended'))
+  assert.deepEqual(events[1], { type: 'turn-ended', key, stopHookActive: false, lastMessage: 'done.', fromChat: false, keepPending: false })
+})
+
+test('a failed or interrupted turn is an opencode_failed notification', async (t) => {
+  const svc = await fakeService(t)
+  const { backend, events } = backendFor(t, svc.port, tempDir(t))
+  const key = backend.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
+  await backend.start(HANDLER)
+  await waitFor(() => backend.isConnected(key))
+  svc.send([
+    started('ses_1'),
+    { type: 'session.execution.failed', data: { sessionID: 'ses_1', error: { message: 'boom' } } },
+    started('ses_1'),
+    { type: 'session.execution.interrupted', data: { sessionID: 'ses_1' } },
+  ])
+  await waitFor(() => events.filter((e) => e.type === 'notification').length === 2)
+  assert.deepEqual(events.slice(1), [
+    { type: 'notification', key, notificationType: 'opencode_failed', message: 'boom' },
+    { type: 'user-prompted', key },
+    { type: 'notification', key, notificationType: 'opencode_failed', message: 'interrupted' },
+  ])
+})
+
+test('a turn for a session that is not attached goes to onUnattached', async (t) => {
+  const svc = await fakeService(t)
+  const { backend, events, unattached } = backendFor(t, svc.port, tempDir(t))
+  const key = backend.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
+  await backend.start(HANDLER)
+  await waitFor(() => backend.isConnected(key))
+  svc.send([started('ses_other'), succeeded('ses_other')])
+  // One report per fact (the start and the end).
+  await waitFor(() => unattached.length >= 2)
+  assert.deepEqual(unattached, ['ses_other', 'ses_other'])
+  assert.deepEqual(events, [])
+})
+
+test('the attached file is 0600 and reloads; detach is saved too', async (t) => {
+  const dir = tempDir(t)
+  const svc = await fakeService(t)
+  const first = backendFor(t, svc.port, dir).backend
+  first.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
+  const file = join(dir, 'opencode-attached.json')
+  assert.equal(statSync(file).mode & 0o777, 0o600)
+  const again = backendFor(t, svc.port, dir).backend
+  assert.deepEqual(again.attached(), [{ key: 'oc:ses_1', id: 'ses_1', dir: '/work/a', title: 'A' }])
+  assert.equal(again.isConnected('oc:ses_1'), false)
+  again.detach('oc:ses_1')
+  assert.deepEqual(backendFor(t, svc.port, dir).backend.attached(), [])
+})
+
+test('a refused prompt is reported without the password', async (t) => {
+  const svc = await fakeService(t, { promptStatus: 500 })
+  const { backend, errors } = backendFor(t, svc.port, tempDir(t))
+  const key = backend.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
+  await backend.start(HANDLER)
+  await waitFor(() => backend.isConnected(key))
+  assert.equal(backend.sendToSession(key, 'hi', {}), true)
+  await waitFor(() => errors.length === 1)
+  assert.deepEqual(errors, [{ key, reason: 'HTTP 500' }])
+  assert.ok(!JSON.stringify(errors).includes(PW))
+})
+
+test('sendToSession is false for a session that is not attached or while no stream is up', async (t) => {
+  const svc = await fakeService(t)
+  const { backend } = backendFor(t, svc.port, tempDir(t))
+  assert.equal(backend.sendToSession('oc:ses_1', 'hi', {}), false)
+  backend.attach({ id: 'ses_1', dir: '/work/a', title: 'A' })
+  assert.equal(backend.sendToSession('oc:ses_1', 'hi', {}), false)
+  assert.equal(svc.seen.length, 0)
+})

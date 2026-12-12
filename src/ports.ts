@@ -46,7 +46,8 @@ export type AgentEvent =
   // The user sent a prompt into the session (from the terminal or from the bot).
   | { type: 'user-prompted'; key: SessionKey }
   // A turn finished. `lastMessage` is the agent's final text, when the backend has it.
-  | { type: 'turn-ended'; key: SessionKey; stopHookActive: boolean; lastMessage: string | null }
+  // `fromChat` is set when the turn's prompt came from this chat; `keepPending` when another queued prompt is still waiting.
+  | { type: 'turn-ended'; key: SessionKey; stopHookActive: boolean; lastMessage: string | null; fromChat?: boolean; keepPending?: boolean }
   // The session is waiting for something: a tool approval, an AskUserQuestion, or a plan approval.
   | { type: 'needs-approval'; key: SessionKey; requestId: string; details: PermissionDetails }
   // A question or plan waits on the user; `askId` is answered through `respondToAsk`.
