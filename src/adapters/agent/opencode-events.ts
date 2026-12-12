@@ -17,10 +17,12 @@ export type TurnFact =
 export const EVENT_TYPES = [
   'session.inbox.enqueued',
   'session.inbox.delivered',
+  'session.inbox.cancelled',
   'session.execution.started',
   'session.text.ended',
   'session.execution.succeeded',
   'session.execution.failed',
+  'session.execution.interrupted',
   'session.deleted',
   'permission.asked',
   'permission.replied',
@@ -91,8 +93,8 @@ function str(v: unknown): string {
 export class TurnTracker {
   // Inbox ids this desk sent, oldest first.
   private ownIds = new Set<string>()
-  // Own inbox ids that are enqueued and not delivered yet, with their session. Kept across turns.
-  private queued = new Map<string, string>()
+  // Enqueued inbox ids per session, not yet consumed by a start, delivery or cancel. Kept across turns.
+  private pending = new Map<string, Set<string>>()
   private sessions = new Map<string, SessionState>()
 
   // Marks an inbox id (from POST /api/session/{id}/prompt) as this desk's prompt.
@@ -102,7 +104,6 @@ export class TurnTracker {
       const oldest = this.ownIds.values().next().value
       if (oldest !== undefined) {
         this.ownIds.delete(oldest)
-        this.queued.delete(oldest)
       }
     }
   }
@@ -114,20 +115,25 @@ export class TurnTracker {
     switch (e.type) {
       case 'session.inbox.enqueued': {
         const id = str(d.inboxID)
-        const own = this.ownIds.has(id)
-        if (own) this.queued.set(id, sid)
-        return [{ kind: 'prompted', sessionId: sid, own }]
+        if (id) this.pendingOf(sid).add(id)
+        return [{ kind: 'prompted', sessionId: sid, own: this.ownIds.has(id) }]
       }
       case 'session.inbox.delivered': {
         const id = str(d.inboxID)
-        if (this.ownIds.has(id)) {
-          this.queued.delete(id)
-          this.state(sid).own = true
-        }
+        this.pending.get(sid)?.delete(id)
+        if (this.ownIds.has(id)) this.state(sid).own = true
+        return []
+      }
+      case 'session.inbox.cancelled': {
+        this.pending.get(sid)?.delete(str(d.inboxID))
         return []
       }
       case 'session.execution.started': {
-        this.state(sid).text = null
+        const s = this.state(sid)
+        s.text = null
+        // Queue delivery starts with everything waiting, so all of this session's pending ids are consumed here.
+        for (const id of this.pending.get(sid) ?? []) if (this.ownIds.has(id)) s.own = true
+        this.pending.delete(sid)
         return [{ kind: 'started', sessionId: sid }]
       }
       case 'session.text.ended': {
@@ -141,25 +147,41 @@ export class TurnTracker {
           sessionId: sid,
           text: s?.text ?? null,
           own: s?.own ?? false,
-          ownQueued: [...this.queued.values()].includes(sid),
+          // Pending ids here were enqueued after this turn's started.
+          ownQueued: [...(this.pending.get(sid) ?? [])].some((id) => this.ownIds.has(id)),
         }
         this.sessions.delete(sid)
         return [fact]
       }
-      case 'session.execution.failed': {
+      case 'session.execution.failed':
+      case 'session.execution.interrupted': {
         const err = d.error
-        const message = err && typeof err === 'object' ? str((err as { message?: unknown }).message) : ''
+        const message =
+          e.type === 'session.execution.interrupted'
+            ? 'interrupted'
+            : err && typeof err === 'object'
+              ? str((err as { message?: unknown }).message)
+              : ''
         this.sessions.delete(sid)
         return [{ kind: 'failed', sessionId: sid, message }]
       }
       case 'session.deleted': {
         this.sessions.delete(sid)
-        for (const [id, s] of this.queued) if (s === sid) this.queued.delete(id)
+        this.pending.delete(sid)
         return [{ kind: 'gone', sessionId: sid }]
       }
       default:
         return []
     }
+  }
+
+  private pendingOf(sid: string): Set<string> {
+    let p = this.pending.get(sid)
+    if (!p) {
+      p = new Set()
+      this.pending.set(sid, p)
+    }
+    return p
   }
 
   private state(sid: string): SessionState {

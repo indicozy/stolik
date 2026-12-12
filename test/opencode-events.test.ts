@@ -73,8 +73,7 @@ test('probed sequence gives prompted(own) → started → ended(text)', () => {
   assert.deepEqual(facts, [
     { kind: 'prompted', sessionId: 'ses_1', own: true },
     { kind: 'started', sessionId: 'ses_1' },
-    // The probed sequence has no inbox.delivered event, so the prompt counts as still queued.
-    { kind: 'ended', sessionId: 'ses_1', text: 'ok.', own: false, ownQueued: true },
+    { kind: 'ended', sessionId: 'ses_1', text: 'ok.', own: true, ownQueued: false },
   ])
 })
 
@@ -126,8 +125,7 @@ test('a desk turn that ends while an own prompt waits: own false, ownQueued true
     enqueued('ses_1', 'own_1', 'our prompt'),
     textEnded('ses_1', 'desk answer'),
     succeeded('ses_1'),
-    // our prompt is delivered and runs
-    delivered('ses_1', 'own_1'),
+    // our prompt runs in the next turn
     started('ses_1'),
     textEnded('ses_1', 'our answer'),
     succeeded('ses_1'),
@@ -140,6 +138,24 @@ test('a desk turn that ends while an own prompt waits: own false, ownQueued true
     { kind: 'started', sessionId: 'ses_1' },
     { kind: 'ended', sessionId: 'ses_1', text: 'our answer', own: true, ownQueued: false },
   ])
+})
+
+test('interrupted turn gives a failed fact with message interrupted', () => {
+  const t = new TurnTracker()
+  const facts = run(t, [started('ses_1'), ev('session.execution.interrupted', { sessionID: 'ses_1' })])
+  assert.deepEqual(facts[1], { kind: 'failed', sessionId: 'ses_1', message: 'interrupted' })
+})
+
+test('a cancelled own prompt is no longer pending, so the next turn is not own', () => {
+  const t = new TurnTracker()
+  t.markOwn('own_1')
+  const facts = run(t, [
+    enqueued('ses_1', 'own_1', 'x'),
+    ev('session.inbox.cancelled', { sessionID: 'ses_1', inboxID: 'own_1' }),
+    started('ses_1'),
+    succeeded('ses_1'),
+  ])
+  assert.deepEqual(facts[2], { kind: 'ended', sessionId: 'ses_1', text: null, own: false, ownQueued: false })
 })
 
 test('session.deleted gives gone and drops that session queue', () => {
