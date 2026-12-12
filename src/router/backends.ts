@@ -135,8 +135,9 @@ export class Backends {
     return null
   }
 
-  // Re-adopts the backends recorded in state.json whose pid is alive, still has the start time it was spawned with,
-  // and whose health answers. Others are dropped. A re-adopted backend with no session gets its grace timer at the end
+  // Re-adopts the backends recorded in state.json whose pid is alive and still has the start time it was spawned with.
+  // A backend whose health does not answer yet (a model still loading) is kept too: stolik started it, so it must
+  // still be able to stop it. A re-adopted backend with no session gets its grace timer at the end
   // of restore, so it is stopped if no session comes to use it.
   // The holds (sessions that ran before the restart) count as sessions until they register again or RESTORED_CLAIM_MS passes.
   async restore(): Promise<void> {
@@ -175,12 +176,9 @@ export class Backends {
         this.deps.log(`${name}: pid ${pid} start time changed (not the process stolik started), dropped`)
         continue
       }
-      if (!(await this.probe(b))) {
-        this.deps.log(`${name}: pid ${pid} is not answering, dropped`)
-        continue
-      }
+      const up = await this.probe(b)
       this.running.set(name, { pid, startedAt: entry.startedAt })
-      this.deps.log(`${name}: re-adopted pid ${pid}`)
+      this.deps.log(`${name}: re-adopted pid ${pid}${up ? '' : ' (not answering yet)'}`)
     }
     if (holds && typeof holds === 'object') {
       for (const [key, value] of Object.entries(holds)) {
