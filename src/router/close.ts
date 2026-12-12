@@ -13,6 +13,7 @@ import { IDLE_WARN_MS, type IdleWarning } from './shared.ts'
 import type { Session } from './state.ts'
 import { inTopic, sendTarget } from './topics.ts'
 import { advance } from './reactions.ts'
+import { sayStatus } from './send.ts'
 
 // After SIGTERM, a claude process still alive this long later is killed with SIGKILL.
 export const CLOSE_KILL_MS = 10_000
@@ -30,6 +31,8 @@ export function parseIdleKeepCallback(data: string): string | null {
 // request cannot both close it while the process is still dying. Returns false when nothing could be closed.
 export async function closeSession(router: Router, s: Session, reason: 'idle' | 'request'): Promise<boolean> {
   if (router.closing.has(s.key)) return false
+  // A desk session is detached, not closed: its opencode session keeps running.
+  if (s.agent === 'opencode-desk' && router.desk) return detachDesk(router, s)
   const tmux = router.tmuxBySession.get(s.key)
   if (tmux === undefined && s.pid === null) return false
   router.closing.add(s.key)
@@ -53,6 +56,16 @@ export async function closeSession(router: Router, s: Session, reason: 'idle' | 
     stopClaude(router, s.pid)
   }
   await notice
+  return true
+}
+
+// /close of a desk session: the desk stops watching it and the registry entry goes. Nothing is killed. The opencode session
+// is kept, and it is not attached again on its next turn (desk-attach.ts refuse) until a /oc tap attaches it.
+async function detachDesk(router: Router, s: Session): Promise<boolean> {
+  const to = sendTarget(router, 'idle-close', s)
+  router.desk?.detach(s.key)
+  router.registry.remove(s.key)
+  await sayStatus(router, 'Detached (the opencode session itself is kept).', undefined, to)
   return true
 }
 

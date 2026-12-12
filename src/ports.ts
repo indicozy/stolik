@@ -18,7 +18,8 @@ import type { StartupOutcome } from './adapters/tmux.ts'
 // ---------- Agent backend ----------
 
 // The kind of agent a session runs: Claude Code, or opencode. Routing by kind is in the later opencode tasks.
-export type AgentKind = 'claude' | 'opencode'
+// 'opencode-desk' is a session a desk service reports (no process of ours, no socket); it never spawns.
+export type AgentKind = 'claude' | 'opencode' | 'opencode-desk'
 
 // A connection to a local client (channel server, hook, tg-notify, ctl). The framing and the socket stay in the
 // adapter; the brain only sends objects and ends the connection.
@@ -45,7 +46,8 @@ export type AgentEvent =
   // The user sent a prompt into the session (from the terminal or from the bot).
   | { type: 'user-prompted'; key: SessionKey }
   // A turn finished. `lastMessage` is the agent's final text, when the backend has it.
-  | { type: 'turn-ended'; key: SessionKey; stopHookActive: boolean; lastMessage: string | null }
+  // `fromChat` is set when the turn's prompt came from this chat; `keepPending` when another queued prompt is still waiting.
+  | { type: 'turn-ended'; key: SessionKey; stopHookActive: boolean; lastMessage: string | null; fromChat?: boolean; keepPending?: boolean }
   // The session is waiting for something: a tool approval, an AskUserQuestion, or a plan approval.
   | { type: 'needs-approval'; key: SessionKey; requestId: string; details: PermissionDetails }
   // A question or plan waits on the user; `askId` is answered through `respondToAsk`.

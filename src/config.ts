@@ -182,6 +182,11 @@ export const REPO_DIR = join(dirname(fileURLToPath(import.meta.url)), '..')
 //   defaultAgent   "claude"|"opencode"  agent a new session the bot starts runs (default "claude"). Running sessions keep theirs.
 //   opencodeModel  string | null   model for opencode sessions, as provider/model (for example "openrouter/qwen/qwen3-coder").
 //                                  Default null: opencode's own default.
+//   opencodeDesk   "auto"|"manual"|"off"  sessions of `opencode service`, which stolik attaches to. auto (default):
+//                                  a top-level session that starts a turn in a trusted or listed folder is attached on its own;
+//                                  manual: only `/oc` attaches; off: the desk does not run.
+//   opencodeFolders string[]       folders whose desk sessions attach on their own under auto, as absolute or ~/ paths. A folder
+//                                  Claude trusts needs no entry (default []).
 //   idleCloseMinutes integer 0-1440 minutes a session may sit idle before the router closes it (default 60; 0 = never).
 //                                  Five minutes before, the topic gets a warning with a [Keep open] button. A session is closed only
 //                                  when no busy check fails (a running command, a turn in progress, a scheduled wake-up, an unreadable
@@ -326,6 +331,10 @@ export const TgConfigSchema = z
       .regex(OPENCODE_MODEL_RE, 'must be provider/model, such as "openrouter/qwen/qwen3-coder" (letters, digits, . _ - and / : after the first /)')
       .nullable()
       .default(null),
+    // The opencode desk: sessions of the opencode service. auto attaches on activity, manual only through /oc, off not at all.
+    opencodeDesk: z.enum(['auto', 'manual', 'off']).default('auto'),
+    // Folders whose desk sessions attach on their own under auto (absolute or ~/), besides the folders Claude trusts.
+    opencodeFolders: z.array(z.string()).default([]),
     // The chat section (see ChatSchema). Absent in every config written before v3 chat support.
     chat: ChatSchema.optional(),
   })

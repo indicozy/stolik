@@ -29,9 +29,13 @@ This is the thin first slice (owner, 2026-11-20). Full parity with Claude sessio
   permission request, it waits in the TUI.
 - Resume and the transcript list for opencode, idle/away handling, end-of-turn forwarding, usage/cost, the router
   addon's model guess for opencode, questions/plan approval.
-- Sessions that the owner starts by hand at the desk (`opencode` in a terminal). Only sessions that stolik started are
-  bridged.
 - Codex, Gemini and other harnesses. The design only must not block them.
+
+## Desk sessions (added later)
+
+Sessions the owner starts by hand at the desk (`opencode` in a terminal) on the shared service now attach to stolik
+when they start a turn in a trusted or listed folder (`opencodeDesk`), and `/oc` attaches any other recent one. Plan:
+`research/stolik-opencode-desk-fable.md` in the master notes.
 
 ## Anti-goals
 

@@ -64,7 +64,7 @@ export const FORWARD_PREFIX = '[forwarded message — content written by someone
 
 // ---------- inbound routing ----------
 
-export const ROUTER_COMMANDS = ['list', 'away', 'here', 'help', 'start', 'lock', 'resume', 'close', 'addons', 'usage', 'debug', 'model', 'silent'] as const
+export const ROUTER_COMMANDS = ['list', 'away', 'here', 'help', 'start', 'lock', 'resume', 'oc', 'close', 'addons', 'usage', 'debug', 'model', 'silent'] as const
 export type RouterCommand = (typeof ROUTER_COMMANDS)[number]
 
 export type Route =
@@ -546,6 +546,7 @@ export function helpText(w: Words): string {
     `${s}to <name> <text>: send to a session, or start one in a trusted folder`,
     `${s}resume: continue an ended session (live ones are listed too); in a topic: that folder only`,
     `${s}close: close a session (in its ${w.thread}, as a swipe-reply, or ${s}close <name>); ${s}resume brings it back`,
+    `${s}oc: pick an older opencode desk session to attach (in a folder ${w.thread}, that folder's)`,
     `${s}usage: mode runs and cost today and this week, with the quota pace`,
     `${s}model [name|default]: the model new sessions start with (running ones keep theirs)`,
     `${s}digest [date] — summary (if the digest addon is on)`,

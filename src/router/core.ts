@@ -16,7 +16,7 @@ import type { DebugExtras } from './handlers/debug.ts'
 import { MsgMap, Registry, RateLimiter, loadMsgMap, type MsgEntry, type Session } from './state.ts'
 import { RoutePendingStore, type RouterAutoStart } from '../brain/route.ts'
 import {
-  SWEEP_MS, type PendingAsk, type PendingPerm, type PendingResume, type RecentPerm, type RoutePending, type SpawnQueue,
+  SWEEP_MS, type PendingAsk, type PendingOc, type PendingPerm, type PendingResume, type RecentPerm, type RoutePending, type SpawnQueue,
 } from './shared.ts'
 import { onSocket, onSocketClose } from './handlers/socket.ts'
 import { onCallback } from './handlers/callbacks.ts'
@@ -34,6 +34,8 @@ import { parseTopics, type TopicRec } from '../brain/topics.ts'
 import { parseMutes, type Mutes } from '../brain/mute.ts'
 import { isThreadMuted, withTopicMute } from './mute.ts'
 import type { SessionKey } from '../brain/sessions.ts'
+import type { OcSessionInfo } from '../adapters/agent/opencode-service-client.ts'
+import type { DeskInfo } from './handlers/agent-events.ts'
 import type { IdleVerdict } from '../brain/idle.ts'
 import type { E2e } from './e2e.ts'
 import { Holds } from './gate.ts'
@@ -41,6 +43,16 @@ import { ButtonTokens } from '../addons-host/tokens.ts'
 import type { IdleWarning } from './shared.ts'
 
 // Everything the router reaches outside itself. src/app.ts builds the real adapters and passes them in.
+// What the router needs from the opencode desk. The lookups return null when the service endpoint cannot be resolved.
+export type DeskPort = {
+  list(limit: number): Promise<OcSessionInfo[] | null>
+  lastText(id: string): Promise<string | null>
+  // Registers the session on the desk and gives it its folder topic. A session the user detached is attached again.
+  attach(info: DeskInfo): Promise<void>
+  // Stops the desk watching the session (its opencode session is kept). Also keeps it from auto-attaching again.
+  detach(key: SessionKey): void
+}
+
 export type RouterDeps = {
   // The owner's Telegram user id (the chat id of the private chat with the bot).
   ownerId: UserId
@@ -64,6 +76,10 @@ export type RouterDeps = {
   // The other agent backends by kind (the opencode backend). Each session-keyed call goes to the backend of the session's
   // kind (Router.agentFor). Absent: only the Claude backend runs.
   agents?: Partial<Record<AgentKind, AgentBackend>>
+  // Run at the end of start() (the opencode desk restores its attached sessions here). A failure is logged, not thrown.
+  afterStart?: () => Promise<void>
+  // The opencode desk's port for /oc and /close (app.ts builds it; the router never sees the service password).
+  desk?: DeskPort
   ml: Pick<MlPort, 'transcribe' | 'close'>
   clock: Clock
   audit: Audit
@@ -123,6 +139,9 @@ export class Router {
   readonly agent: AgentBackend
   // Every backend by kind; the Claude one is `agent`. See agentOf / agentFor.
   private readonly backends: Partial<Record<AgentKind, AgentBackend>>
+  private readonly afterStart?: () => Promise<void>
+  // The opencode desk for /oc and /close. Absent when the desk is off: then /oc says so and /close detaches nothing.
+  readonly desk: DeskPort | null
   readonly ml: Pick<MlPort, 'transcribe' | 'close'>
   readonly clock: Clock
   readonly audit: Audit
@@ -204,6 +223,7 @@ export class Router {
   // sends them. Entries are pruned after RACE_RESOLVED_TTL_MS.
   readonly raceResolved = new Map<string, string>()
   readonly resumes = new Map<string, PendingResume>()
+  readonly ocLists = new Map<string, PendingOc>()
   // Transcript ids being resumed right now: a second tap must not start a second process on the same transcript.
   readonly resumingIds = new Set<string>()
   locked = false
@@ -251,6 +271,8 @@ export class Router {
     this.platform = deps.platform
     this.agent = deps.agent
     this.backends = { ...deps.agents, claude: deps.agent }
+    this.afterStart = deps.afterStart
+    this.desk = deps.desk ?? null
     this.ml = deps.ml
     this.clock = deps.clock
     this.audit = deps.audit
@@ -354,6 +376,7 @@ export class Router {
     if (!this.paired) this.logger.log('not paired yet: run stolik setup; nothing is sent until the owner pairs')
     void this.logsTopic?.ensure()
     void this.runStartupChecks()
+    if (this.afterStart) await this.afterStart().catch((e: unknown) => this.logger.log(`after start: ${errMsg(e)}`))
   }
 
   // The doctor's checks that need no network, run once at start. Failures and warnings are logged, and the Logs topic

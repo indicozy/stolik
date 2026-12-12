@@ -92,6 +92,11 @@ function mostRecent(list: Session[], pred: (s: Session) => boolean): Session | u
 
 // ---------- registry ----------
 
+// A session registered by its backend (registerExternal). Its key is `oc:<id>`, so a hook never adopts it.
+function isExternal(s: Session): boolean {
+  return String(s.key).startsWith('oc:')
+}
+
 export function newSession(key: SessionKey, name: string, cwd: string, pid: number | null, now: number, start = ''): Session {
   return {
     key,
@@ -176,6 +181,24 @@ export class Registry {
     return s
   }
 
+  // A session a backend registers by its own id (`key`), with no process and no socket. Returns the session with that
+  // key if present, else creates it. It is connected while the backend keeps attaching it (see sweep).
+  registerExternal(key: string, cwd: string, now: number, agent: AgentKind): Session {
+    let s = this.byKey.get(key)
+    if (!s) {
+      const name = assignName(basename(cwd) || cwd, new Set(this.list().map((x) => x.name)))
+      s = newSession(key, name, cwd, null, now)
+      s.agent = agent
+      s.hasChannel = true
+      this.byKey.set(key, s)
+    }
+    s.connected = true
+    s.lastActive = now
+    s.lastActiveBy = 'attach'
+    this.onClaim?.(s)
+    return s
+  }
+
   upsertFromHook(proc: ProcRef | null, cwd: string, now: number, by = 'hook'): Session {
     return this.claim(proc, cwd, now, false, 'claude', by)
   }
@@ -199,7 +222,7 @@ export class Registry {
       if (!s) {
         // A hook session first seen without a pid is adopted once its pid is known. A connected channel is never adopted.
         // Only a session of the same kind is adopted (a claude hook never takes an opencode session, and the reverse).
-        s = mostRecent(this.list(), (x) => x.pid === null && !x.connected && x.cwd === cwd && x.agent === agent)
+        s = mostRecent(this.list(), (x) => x.pid === null && !x.connected && x.cwd === cwd && x.agent === agent && !isExternal(x))
         if (s) {
           s.pid = proc.pid
           s.start = proc.start
@@ -207,7 +230,7 @@ export class Registry {
       }
     } else if (!channel) {
       // A hook without a pid can only be attributed to a session without a pid in its folder.
-      s = mostRecent(this.list(), (x) => x.pid === null && x.cwd === cwd && x.agent === agent)
+      s = mostRecent(this.list(), (x) => x.pid === null && x.cwd === cwd && x.agent === agent && !isExternal(x))
     }
     if (!s) {
       const project = basename(cwd) || cwd

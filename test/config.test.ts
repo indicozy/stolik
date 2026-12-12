@@ -32,6 +32,8 @@ const DEFAULTS = {
   claudeModel: null,
   defaultAgent: 'claude',
   opencodeModel: null,
+  opencodeDesk: 'auto',
+  opencodeFolders: [],
 }
 const OWNER = {
   groupId: -1001234567890,
@@ -57,6 +59,8 @@ const OWNER = {
   claudeModel: null,
   defaultAgent: 'claude',
   opencodeModel: null,
+  opencodeDesk: 'auto',
+  opencodeFolders: [],
 }
 
 test('parseTgConfig: an empty object gives the defaults (logind, no pinning, no gpu config)', () => {
