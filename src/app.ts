@@ -397,6 +397,8 @@ export async function buildRouter(cfg: Config): Promise<Router> {
   else telegram!.setPairing(pairing.hook())
   router.pairing = pairing
   bridge.attach(router)
+  // The desk's turn facts (prompted, ended, failed, closed) go to the router like the hooks' reports.
+  desk?.onEvent((e) => void onAgentEvent(router, e).catch((err: unknown) => logWarn(`opencode desk event: ${errMsg(err)}`, 'opencode-service')))
   // Schedule points (the digest): the host ticks the due ones once a minute; each addon says how often it wants one.
   systemClock.setRepeating(() => void addons.tickSchedules().catch(() => {}), 60_000)
   return router
