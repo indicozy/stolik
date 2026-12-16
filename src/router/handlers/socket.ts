@@ -325,8 +325,9 @@ export async function onHook(router: Router, conn: SocketConn, msg: HookMsg): Pr
 }
 
 // The end of a turn: from the Stop hook, or a backend event (agent-events.ts). Forwards the end-of-turn text when the
-// session is away; `force` forwards it whenever no answer went out this turn (a turn the phone started). Then the turn
-// is over. `keepPending` leaves the pending Telegram message set (another prompt from the phone is still waiting).
+// session is away, or whenever the owner's phone message is still unanswered (stopForwardText); `force` forwards it
+// whenever no answer went out this turn (a turn the phone started). Then the turn is over. `keepPending` leaves the
+// pending Telegram message set (another prompt from the phone is still waiting).
 export async function onTurnEnded(
   router: Router,
   s: Session,

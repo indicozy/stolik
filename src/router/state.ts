@@ -420,10 +420,13 @@ export function stopForwardText(
   now: number,
 ): string | null {
   if (payload.stop_hook_active) return null
-  if (!away) return null
   if (s.outbound.repliedThisTurn(now)) return null
   const text = (payload.last_assistant_message ?? '').trim()
   if (!text) return null
+  // The owner wrote from the phone and has no answer yet: forward the text whatever the presence or turn length.
+  const owed = s.pendingTg !== null && !s.pendingTg.replied
+  if (owed) return text
+  if (!away) return null
   if (now - s.turnStart >= STOP_MIN_TURN_MS || text.endsWith('?')) return text
   return null
 }

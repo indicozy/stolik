@@ -91,6 +91,49 @@ test('the end-of-turn text quotes the pending message, and the Stop hook clears 
   assert.equal(onlySession(router).pendingTg, null)
 })
 
+const stopHook = (h: { agent: { receive(conn: unknown, msg: unknown): void } }, text: string) =>
+  h.agent.receive(new FakeConn(), { t: 'hook', event: 'Stop', claudePid: PID, cwd: PROJ, payload: { last_assistant_message: text } })
+
+test('a phone message answered by no explicit reply: the Stop text is sent at once, quoting the message', async () => {
+  // Not away, and the turn is short: the owner's unanswered phone message still gets the end-of-turn text.
+  const h = await groupWithSession()
+  await h.chat.inbound(textFrom('quick question', { chat: topicChat(THREAD), messageId: tgMsg(11) }))
+  stopHook(h, 'Done.')
+  await flush()
+  assert.equal(sentWith(h.chat, 'Done.')?.opts?.replyTo, tgMsg(11))
+  assert.equal(onlySession(h.router).pendingTg, null)
+})
+
+test('a phone message answered by an explicit reply first: the Stop text is not sent again', async () => {
+  const h = await groupWithSession()
+  await h.chat.inbound(textFrom('quick question', { chat: topicChat(THREAD), messageId: tgMsg(11) }))
+  await answer(h.agent, h.conn, 'r1', 'The explicit answer.')
+  stopHook(h, 'Done.')
+  await flush()
+  assert.equal(sentWith(h.chat, 'The explicit answer.')?.opts?.replyTo, tgMsg(11))
+  assert.equal(sentWith(h.chat, 'Done.'), undefined, 'the turn already answered the message')
+})
+
+test('(c) a message delivered mid-turn: the first Stop answers it, and a short second turn is not forwarded', async () => {
+  const h = await groupWithSession()
+  // Turn 1 is running (prompt from the terminal), then the phone message arrives during it.
+  h.agent.receive(new FakeConn(), { t: 'hook', event: 'UserPromptSubmit', claudePid: PID, cwd: PROJ, payload: {} })
+  await flush()
+  await h.chat.inbound(textFrom('mid-turn question', { chat: topicChat(THREAD), messageId: tgMsg(12) }))
+  stopHook(h, 'Turn one done.')
+  await flush()
+  const first = sentWith(h.chat, 'Turn one done.')
+  // Turn 2: a prompt with no phone message pending, then a short Stop, away=false.
+  h.agent.receive(new FakeConn(), { t: 'hook', event: 'UserPromptSubmit', claudePid: PID, cwd: PROJ, payload: {} })
+  await flush()
+  stopHook(h, 'Turn two short.')
+  await flush()
+  const second = sentWith(h.chat, 'Turn two short.')
+  assert.equal(first?.opts?.replyTo, tgMsg(12))
+  assert.equal(onlySession(h.router).pendingTg, null)
+  assert.equal(second, undefined)
+})
+
 test('a session that dies while its turn is open gets one terminated notice, as a reply to the message', async () => {
   const h = await groupWithSession()
   await h.chat.inbound(textFrom('long task', { chat: topicChat(THREAD), messageId: tgMsg(11) }))

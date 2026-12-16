@@ -357,6 +357,20 @@ test('stopForwardText: rules for stop_hook_active, presence, replies, turn lengt
   assert.equal(stopForwardText(fresh, { last_assistant_message: 'long done.' }, true, longAgo), 'long done.')
 })
 
+test('stopForwardText: an unanswered owner message from the phone is forwarded whatever the presence or turn length', async () => {
+  const owed = { messageId: tgMsg(11), thread: null, replied: false }
+  const quick = T0 + 1000
+  assert.equal(stopForwardText(sess({ turnStart: T0, pendingTg: owed }), { last_assistant_message: 'done.' }, true, quick), 'done.', 'short turn, away')
+  assert.equal(stopForwardText(sess({ turnStart: T0, pendingTg: owed }), { last_assistant_message: 'done.' }, false, quick), 'done.', 'short turn, at the desk')
+  assert.equal(stopForwardText(sess({ turnStart: T0, pendingTg: { ...owed, replied: true } }), { last_assistant_message: 'done.' }, true, quick), null, 'already answered')
+  const answered = sess({ turnStart: T0, pendingTg: owed })
+  await answered.outbound.send({ keys: outboundKeys('response', 'sent already', []), source: 'reply', parts: [{ kind: 'text', value: 'sent already' }], now: T0, deliver: async () => 7 })
+  assert.equal(stopForwardText(answered, { last_assistant_message: 'done.' }, true, quick), null, 'repliedThisTurn')
+  assert.equal(stopForwardText(sess({ turnStart: T0, pendingTg: owed }), { stop_hook_active: true, last_assistant_message: 'done.' }, true, quick), null, 'stop_hook_active')
+  assert.equal(stopForwardText(sess({ turnStart: T0, pendingTg: owed }), { last_assistant_message: '  ' }, true, quick), null, 'empty text')
+  assert.equal(stopForwardText(sess({ turnStart: T0, pendingTg: null }), { last_assistant_message: 'done.' }, true, quick), null, 'no pending message, short turn')
+})
+
 test('notificationText: permission prompts only without a channel; waiting prompts rate limited', () => {
   const withCh = sess({ hasChannel: true })
   const noCh = sess({ hasChannel: false })
