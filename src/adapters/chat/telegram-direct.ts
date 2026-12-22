@@ -1,3 +1,4 @@
+import '../../connect-timeout.ts'
 // Telegram's direct send (plan 0e decision 7, inventory D): `tg-notify` posts with the Bot API when the router is not
 // running. Text only (files need the router, so the outbound file denylist applies). Used by notify.ts; the chat app is
 // picked by chat.app, and only Telegram has a direct path today.

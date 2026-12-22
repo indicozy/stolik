@@ -1,3 +1,4 @@
+import '../../connect-timeout.ts'
 import { Api, Bot, GrammyError, InlineKeyboard, InputFile, type Context, type Transformer } from 'grammy'
 import type { ReactionTypeEmoji, UserFromGetMe } from 'grammy/types'
 import { copyFile, mkdir, stat, writeFile } from 'node:fs/promises'

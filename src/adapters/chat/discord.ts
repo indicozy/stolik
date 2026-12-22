@@ -1,3 +1,4 @@
+import '../../connect-timeout.ts'
 // The Discord adapter (plan 23 §2; research/d1-brief.md decisions 2-10, batch D4). It implements ChatPort over an
 // injected client (raw REST and gateway, see DiscordClient) and keeps the in-memory channel index that tells a folder
 // channel (a text channel under a stolik category) from a lobby message. The pure mapping lives in discord-map.ts; the ids in dc-ids.ts. The real client is built

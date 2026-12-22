@@ -1,3 +1,4 @@
+import '../../connect-timeout.ts'
 // The Telegram part of `stolik setup` (plan 0e, inventory B). Setup asks this module to make the pairing code, to wait
 // for the owner to send it, and to give the owner's answer back. Two ways to wait: a running router listens (the `pair`
 // ctl command, the router owns the bot's poller), or, with no router running, setup polls the bot itself for a short time.

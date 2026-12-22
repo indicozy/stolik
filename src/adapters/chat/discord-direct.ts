@@ -1,3 +1,4 @@
+import '../../connect-timeout.ts'
 // Discord's direct send (batch D2): `tg-notify` DMs the owner with the REST API when the router is not running. Text
 // only. notify.ts loads this module only when chat.app is 'discord'. Errors never carry the token.
 import { DC_MAX_TEXT, contentOf, messageBody } from './discord-map.ts'
