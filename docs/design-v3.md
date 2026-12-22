@@ -192,7 +192,7 @@ Attachments: files received or sent in chat go to `~/Documents/notes/telegram/at
 | Session ends (exit, idle close, or `close_session` on the owner's request) | Nothing. The topic stays open and is never closed |
 | `/resume` of a session in that folder | The folder's topic; no new one, no reopen |
 | Telegram says the topic is gone (deleted by hand) | Recorded as deleted; the folder's next session gets a new topic |
-| Idle 60 min (warned 5 min before, `[Keep open]` restarts the time) | The session closes and its terminal closes too; the topic stays open. The next message in the folder starts a fresh session; a Telegram reply quotes the replied-to text into its first prompt |
+| Idle 60 min (warned 5 min before, `[Keep open]` restarts the time) | The session closes and its terminal closes too; the topic stays open. The next message in the folder starts a fresh session; a Telegram reply quotes the replied-to text into its first prompt. An idle opencode desk session is only dropped from the registry (nothing is killed or said), and it attaches again on its next turn. |
 
 Sessions without a channel (Remote Control) never register with the bot, so they get no topic. `/resume` shows them with the Remote Control hint (decided 2026-11-14, coordinator).
 

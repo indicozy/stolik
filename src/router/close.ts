@@ -88,6 +88,7 @@ function stopClaude(router: Router, pid: number): void {
 // The idle sweep, from the router's periodic sweep. A session idle for idleCloseMinutes - 5 min gets the warning (once).
 // It is closed once the warning is IDLE_WARN_MS old and the session is still idle at the full limit. Any busy verdict
 // clears the warning, so a session that became busy is not closed on the old warning.
+// An idle opencode desk session takes no warning: it is released from the registry at the limit (releaseIdleDesk).
 export function sweepIdle(router: Router, now: number): void {
   const minutes = router.idleCloseMinutes
   if (minutes === 0) return
@@ -97,6 +98,10 @@ export function sweepIdle(router: Router, now: number): void {
   for (const key of router.transcriptVerdict.keys()) if (!liveKeys.has(key)) router.transcriptVerdict.delete(key)
   const idleMs = minutes * MINUTE
   for (const s of live) {
+    if (s.agent === 'opencode-desk' && router.desk) {
+      releaseIdleDesk(router, s, now, idleMs)
+      continue
+    }
     if (s.pid === null || router.closing.has(s.key)) continue
     const warning = router.idleWarned.get(s.key)
     const soon = idleCheck(router, s, s.pid, now, Math.max(0, idleMs - IDLE_WARN_MS))
@@ -114,6 +119,21 @@ export function sweepIdle(router: Router, now: number): void {
     const due = idleCheck(router, s, s.pid, now, idleMs)
     if (due.idle) void closeSession(router, s, 'idle')
     else dropWarning(router, s, due.reason)
+  }
+}
+
+// An idle opencode desk session leaves the registry: the desk stops watching it (it may attach again on its next turn).
+// Nothing is said or killed. A session the desk still tracks in a turn (inTurn, and its service connected) is kept; a
+// stale inTurn with the service down does not keep it. A failure is logged and the sweep goes on.
+function releaseIdleDesk(router: Router, s: Session, now: number, idleMs: number): void {
+  if (now - Math.max(s.lastActive, s.lastSentAt) < idleMs) return
+  try {
+    if (s.inTurn && router.agentFor(s.key).isConnected(s.key)) return
+    router.desk?.release(s.key)
+    router.registry.remove(s.key)
+    router.logger.log(`idle desk session released: ${s.name}; lastActive ${isoOrNever(s.lastActive)} by ${s.lastActiveBy}`)
+  } catch (e) {
+    router.logger.log(`idle desk release failed for ${s.name}: ${errMsg(e)}`)
   }
 }
 

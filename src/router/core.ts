@@ -53,6 +53,9 @@ export type DeskPort = {
   attach(info: DeskInfo): Promise<void>
   // Stops the desk watching the session (its opencode session is kept). Also keeps it from auto-attaching again.
   detach(key: SessionKey): void
+  // Stops the desk watching the session (its opencode session is kept), like detach, but the session may auto-attach again on
+  // its next turn. The idle sweep uses it: an idle desk session leaves the registry and comes back when it is used.
+  release(key: SessionKey): void
 }
 
 export type RouterDeps = {

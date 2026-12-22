@@ -10,6 +10,8 @@ import { attachDesk, type DeskInfo } from '../src/router/handlers/agent-events.t
 import { makeAutoAttach, type AutoAttach } from '../src/router/desk-attach.ts'
 import { OC_LAST_TEXT_MAX, OC_LIST_MAX, OC_PENDING_TTL_MS, parseOcCallback } from '../src/router/handlers/oc-list.ts'
 import type { DeskPort, Router } from '../src/router/core.ts'
+import { sweepIdle } from '../src/router/close.ts'
+import { MINUTE } from '../src/brain/common.ts'
 import type { SessionKey } from '../src/brain/sessions.ts'
 import type { ButtonPress } from '../src/brain/chat-types.ts'
 import { FakeAgent, HOME, OWNER, flush, harness, textFrom } from './helpers/fakes.ts'
@@ -27,13 +29,18 @@ type Rows = Array<Array<{ text: string; data: string }>>
 // The stub backend: records attach calls; the desk keeps what it attaches.
 class DeskStub extends FakeAgent {
   readonly attached: DeskInfo[] = []
+  // The sessions whose service is connected (isConnected): none unless a test adds one.
+  readonly connected = new Set<SessionKey>()
+  isConnected(key: SessionKey): boolean {
+    return this.connected.has(key)
+  }
   attach(info: DeskInfo): SessionKey {
     this.attached.push(info)
     return serviceKey(info.id)
   }
 }
 
-// The desk port: sessions and last text are set per test; detach refuses the auto-attach, attach allows it (app.ts).
+// The desk port: sessions and last text are set per test; detach refuses the auto-attach, attach allows it, release does neither (app.ts).
 class Port implements DeskPort {
   router!: Router
   desk!: DeskStub
@@ -42,6 +49,7 @@ class Port implements DeskPort {
   text: string | null = null
   readonly listed: number[] = []
   readonly detached: SessionKey[] = []
+  readonly released: SessionKey[] = []
   async list(limit: number): Promise<OcSessionInfo[] | null> {
     this.listed.push(limit)
     return this.sessions
@@ -57,13 +65,21 @@ class Port implements DeskPort {
     this.detached.push(key)
     this.auto?.refuse(key.replace(/^oc:/, ''))
   }
+  release(key: SessionKey): void {
+    this.released.push(key)
+  }
 }
 
-async function setup(opts: { desk?: boolean } = {}) {
+async function setup(opts: { desk?: boolean; idleCloseMinutes?: number } = {}) {
   const desk = new DeskStub()
   const port = new Port()
   port.desk = desk
-  const h = harness({ groupId: GROUP_ID, deskAgent: desk, desk: opts.desk === false ? undefined : port })
+  const h = harness({
+    groupId: GROUP_ID,
+    deskAgent: desk,
+    desk: opts.desk === false ? undefined : port,
+    idleCloseMinutes: opts.idleCloseMinutes,
+  })
   port.router = h.router
   await h.router.start()
   return { h, desk, port }
@@ -237,4 +253,80 @@ test('oc <project>: msg is still the start path, and /oc does not take it', asyn
   assert.deepEqual(opencodeAgent.startedSessions, [{ project: 'stolik', dir: STOLIK, extra: [] }])
   assert.deepEqual(port.listed, [], 'the picker is not sent for it')
   assert.ok(!h.chat.sent.some((s) => s.text.includes('Pick an opencode session')))
+})
+
+// The idle sweep releases an idle desk session: it leaves the registry, silently, and is not refused, so its next turn
+// attaches it again. The other cases keep it: recent, in a turn the service still tracks, and idleCloseMinutes 0.
+test('an idle desk session is released silently, not refused, and auto-attaches on its next turn', async () => {
+  const { h, desk, port } = await setup({ idleCloseMinutes: 60 })
+  h.agent.trusted.add(PROJ)
+  const sessions: Record<string, OcSessionInfo> = { ses1: sess('ses1', PROJ, 'desk') }
+  const calls: string[] = []
+  const auto = makeAutoAttach({
+    home: HOME,
+    folders: [],
+    realpath: (p) => p,
+    isTrusted: (real) => h.agent.isTrusted(real),
+    fetchSession: async (id) => {
+      calls.push(id)
+      return sessions[id] ?? null
+    },
+    attach: (info) => attachDesk(h.router, desk, info),
+  })
+  port.auto = auto
+  await attachSes1(h, desk)
+  const sentBefore = h.chat.sent.length
+  h.clock.advance(61 * MINUTE)
+  sweepIdle(h.router, h.clock.now())
+  assert.deepEqual(port.released, [KEY])
+  assert.deepEqual(port.detached, [], 'not refused: no auto-attach refusal')
+  assert.equal(h.router.registry.get(KEY), undefined)
+  assert.equal(h.chat.sent.length, sentBefore, 'nothing said in the chat')
+  assert.equal(h.platform.signals.length, 0, 'nothing killed')
+
+  // The next desk turn attaches it again.
+  await auto('ses1')
+  assert.deepEqual(calls, ['ses1'])
+  assert.equal(h.router.registry.get(KEY)?.agent, 'opencode-desk')
+})
+
+test('a desk session with recent activity or a recent send stays in the registry', async () => {
+  const { h, desk, port } = await setup({ idleCloseMinutes: 60 })
+  const s = await attachSes1(h, desk)
+  h.clock.advance(50 * MINUTE)
+  s.lastSentAt = h.clock.now()
+  h.clock.advance(20 * MINUTE)
+  sweepIdle(h.router, h.clock.now())
+  assert.deepEqual(port.released, [])
+  assert.equal(h.router.registry.get(KEY)?.key, KEY)
+})
+
+test('a desk session in a turn that its service still tracks stays', async () => {
+  const { h, desk, port } = await setup({ idleCloseMinutes: 60 })
+  const s = await attachSes1(h, desk)
+  s.inTurn = true
+  desk.connected.add(KEY)
+  h.clock.advance(61 * MINUTE)
+  sweepIdle(h.router, h.clock.now())
+  assert.deepEqual(port.released, [])
+  assert.ok(h.router.registry.get(KEY))
+})
+
+test('a desk session with a stale turn and no connection is released', async () => {
+  const { h, desk, port } = await setup({ idleCloseMinutes: 60 })
+  const s = await attachSes1(h, desk)
+  s.inTurn = true
+  h.clock.advance(61 * MINUTE)
+  sweepIdle(h.router, h.clock.now())
+  assert.deepEqual(port.released, [KEY])
+  assert.equal(h.router.registry.get(KEY), undefined)
+})
+
+test('idleCloseMinutes 0 keeps an idle desk session', async () => {
+  const { h, desk, port } = await setup({ idleCloseMinutes: 0 })
+  await attachSes1(h, desk)
+  h.clock.advance(600 * MINUTE)
+  sweepIdle(h.router, h.clock.now())
+  assert.deepEqual(port.released, [])
+  assert.ok(h.router.registry.get(KEY))
 })

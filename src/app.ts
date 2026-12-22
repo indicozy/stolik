@@ -296,6 +296,7 @@ export async function buildRouter(cfg: Config): Promise<Router> {
           desk.detach(key)
           if (a) autoAttach?.refuse(a.id)
         },
+        release: (key) => desk.detach(key),
       }
     : undefined
   const router: Router = new Router({
