@@ -11,7 +11,7 @@ import { releaseSessionBackend } from '../spawn.ts'
 import { notifyCrash } from './resume.ts'
 import { expireRoute } from './route.ts'
 import { errMsg } from '../log.ts'
-import { ASK_BACK_TEXT, PHONE_ASK_HOLD_MS, lastMessageId, type PendingPerm, type PendingAsk } from '../shared.ts'
+import { ASK_BACK_TEXT, PHONE_ASK_HOLD_MS, PHONE_ASK_TIMEOUT_TEXT, lastMessageId, type PendingPerm, type PendingAsk } from '../shared.ts'
 import { PERMISSION_TTL_MS, permissionExpired, bootAnnouncementText, BOOT_ANNOUNCE_RETRY_MS, shouldAnnounceBoot, APPROVAL_EXPIRED_TEXT, approvalReminderDue, approvalReminderText } from '../state.ts'
 import { logOutgoing } from '../send.ts'
 import { logSessionOut, rememberRecentPerm, syncPendingMarker } from '../approvals.ts'
@@ -173,7 +173,7 @@ export async function sweepAsks(router: Router, now: number): Promise<void> {
   // At the desk a phone-raised ask stays for PHONE_ASK_HOLD_MS from its creation (its prompt came from the phone); the others go.
   for (const a of [...router.asks.values()]) {
     if (a.phoneRaised && now - a.createdAt <= PHONE_ASK_HOLD_MS) continue
-    releaseAsk(router, a, ASK_BACK_TEXT, 'released')
+    releaseAsk(router, a, a.phoneRaised ? PHONE_ASK_TIMEOUT_TEXT : ASK_BACK_TEXT, 'released')
   }
 }
 

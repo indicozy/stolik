@@ -503,7 +503,11 @@ export async function stopStarted(router: Router, id: string, p: RoutePending, a
   for (const [key, name] of router.tmuxBySession) {
     if (name !== tmuxName) continue
     const s = router.registry.get(key)
-    if (s) s.pendingTg = null
+    if (s) {
+      s.pendingTg = null
+      s.phoneTurn = false
+      s.phoneQueued = false
+    }
   }
   const stopped = await router.stopSession(tmuxName).catch(() => false)
   const q = router.spawns.get(folder)

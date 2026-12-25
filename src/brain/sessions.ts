@@ -72,6 +72,13 @@ export type Session = {
   // The newest Telegram message delivered to this session whose turn has not ended yet. The session's answers quote it
   // (once), and a session that dies while it is set is reported as terminated. Cleared when the turn ends.
   pendingTg: { messageId: MessageId; thread: ThreadId | null; replied: boolean } | null
+  // The session has a phone turn: a message from the phone was delivered to it, and the owner has not typed at the desk
+  // since (a desk prompt ends it, see the UserPromptSubmit hook). A question or permission prompt of the session goes to
+  // Telegram while this is set, even when the owner is at the desk (hasPhoneTurn, router/shared.ts). Unlike pendingTg,
+  // it survives a Stop only for a message that was queued while the turn ran (phoneQueued).
+  phoneTurn: boolean
+  // A phone message was delivered while the session's turn was busy: the Stop of that turn does not end the phone turn.
+  phoneQueued: boolean
 }
 
 // ---------- names ----------
@@ -127,6 +134,8 @@ export function newSession(key: SessionKey, name: string, cwd: string, pid: numb
     backendSessionId: null,
     epoch: 0,
     pendingTg: null,
+    phoneTurn: false,
+    phoneQueued: false,
   }
 }
 

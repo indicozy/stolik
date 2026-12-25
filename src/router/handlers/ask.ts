@@ -213,6 +213,7 @@ export async function answerAskText(router: Router, a: PendingAsk, text: string)
 export function releaseAsk(router: Router, a: PendingAsk, note: string, outcome: string): void {
   if (router.asks.get(a.id) !== a) return
   router.asks.delete(a.id)
+  endPhoneTurnOfAsk(a)
   endAsk(router, a.conn)
   router.audit.event({ event: 'ask_answer', tool: askToolName(a.input), session: a.session.name, outcome })
   noteAskMessage(router, a, note, outcome === 'expired' ? 'expired' : 'notice')
@@ -227,10 +228,16 @@ function rememberAskPerm(router: Router, a: PendingAsk): void {
   rememberRecentPerm(router, { pid: a.session.pid, tool_name: a.input.toolName, key: callKey(a.toolInput), preview: null, messageId: id, text: a.text })
 }
 
+// A phone-raised ask that ends without an answer from the phone ends the session's phone turn (an answered one does not).
+function endPhoneTurnOfAsk(a: PendingAsk): void {
+  if (a.phoneRaised) a.session.phoneTurn = false
+}
+
 // The hook connection closed first (interrupted in the terminal, or the session died).
 export function dropAsk(router: Router, a: PendingAsk): void {
   if (router.asks.get(a.id) !== a) return
   router.asks.delete(a.id)
+  endPhoneTurnOfAsk(a)
   router.audit.event({ event: 'ask_answer', tool: askToolName(a.input), session: a.session.name, outcome: 'cancelled' })
   noteAskMessage(router, a, ASK_CANCELLED_TEXT, 'notice')
   rememberAskPerm(router, a)
