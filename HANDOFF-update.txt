@@ -1,0 +1,46 @@
+stolik `update` command: progress file (handoff). Delete when part 3 lands.
+
+DONE (committed on feat/update-command, green):
+- ca902ac build: scripts/build.mjs builds into any folder (default dist), writes build-id
+  (one line: git short hash or "nogit", "-dirty" when tracked files differ, ISO build time).
+  package.json build -> node scripts/build.mjs. test/build-script.test.ts passes. npm run build works.
+- b402a5a router: onCtl status adds build, pid, ready, schema, busy{prompts,asks,spawns,outbound,inbound}.
+  Router fields build/schema/outboundPending/ready (core.ts), statusFields() in handlers/socket.ts,
+  buildRouter in app.ts reads dist/build-id (readBuildId), schema from store.schemaVersion(),
+  outbound from queues.depths(). ready set in chat.onStarted. test/router-status.test.ts: 4 pass.
+  Nearby tests (socket-peer, socket-hardening, router-shutdown, router) pass. tsc --noEmit clean.
+
+NOT DONE:
+- Part 3 (src/cli/update.ts, wiring in src/cli/stolik.ts with USAGE, parseUpdateArgs, runUpdate).
+  test/update.test.ts is WRITTEN but UNCOMMITTED and RED (module missing). It defines the fake deps:
+  root, stateDir, unit, now, sleep, alive, build(outDir)->{ok,error}, systemctl(args)->bool,
+  status()->reply|null (busy may be absent), journal(lines), copyDb?, out, err.
+  Exports the tests expect: runUpdate(args, deps)->exit code; parseUpdateArgs(argv)->args|string;
+  types UpdateDeps, UpdateArgs ({now, waitMin, rollback}).
+- Part 4 (--rollback) is covered in the same test file; part 5 (.gitignore dist.*, docs/install.md section).
+- Full suite (4 shards) not run.
+
+DESIGN DECIDED (for part 3):
+- Lock: stateDir/update.lock holds a pid; alive pid -> refuse (exit 1); dead pid -> take over; remove at end.
+- Build to root/dist.next; check build-id exists; failure removes dist.next, exit 1.
+- Pre-status: null = not running (no wait); busy missing and not --now -> refuse, exit 1, remove dist.next.
+- Wait: poll every 2 s until busy total is 0 twice in a row; timeout (waitMin, default 10) -> print counts,
+  remove dist.next, exit 3. A null status during the wait counts as quiet.
+- Stop; copy db (stolik.db, -wal, -shm -> .pre-update variants); a throw before the swap moves any
+  dist back, removes dist.next, starts the old build, exit 1.
+- Swap: rm dist.prev, dist -> dist.prev, dist.next -> dist; start.
+- Verify: within 45 s status.build === new build id, pid != old pid, ready true; then sleep 10 s,
+  same pid and still ready.
+- Failure: print journal -n 20 of unit; stop; dist -> dist.failed (rm old), dist.prev -> dist;
+  restore db copy unless both old and new schema known and equal; start; verify old build id (read from
+  dist/build-id after rollback). Exit 1 if rolled back; exit 2 with "by hand" text if not.
+- --rollback: needs dist.prev (else exit 1); same quiet wait unless --now; swap dist<->dist.prev via a
+  temp name; no db restore; verify; exit 0, or exit 2 with recovery text.
+- Default deps: root = ../.. from the module (repo root in src and dist); stateDir = STATE_DIR from
+  config.ts (dynamic import in stolik.ts); unit = DEFAULT_UNIT from service.ts; status via
+  oneShot({t:'ctl',cmd:'status'}, 5000) from adapters/channel/ipc.ts; build via node scripts/build.mjs <dir>;
+  DB_FILE from adapters/store-sqlite.ts.
+
+NEXT: write src/cli/update.ts to satisfy test/update.test.ts, wire stolik.ts, run the test file,
+commit part 3 (with test file), then part 5 (.gitignore dist.* and docs/install.md), then the full suite
+in 4 shards, then remove this file.
