@@ -85,3 +85,22 @@ test('/close with an unknown name in General errors and closes nothing', async (
   assert.ok(reply.text.includes(`Live: ${h.name}.`))
   assert.equal(signalsTo(h, PID).length, 0)
 })
+
+test('a close notice names the session it closed', async () => {
+  const h = await groupWithSession()
+  await h.chat.inbound(textFrom('/close', { chat: topicChat(100) }))
+  const notice = sentWith(h.chat, 'Closed on request.')
+  assert.equal(notice.text, `[${h.name}] Closed on request. Send a message here to start a new session; /resume brings this one back.`)
+})
+
+test('a close notice lists the other live sessions of the folder, and drops the send-a-message hint', async () => {
+  const h = await groupWithSession()
+  const conn = new FakeConn()
+  h.agent.receive(conn, { t: 'register', claudePid: 4343, cwd: PROJ })
+  await flush()
+  const other = h.router.registry.list().find((s) => s.name !== h.name)
+  assert.ok(other, 'a second live session in the folder')
+  await h.chat.inbound(textFrom(`/close ${h.name}`, { chat: GENERAL_CHAT }))
+  const notice = sentWith(h.chat, 'Closed on request.')
+  assert.equal(notice.text, `[${h.name}] Closed on request. /resume brings this one back.\nStill open here: ${other.name}.`)
+})

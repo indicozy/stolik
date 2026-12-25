@@ -196,7 +196,7 @@ test('/close of a desk session detaches it, keeps the opencode session, and kill
   await flush()
   assert.deepEqual(port.detached, [KEY])
   assert.equal(h.router.registry.get(KEY), undefined)
-  assert.ok(h.chat.sent.some((m) => m.text.includes('Detached (the opencode session itself is kept).')))
+  assert.ok(h.chat.sent.some((m) => /^\[.+\] Detached \(the opencode session itself is kept\)\.$/.test(m.text)))
   assert.equal(h.platform.signals.length, 0, 'no signal to a process')
   assert.deepEqual(h.agent.killedSessions, [], 'no tmux session is killed')
 })

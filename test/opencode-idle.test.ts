@@ -43,7 +43,7 @@ function exitOnTerm(h: { platform: { signal: (pid: number, sig: 'SIGTERM' | 'SIG
 const sentWith = (h: { chat: { sent: Array<{ text: string; opts?: any }> } }, prefix: string) =>
   h.chat.sent.filter((m) => m.text.startsWith(prefix))
 const warnings = (h: Parameters<typeof sentWith>[0]) => sentWith(h, '💤 Closing this session')
-const closeNotices = (h: Parameters<typeof sentWith>[0]) => sentWith(h, 'Closed ')
+const closeNotices = (h: Parameters<typeof sentWith>[0]) => h.chat.sent.filter((m) => m.text.includes('] Closed '))
 const signalsTo = (h: { platform: { signals: Array<{ pid: number; sig: string }> } }, pid: number) =>
   h.platform.signals.filter((x) => x.pid === pid)
 
@@ -82,7 +82,7 @@ test('an opencode session idle for the limit is warned at 55 minutes and closed 
   await run(h, 1)
   assert.deepEqual(signalsTo(h, OC_PID).map((x) => x.sig), ['SIGTERM'])
   assert.equal(closeNotices(h).length, 1)
-  assert.match(closeNotices(h)[0].text, /^Closed after 60 min idle\./)
+  assert.match(closeNotices(h)[0].text, /^\[.+\] Closed after 60 min idle\./)
   assert.ok(h.oc.asked.includes(h.s.key), 'the close decision read the backend feed')
 })
 

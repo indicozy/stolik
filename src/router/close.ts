@@ -40,10 +40,10 @@ export async function closeSession(router: Router, s: Session, reason: 'idle' | 
   // A closed session says so in its own notice; the "terminated before it finished answering" notice would repeat it.
   s.pendingTg = null
   advance(router, s, 'idle')
-  const text =
-    reason === 'idle'
-      ? `Closed after ${router.idleCloseMinutes} min idle. Send a message here to start a new session; /resume brings this one back.`
-      : 'Closed on request. Send a message here to start a new session; /resume brings this one back.'
+  const others = stillOpenHere(router, s)
+  const tail = others.length > 0 ? '/resume brings this one back.' : 'Send a message here to start a new session; /resume brings this one back.'
+  const what = reason === 'idle' ? `Closed after ${router.idleCloseMinutes} min idle.` : 'Closed on request.'
+  const text = `[${s.name}] ${what} ${tail}${stillOpenLine(others)}`
   const logKind = reason === 'idle' ? 'idle-close' : 'close-request'
   // The notice is not awaited: it waits in the outbound queue, and the process must not wait for it.
   // The end notice is a status notice: silent. (The idle-close warning below is default level.)
@@ -63,10 +63,21 @@ export async function closeSession(router: Router, s: Session, reason: 'idle' | 
 // is kept, and it is not attached again on its next turn (desk-attach.ts refuse) until a /oc tap attaches it.
 async function detachDesk(router: Router, s: Session): Promise<boolean> {
   const to = sendTarget(router, 'idle-close', s)
+  const others = stillOpenHere(router, s)
   router.desk?.detach(s.key)
   router.registry.remove(s.key)
-  await sayStatus(router, 'Detached (the opencode session itself is kept).', undefined, to)
+  await sayStatus(router, `[${s.name}] Detached (the opencode session itself is kept).${stillOpenLine(others)}`, undefined, to)
   return true
+}
+
+// The other live sessions of `s`'s folder that stay open when `s` goes: not `s`, and not already closing.
+function stillOpenHere(router: Router, s: Session): string[] {
+  return router.registry.list().filter((x) => x.cwd === s.cwd && x.key !== s.key && !router.closing.has(x.key)).map((x) => x.name)
+}
+
+// The second line of a close notice, naming the sessions still open in the folder ('' when there are none).
+function stillOpenLine(names: readonly string[]): string {
+  return names.length > 0 ? `\nStill open here: ${names.join(', ')}.` : ''
 }
 
 // SIGTERM now; after CLOSE_KILL_MS, SIGKILL if still alive, then the terminal window. The window's pid is read before the

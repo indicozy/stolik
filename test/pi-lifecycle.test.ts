@@ -238,7 +238,7 @@ test('a session closed with /close is not reported when its host goes away', asy
   const h = await piStarted()
   await h.chat.inbound(textFrom('/close stolik'))
   await flush()
-  assert.ok(h.chat.sent.some((x) => x.text.startsWith('Closed on request')), 'the pi session was closed')
+  assert.ok(h.chat.sent.some((x) => x.text.includes('] Closed on request')), 'the pi session was closed')
   await hostDies(h)
   await run(h, 2)
   assert.equal(interrupted(h).length, 0, 'no crash notice after a close')

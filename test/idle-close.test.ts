@@ -60,7 +60,7 @@ function exitOnTerm(h: { platform: { signal: (pid: number, sig: 'SIGTERM' | 'SIG
 const sentWith = (h: { chat: { sent: Array<{ text: string; opts?: any }> } }, prefix: string) =>
   h.chat.sent.filter((m) => m.text.startsWith(prefix))
 const warnings = (h: Parameters<typeof sentWith>[0]) => sentWith(h, '💤 Closing this session')
-const closeNotices = (h: Parameters<typeof sentWith>[0]) => sentWith(h, 'Closed ')
+const closeNotices = (h: Parameters<typeof sentWith>[0]) => h.chat.sent.filter((m) => m.text.includes('] Closed '))
 const signalsTo = (h: { platform: { signals: Array<{ pid: number; sig: string }> } }, pid: number) =>
   h.platform.signals.filter((x) => x.pid === pid)
 
@@ -85,7 +85,7 @@ test('a session gets the warning at 55 minutes idle and is closed at 60', async 
   h.clock.advance(MINUTE)
   assert.deepEqual(signalsTo(h, PID).map((x) => x.sig), ['SIGTERM'])
   assert.equal(closeNotices(h).length, 1)
-  assert.match(closeNotices(h)[0].text, /^Closed after 60 min idle\./)
+  assert.match(closeNotices(h)[0].text, /^\[.+\] Closed after 60 min idle\./)
 })
 
 test('Keep open restarts the idle time and takes the button off', async () => {
@@ -285,7 +285,7 @@ test('close_session: the router answers ok, then the session is closed 2 s later
   h.clock.advance(1)
   assert.deepEqual(signalsTo(h, PID).map((x) => x.sig), ['SIGTERM'])
   assert.equal(closeNotices(h).length, 1)
-  assert.match(closeNotices(h)[0].text, /^Closed on request\./)
+  assert.match(closeNotices(h)[0].text, /^\[.+\] Closed on request\./)
 })
 
 test('close_session from a channel that is not registered: ok false, nothing closes', async () => {

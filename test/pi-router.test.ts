@@ -113,7 +113,7 @@ test('a pi session idle since its last turn is warned at 55 minutes and closed a
   assert.equal(sentWith(h, '💤 Closing this session').length, 1, 'warned at 55 minutes')
   await run(h, 5)
   assert.deepEqual(signalsTo(h, PI_PID).map((x) => x.sig), ['SIGTERM'], 'closed at 60 minutes')
-  assert.equal(sentWith(h, 'Closed ').length, 1)
+  assert.equal(h.chat.sent.filter((m) => m.text.includes('] Closed ')).length, 1)
 })
 
 test('a pi session that is busy in its turn is never warned or closed', async () => {
