@@ -244,7 +244,9 @@ function topicNextTarget(router: Router, threadId: ThreadId): { kind: 'starting'
   const next = router.topicNext.get(threadId)
   if (next === undefined) return null
   if (router.spawns.get(next.real) === next.q) return { kind: 'starting', real: next.real }
-  const s = router.registry.list().find((x) => router.tmuxBySession.get(x.key) === next.q.tmuxName)
+  // The session is the one the queue's spawn token made, in the topic's folder, and not closing.
+  const rec = topicForThread(router, threadId)
+  const s = rec && router.registry.list().find((x) => x.backendKey === next.q.token && x.cwd === rec.cwd && !router.closing.has(x.key))
   if (s) return { kind: 'session', s }
   router.topicNext.delete(threadId)
   return null

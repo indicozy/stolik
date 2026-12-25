@@ -200,7 +200,7 @@ export function recordMsg(router: Router, s: Session, messageId: MessageId, thre
   const entry: MsgEntry = { key: s.key as SessionKey, name: s.name, cwd: s.cwd, ...(thread !== null ? { thread } : {}), ctx: contextStamp(s) }
   router.msgMap.record(messageId, entry)
   const next = thread === null ? undefined : router.topicNext.get(thread)
-  if (thread !== null && next !== undefined && router.tmuxBySession.get(s.key as SessionKey) === next.q.tmuxName) router.topicNext.delete(thread)
+  if (thread !== null && next !== undefined && s.backendKey === next.q.token) router.topicNext.delete(thread)
   scheduleSave(router)
 }
 

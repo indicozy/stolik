@@ -884,3 +884,43 @@ test('a /new refused after the new session registered keeps the entry: a plain m
   await flush()
   assert.deepEqual(h.agent.sent.map((x) => x.key), [fresh.key], 'the plain message reaches the new session')
 })
+
+// The new session of a bare /new, registered: its entry stays until its own first message.
+async function registeredNewForTopic(h: Awaited<ReturnType<typeof groupWithSession>>) {
+  h.agent.trusted.add(PROJ)
+  wrote(h.router, sessionOf(h.router, 4242), 50)
+  await h.chat.inbound(textFrom('/new', { messageId: tgMsg(60), chat: topicChat(100) }))
+  h.agent.receive(new FakeConn(), { t: 'register', claudePid: 5151, cwd: PROJ, spawnToken: h.agent.spawnTokens[0] })
+  await flush()
+  h.clock.advance(1000)
+  await flush()
+  h.agent.sent.length = 0
+  return sessionOf(h.router, 5151)
+}
+
+test('a plain message in the topic finds the new session by its spawn token, even without its tmux entry', async () => {
+  const h = await groupWithSession()
+  const fresh = await registeredNewForTopic(h)
+  h.router.tmuxBySession.delete(fresh.key)
+  await h.chat.inbound(textFrom('plain', { messageId: tgMsg(80), chat: topicChat(100) }))
+  await flush()
+  assert.deepEqual(h.agent.sent.map((x) => x.key), [fresh.key])
+})
+
+test('a plain message in the topic is not delivered to a new session whose folder is not the topic\'s', async () => {
+  const h = await groupWithSession()
+  const fresh = await registeredNewForTopic(h)
+  fresh.cwd = '/elsewhere'
+  await h.chat.inbound(textFrom('plain', { messageId: tgMsg(80), chat: topicChat(100) }))
+  await flush()
+  assert.ok(!h.agent.sent.some((x) => x.key === fresh.key), 'the session of another folder gets nothing')
+})
+
+test('a plain message in the topic is not delivered to a new session that is closing', async () => {
+  const h = await groupWithSession()
+  const fresh = await registeredNewForTopic(h)
+  h.router.closing.add(fresh.key)
+  await h.chat.inbound(textFrom('plain', { messageId: tgMsg(80), chat: topicChat(100) }))
+  await flush()
+  assert.ok(!h.agent.sent.some((x) => x.key === fresh.key), 'the closing session gets nothing')
+})
