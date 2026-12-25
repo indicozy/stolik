@@ -334,7 +334,7 @@ export async function runCommand(router: Router, cmd: string, m: Inbound, now: n
       return debugCommand(router, arg, m)
     case 'list':
       // Telegram caps one message at 4096 chars and sendText does not split, so send in chunks.
-      for (const chunk of chunkText(formatList(router.registry.list(), now, startableDirs(router), router.home), textLimit(router.chat))) {
+      for (const chunk of chunkText(formatList(router.registry.list(), now), textLimit(router.chat))) {
         await say(router, chunk, m.messageId)
       }
       return

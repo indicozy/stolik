@@ -101,7 +101,7 @@ export function usageTo(sigil = '/'): string {
 }
 
 export function liveSummary(live: Session[]): string {
-  if (live.length === 0) return 'No live sessions. Start one with /to <project> <text>. /list shows where.'
+  if (live.length === 0) return 'No live sessions. Start one with /to <project> <text>.'
   return `Live: ${live.map((s) => s.name).join(', ')}.`
 }
 
@@ -137,6 +137,23 @@ export function startableFolders(dirs: readonly string[]): StartableFolder[] {
     if (parseProjectRef(ref) !== null) out.push({ ref, dir })
   }
   return out
+}
+
+// The unknown-folder answer for /new and /oc: up to three startable refs that contain the name or sit inside it
+// (case-insensitive), sorted, after the name.
+function closeMatches(name: string, dirs: readonly string[]): string[] {
+  const q = name.toLowerCase()
+  const refs = startableFolders(dirs).map((f) => f.ref)
+  return refs
+    .filter((ref) => ref.toLowerCase().includes(q) || q.includes(ref.toLowerCase()))
+    .sort((a, b) => byText(a.toLowerCase(), b.toLowerCase()))
+    .slice(0, 3)
+}
+
+export function noFolderText(name: string, dirs: readonly string[]): string {
+  const matches = closeMatches(name, dirs)
+  const head = `No trusted folder named "${name}".`
+  return matches.length === 0 ? head : `${head} Close matches: ${matches.join(', ')}.`
 }
 
 
@@ -544,36 +561,17 @@ function byText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0
 }
 
-// The startable folders, grouped by parent folder (home shown as ~), groups and names sorted.
-function formatStartable(dirs: readonly string[], home: string): string {
-  const groups = new Map<string, string[]>()
-  for (const f of startableFolders(dirs)) {
-    const label = displayFolder(dirname(f.dir), home)
-    groups.set(label, [...(groups.get(label) ?? []), f.ref])
-  }
-  if (groups.size === 0) return ''
-  const lines = [...groups.keys()].sort(byText).map((label) => `${label}: ${(groups.get(label) ?? []).sort(byText).join(', ')}`)
-  return [
-    'Can start with /to <name> <text>:',
-    ...lines,
-    'New folder? Run claude there once at the desk to trust it.',
-  ].join('\n')
-}
-
-// /list: the live sessions, then the folders /to can start one in (none when `startable` is empty).
-export function formatList(live: Session[], now: number, startable: readonly string[] = [], home: string = homedir()): string {
-  const liveText = live.length === 0
-    ? 'No live sessions.'
-    : [...live]
-      .sort((a, b) => b.lastActive - a.lastActive)
-      .map((s) => {
-        const state = s.waiting ? '⏳ waiting on you' : '🛠 working'
-        const channel = s.hasChannel ? '' : ' (no channel)'
-        return `${s.name} — idle ${formatIdle(now - s.lastActive)} — ${state}${channel}`
-      })
-      .join('\n')
-  const startText = formatStartable(startable, home)
-  return startText === '' ? liveText : `${liveText}\n\n${startText}`
+// /list: the live sessions, one line each (none live: a short line).
+export function formatList(live: Session[], now: number): string {
+  if (live.length === 0) return 'No live sessions.'
+  return [...live]
+    .sort((a, b) => b.lastActive - a.lastActive)
+    .map((s) => {
+      const state = s.waiting ? '⏳ waiting on you' : '🛠 working'
+      const channel = s.hasChannel ? '' : ' (no channel)'
+      return `${s.name} — idle ${formatIdle(now - s.lastActive)} — ${state}${channel}`
+    })
+    .join('\n')
 }
 
 // The /help message (plan 2.16), in the chat app's words (brain/words.ts). Snapshot-tested for Telegram:
@@ -582,7 +580,7 @@ export function helpText(w: Words): string {
   const s = w.sigil
   return [
     `stolik commands (send them in ${w.lobby}):`,
-    `${s}list: live sessions, and the folders you can start one in`,
+    `${s}list: live sessions`,
     `${s}to <name> <text>: send to a session, or start one in a trusted folder`,
     `${s}resume: continue an ended session (live ones are listed too); in a topic: that folder only`,
     `${s}close: close a session (in its ${w.thread}, as a swipe-reply, or ${s}close <name>); ${s}resume brings it back`,

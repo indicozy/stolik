@@ -31,7 +31,7 @@ export function fileStem(id: MessageId): string {
   return hasDbNumber(id) ? String(ringNum(id)) : idFileStem(id)
 }
 
-// Startable folders: the folders the agent trusts that still exist as real directories (/to and /list use them).
+// Startable folders: the folders the agent trusts that still exist as real directories (/to uses them).
 export function startableDirs(router: Router): string[] {
   return router.agent.trustedFolders().filter((p) => router.platform.isDirectory(p) && router.platform.realpath(p) === p)
 }

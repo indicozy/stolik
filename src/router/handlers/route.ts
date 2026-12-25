@@ -26,14 +26,14 @@ import { autoStartProfile, releaseQueueBackend, spawnFor, startingProfile, start
 export { autoStartProfile }
 import { tmuxNameFor } from '../../adapters/tmux.ts'
 import {
-  FORWARD_PREFIX, askOrder, folderLabels, folderPageRows, idleRows, launchRows, pickerRows, profileRows, resolveProject, routeRows, sendRows, startRows, availableProfiles, type LaunchProfile,
+  FORWARD_PREFIX, askOrder, folderLabels, folderPageRows, idleRows, noFolderText, launchRows, pickerRows, profileRows, resolveProject, routeRows, sendRows, startRows, availableProfiles, type LaunchProfile,
   type RouteCallback, type RouteMode, type Rows, type Session,
 } from '../state.ts'
 import type { Router } from '../core.ts'
 import { onCrashResume } from './resume.ts'
 
 export const OC_UNAVAILABLE_TEXT = 'opencode is not available here.'
-export const OC_USAGE = 'Usage: oc <name>: <text>. <name> is a trusted folder (see /list).'
+export const OC_USAGE = 'Usage: oc <name>: <text>. <name> is a trusted folder.'
 export const ASK_TEXT = 'Which one?'
 export const NO_SESSION_TEXT = 'No session can take it right now. Start one with New…, or ask quick, read or web.'
 
@@ -334,7 +334,7 @@ export async function startNewFromPrefix(router: Router, name: string | undefine
     return askFolder(router, m, ready, folders)
   }
   const r = resolveProject(name, startableDirs(router))
-  if (r.status === 'none') return say(router, `No trusted folder named "${name}". See /list for the folders.`, m.messageId, target)
+  if (r.status === 'none') return say(router, noFolderText(name, startableDirs(router)), m.messageId, target)
   if (r.status === 'ambiguous') return say(router, r.error, m.messageId, target)
   return askLaunch(router, m, ready, r.dir)
 }
@@ -352,7 +352,7 @@ export async function startProfileFromPrefix(router: Router, word: string, name:
   const ready: Prepared | null = prepared ? { body, meta: prepared.meta } : await prepare(router, m, body)
   if (!ready) return
   const r = resolveProject(name, startableDirs(router))
-  if (r.status === 'none') return say(router, `No trusted folder named "${name}". See /list for the folders.`, m.messageId, target)
+  if (r.status === 'none') return say(router, noFolderText(name, startableDirs(router)), m.messageId, target)
   if (r.status === 'ambiguous') return say(router, r.error, m.messageId, target)
   await spawnFor(router, basename(r.dir), r.dir, m, ready.body, ready, { profile: profile.name })
 }

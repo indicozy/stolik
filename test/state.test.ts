@@ -13,7 +13,7 @@ import {
   permissionRedacted, permissionRefusal, permissionButtons,
   approvalReminderDue, approvalReminderText, APPROVAL_EXPIRED_TEXT, PERMISSION_TTL_MS,
   newSession, ROUTE_PENDING_TTL_MS,
-  isInteractiveClaude, detachedSession, parseProjectRef, resolveProject, trustedDirs, startableFolders,
+  isInteractiveClaude, detachedSession, parseProjectRef, resolveProject, trustedDirs, noFolderText, liveSummary,
   askOrder, routeRows, folderPageRows, idleRows, folderLabels, launchRows, parseRouteCallback, pushHistory, displayFolder,
   findImagePaths, AUTO_IMAGE_MAX, shouldAnnounceBoot, bootAnnouncementText, BOOT_ANNOUNCE_RETRY_MS,
   plainTarget, activeSessions, ACTIVE_WINDOW_MS, ROUTE_MODES, NEW_LABEL,
@@ -480,50 +480,33 @@ test('formatIdle and formatList', () => {
   assert.equal(formatList([a, b], T0), 'b — idle 1m — 🛠 working (no channel)\na — idle 3m — ⏳ waiting on you')
 })
 
-test('formatList: startable folders are grouped by parent folder, sorted, with duplicate names qualified', () => {
-  const dirs = [
-    `${H}/Documents/projects/stolik`,
-    `${H}/Documents/projects/bikerepair`,
-    `${H}/Documents/projects/razdor`,
-    `${H}/Documents/projects/bikerepair/cyclesync`,
-    `${H}/Documents/projects/bikerepair/generator`,
-    `${H}/Downloads/git/telegram-delete-all-messages`,
-  ]
-  assert.equal(formatList([], T0, dirs, H), [
-    'No live sessions.',
-    '',
-    'Can start with /to <name> <text>:',
-    '~/Documents/projects: bikerepair, razdor, stolik',
-    '~/Documents/projects/bikerepair: cyclesync, generator',
-    '~/Downloads/git: telegram-delete-all-messages',
-    'New folder? Run claude there once at the desk to trust it.',
-  ].join('\n'))
-  const live = [sess({ name: 'live1', lastActive: T0 - MINUTE })]
-  assert.equal(formatList(live, T0, dirs, H).split('\n\n')[0], 'live1 — idle 1m — 🛠 working')
-})
-
-test('formatList: a basename shared by two startable folders is shown as parent/name, and each form resolves', () => {
-  const dirs = [`${R1}/foo`, `${R2}/foo`, `${R1}/bar`]
-  assert.equal(formatList([], T0, dirs, H), [
-    'No live sessions.',
-    '',
-    'Can start with /to <name> <text>:',
-    '~/Documents/projects: bar, projects/foo',
-    '~/Documents/projects/proga: proga/foo',
-    'New folder? Run claude there once at the desk to trust it.',
-  ].join('\n'))
-  assert.deepEqual(startableFolders(dirs).map((f) => f.ref), ['projects/foo', 'proga/foo', 'bar'])
-  // Each qualified form the list shows resolves to its own folder.
-  assert.deepEqual(resolveProject('projects/foo', dirs, H), { status: 'found', name: 'foo', dir: `${R1}/foo` })
-  assert.deepEqual(resolveProject('proga/foo', dirs, H), { status: 'found', name: 'foo', dir: `${R2}/foo` })
-})
-
-test('formatList: an empty startable list leaves the output unchanged; names /to cannot take are left out', () => {
+test('formatList: live sessions only; the folders /to can start in are not listed', () => {
   const a = sess({ name: 'a', lastActive: T0 - MINUTE })
-  assert.equal(formatList([a], T0, []), formatList([a], T0, [], H))
-  assert.equal(formatList([a], T0, []), formatList([a], T0))
-  assert.equal(formatList([], T0, []), 'No live sessions.')
-  assert.equal(formatList([], T0, [`${H}/Documents/my project`], H), 'No live sessions.')
+  assert.equal(formatList([], T0), 'No live sessions.')
+  assert.equal(formatList([a], T0), 'a — idle 1m — 🛠 working')
+})
+
+test('liveSummary points only at /to for starting a session', () => {
+  assert.equal(liveSummary([]), 'No live sessions. Start one with /to <project> <text>.')
+})
+
+test('noFolderText: names the folder, then at most three close matches, sorted case-insensitively', () => {
+  const dirs = [
+    `${R1}/foo`,
+    `${R2}/foo`,
+    `${R1}/bar`,
+    `${H}/Documents/projects/stolik`,
+    `${H}/Documents/projects/stolik-fix`,
+    `${H}/x/Beta`,
+    `${H}/x/alpha`,
+    `${H}/x/gamma`,
+  ]
+  assert.equal(noFolderText('zzz', dirs), 'No trusted folder named "zzz".')
+  assert.equal(noFolderText('STOL', dirs), 'No trusted folder named "STOL". Close matches: stolik, stolik-fix.')
+  assert.equal(noFolderText('a', dirs), 'No trusted folder named "a". Close matches: alpha, bar, Beta.')
+  assert.equal(noFolderText('projects/foo', dirs), 'No trusted folder named "projects/foo". Close matches: projects/foo.')
+  assert.equal(noFolderText('stolik-fix-extra', dirs), 'No trusted folder named "stolik-fix-extra". Close matches: stolik, stolik-fix.')
+  assert.equal(noFolderText('x', []), 'No trusted folder named "x".')
 })
 
 test('expandedPermissionText pretty-prints JSON and truncates to 3500 chars', () => {

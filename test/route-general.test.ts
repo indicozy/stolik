@@ -230,7 +230,7 @@ test('"new <unknown>:" says there is no such trusted folder and starts nothing',
   const h = harness()
   await h.router.start()
   await h.chat.inbound(textFrom('new nope: hi', { messageId: tgMsg(61) }))
-  assert.deepEqual(h.chat.texts(), ['No trusted folder named "nope". See /list for the folders.'])
+  assert.deepEqual(h.chat.texts(), ['No trusted folder named "nope".'])
   assert.deepEqual(h.agent.startedSessions, [])
 })
 
