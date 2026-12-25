@@ -68,7 +68,7 @@ const architecture = `your phone ── Telegram or Discord ──▶ router (yo
       </div>
     </section>
 
-    <Section id="quickstart" index="01" eyebrow="quickstart" title={'From zero to "hi from the bus" in five minutes.'} lede="One command asks for your bot token and prints the rest. You need a Telegram bot from @BotFather or a Discord bot from the Developer Portal first.">
+    <Section id="quickstart" eyebrow="quickstart" title={'From zero to "hi from the bus" in five minutes.'} lede="One command asks for your bot token and prints the rest. You need a Telegram bot from @BotFather or a Discord bot from the Developer Portal first.">
       <div class="qs">
         <div><Badge tone="preview" dot>Developer preview</Badge></div>
         <Callout title="Requirements">
@@ -92,7 +92,7 @@ const architecture = `your phone ── Telegram or Discord ──▶ router (yo
       </div>
     </Section>
 
-    <Section id="features" index="02" eyebrow="features" title="Approve npm test from the bus stop." lede="Six things you can do without walking back to the desk.">
+    <Section id="features" eyebrow="features" title="Approve npm test from the bus stop." lede="Six things you can do without walking back to the desk.">
       <div class="td-features">
         <FeatureCard title="One topic per project" body="A private Telegram group or Discord server, with a topic or channel for each project folder. Every answer names its session, so two sessions in one folder never blur." i={0}>
           <Fragment slot="mock">
@@ -166,7 +166,7 @@ const architecture = `your phone ── Telegram or Discord ──▶ router (yo
       </div>
     </Section>
 
-    <Section id="how-it-works" index="03" eyebrow="how it works" title="Three parts, all on your machine." lede="stolik has no server and no account, and it opens no port. The router asks Telegram or Discord for new messages, so nothing calls in.">
+    <Section id="how-it-works" eyebrow="how it works" title="Three parts, all on your machine." lede="stolik has no server and no account, and it opens no port. The router asks Telegram or Discord for new messages, so nothing calls in.">
       <HowItWorks />
       <div class="hw">
         <CodeBlock label="architecture" prompt="" code={architecture} />
@@ -178,7 +178,7 @@ const architecture = `your phone ── Telegram or Discord ──▶ router (yo
       </div>
     </Section>
 
-    <Section id="addons" index="04" eyebrow="addons" title="The core is small. Addons do the rest.">
+    <Section id="addons" eyebrow="addons" title="The core is small. Addons do the rest.">
       <div class="td-addons">
         <FeatureCard wide title="Voice, notes, modes and digest." body="Voice, notes, quick questions and the digest are addons: separate programs that get only the access their manifest declares. All of them are off until you say so. Write your own in any language that can read and write JSON lines." i={0}>
           <Fragment slot="mock">
@@ -199,7 +199,7 @@ const architecture = `your phone ── Telegram or Discord ──▶ router (yo
       <p class="td-small td-addons-link"><a href={url('docs/addons/')}>How addons work →</a></p>
     </Section>
 
-    <Section id="local-first" index="05" eyebrow="local-first" title="What runs where." lede="stolik is a program on your PC and a bot that you own." width="narrow">
+    <Section id="local-first" eyebrow="local-first" title="What runs where." lede="stolik is a program on your PC and a bot that you own." width="narrow">
       <FactList>
         <div>
           <dt>No stolik server.</dt>
@@ -225,7 +225,7 @@ const architecture = `your phone ── Telegram or Discord ──▶ router (yo
       <p class="td-small td-muted td-facts-note">Addons are not sandboxed. They run as you, so install only ones you have read. Claude Code talks to Anthropic as it always does, and stolik does not change that.</p>
     </Section>
 
-    <Section id="faq" index="06" eyebrow="faq" title="Fair questions." width="narrow">
+    <Section id="faq" eyebrow="faq" title="Fair questions." width="narrow">
       <Faq>
         <FaqItem question="Is stolik free?">Yes. It is open source under the Apache-2.0 licence and there is no paid tier or account. You pay for what you already pay for: your Claude plan. The quick, read and web modes use your Claude usage like any other run, and each answer shows what it cost.</FaqItem>
         <FaqItem question="Does my code leave my machine?">stolik has no server, and the router runs on your PC. Two things do travel. The messages in your chat (what you write and what the session answers) pass through Telegram or Discord. Claude Code talks to Anthropic exactly as it does without stolik. A model on your machine transcribes voice notes.</FaqItem>
@@ -238,7 +238,7 @@ const architecture = `your phone ── Telegram or Discord ──▶ router (yo
       </Faq>
     </Section>
 
-    <Section id="cta" index="07" eyebrow="install" title="Leave the desk. Keep the session." lede="Free, Apache-2.0 licensed, and it runs on the machine you already have." align="center">
+    <Section id="cta" eyebrow="install" title="Leave the desk. Keep the session." lede="Free, Apache-2.0 licensed, and it runs on the machine you already have." align="center">
       <div class="cta">
         <CodeBlock variant="inline" code="npm install -g stolik && stolik setup" prompt="$" />
         <div class="cta-buttons">
