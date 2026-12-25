@@ -27,7 +27,7 @@ Photos and files you send arrive in the session as files on your PC.
 
 ## Starting a session from the phone
 
-- `/list` shows live sessions and the folders you can start one in.
+- `/list` shows live sessions.
 - `new orbit-api: fix the flaky test` asks **Read-only** or **Full**, then starts Claude Code in a tmux session on your PC with that first message. Read-only starts in plan mode. If you approve its plan, it becomes a full session.
 - `/new` inside a folder topic starts another session in that folder.
 - `/model sonnet` sets the model that new sessions start with. Running sessions keep theirs.

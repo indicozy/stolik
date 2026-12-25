@@ -9,7 +9,7 @@ Send these in **General** unless noted. `/help` prints this list in the chat.
 
 | Command | Does |
 |---|---|
-| `/list` | Live sessions, and the folders you can start one in |
+| `/list` | Live sessions |
 | `/to <name> <text>` | Send to a session, or start one in a trusted folder |
 | `/resume` | Continue an ended session (live ones are listed too) |
 | `/usage` | Mode runs and their cost today and this week |
