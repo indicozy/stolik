@@ -238,6 +238,18 @@ function profileAliases(router: Router): string[] {
 export const NO_FOLDER_TOPIC_TEXT = 'This topic has no folder. Start a session in General with "new <project>:".'
 export const NO_LIVE_IN_FOLDER_TEXT = 'No live session in this folder. Send /new to start one (/new <text> to start it with a message).'
 
+// The instance a `/new` started in the topic (topicNext), where the topic's plain messages go: 'starting' while its queue
+// is in router.spawns, else its live session. Null when the topic has no entry; an entry whose instance is gone is dropped.
+function topicNextTarget(router: Router, threadId: ThreadId): { kind: 'starting'; real: string } | { kind: 'session'; s: Session } | null {
+  const next = router.topicNext.get(threadId)
+  if (next === undefined) return null
+  if (router.spawns.get(next.real) === next.q) return { kind: 'starting', real: next.real }
+  const s = router.registry.list().find((x) => router.tmuxBySession.get(x.key) === next.q.tmuxName)
+  if (s) return { kind: 'session', s }
+  router.topicNext.delete(threadId)
+  return null
+}
+
 // A plain message in a folder topic goes to one session of the folder (topicSessionFor): the one it replies to, else the
 // one that wrote last in the topic. With no live session in the folder the user is told how to start one, in the topic.
 // With no live session in the folder and config startWhenNoSession on, the message (a reply too) starts a session in the
@@ -250,16 +262,12 @@ async function routeToTopic(router: Router, m: Inbound, threadId: ThreadId, prep
   // the topic (recordMsg drops the entry then). A swipe-reply still picks its session. While that start is pending (its queue
   // is still in router.spawns) the message joins the queue and is delivered on register. The entry is dropped only when the
   // instance is gone, and then the message routes as usual.
-  const next = m.replyToId === null ? router.topicNext.get(threadId) : undefined
-  if (next !== undefined) {
-    if (router.spawns.get(next.real) === next.q) {
-      await spawnFor(router, basename(next.real), next.real, m, m.text, prepared)
-      return
-    }
-    const s = router.registry.list().find((x) => router.tmuxBySession.get(x.key) === next.q.tmuxName)
-    if (s) return deliver(router, s, m, m.text, prepared)
-    router.topicNext.delete(threadId)
+  const next = m.replyToId === null ? topicNextTarget(router, threadId) : null
+  if (next?.kind === 'starting') {
+    await spawnFor(router, basename(next.real), next.real, m, m.text, prepared)
+    return
   }
+  if (next?.kind === 'session') return deliver(router, next.s, m, m.text, prepared)
   const live = router.registry.list().filter((x) => x.cwd === rec.cwd)
   const s = topicSessionFor(router, rec, m, live)
   if (!s) {
@@ -400,6 +408,10 @@ function parseCloseArg(text: string): string | null {
 async function closeInTopic(router: Router, m: Inbound, threadId: ThreadId, arg: string): Promise<void> {
   const to = inboundTarget(router, m)
   const rec = topicForThread(router, threadId)
+  // A bare /close (no reply) picks the session a `/new` started here, as the topic's plain messages do (topicNextTarget).
+  const next = arg === '' && m.replyToId === null ? topicNextTarget(router, threadId) : null
+  if (next?.kind === 'starting') return say(router, `${basename(next.real)} is still starting; try again in a moment.`, m.messageId, to)
+  if (next?.kind === 'session') return closeRequested(router, next.s, m)
   const live = rec?.cwd == null ? [] : router.registry.list().filter((s) => s.cwd === rec.cwd)
   if (!rec || live.length === 0) return say(router, 'No live session in this topic to close.', m.messageId, to)
   const target = arg === '' ? topicSessionFor(router, rec, m, live) : (live.find((s) => s.name === arg) ?? null)

@@ -819,3 +819,23 @@ test('a topic with no live session and startWhenNoSession off: the note only, as
   assert.deepEqual(h.agent.startedSessions, [])
   assert.ok(h.chat.sent.some((s) => s.text === NO_LIVE))
 })
+
+test('/close in a topic right after a bare /new closes the new session, not the topic\'s old one', async () => {
+  const { h, fresh } = await registeredNewAfterBareNew()
+  const stopped: string[] = []
+  h.router.stopSession = async (name) => { stopped.push(name); return true }
+  await h.chat.inbound(textFrom('/close', { messageId: tgMsg(74), chat: topicChat(100) }))
+  await flush()
+  assert.deepEqual(stopped, [h.router.tmuxBySession.get(fresh.key)], 'the new session is closed')
+  assert.deepEqual(h.platform.signals.filter((x) => x.pid === 4242), [], 'the old session is not')
+})
+
+test('/close in a topic while the session its /new started is still starting says so and closes nothing', async () => {
+  const h = await groupWithSession()
+  h.agent.trusted.add(PROJ)
+  await h.chat.inbound(textFrom('/new', { messageId: tgMsg(60), chat: topicChat(100) }))
+  await h.chat.inbound(textFrom('/close', { messageId: tgMsg(61), chat: topicChat(100) }))
+  await flush()
+  assert.ok(h.chat.sent.some((m) => m.text === "proj is still starting; try again in a moment."), 'says it is still starting')
+  assert.deepEqual(h.platform.signals.filter((x) => x.pid === 4242), [], 'the old session is not closed')
+})
