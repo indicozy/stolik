@@ -491,7 +491,25 @@ export function onCtl(router: Router, conn: SocketConn, msg: { cmd?: unknown; us
     conn.send({ t: 'ctl_result', ok: false, locked: router.locked, error: 'unknown command' })
     return
   }
-  conn.send({ t: 'ctl_result', ok: true, locked: router.locked })
+  conn.send({ t: 'ctl_result', ok: true, locked: router.locked, ...(msg.cmd === 'status' ? statusFields(router) : {}) })
+}
+
+// What `status` adds to the reply. busy counts what a restart would cut off: permission prompts and asks (their buttons
+// die), starts in progress, sends queued or in flight, and inbound messages still being handled.
+export function statusFields(router: Router): Record<string, unknown> {
+  return {
+    build: router.build,
+    pid: process.pid,
+    ready: router.ready,
+    schema: router.schema,
+    busy: {
+      prompts: router.pending.size,
+      asks: router.asks.size,
+      spawns: router.spawns.size,
+      outbound: router.outboundPending(),
+      inbound: router.chatTrace.size,
+    },
+  }
 }
 
 // `pair` waits (the answer comes later, on the same connection) for the owner's code; `pair_confirm` answers yes or no.

@@ -131,6 +131,11 @@ export type RouterDeps = {
   profiles?: ResolvedProfiles
   // The backend registry (router/backends.ts). Absent: a profile with a backend is refused as not available here.
   backends?: Backends
+  // What `status` reports (see docs/install.md, `stolik update`): the build id read from the router's own folder (null
+  // when run from source), the schema number of the database, and the outbound messages queued or in flight. Absent: null, 0.
+  build?: string | null
+  schema?: number | null
+  outboundPending?: () => number
 }
 
 export class Router {
@@ -226,6 +231,11 @@ export class Router {
   // The socket connection each registered channel session uses, for its socket messages. Delivery is the backend's.
   readonly connSession = new Map<SocketConn, Session>()
   readonly pending = new Map<string, PendingPerm>()
+  // What `status` reports (see RouterDeps.build). ready is true once the chat is polling.
+  build: string | null
+  schema: number | null
+  outboundPending: () => number
+  ready = false
   readonly spawns = new Map<string, SpawnQueue>()
   // Spawn tokens of starts that timed out and were stopped: a register that still echoes one is counted as spawned.
   readonly retiredSpawns = new Map<string, { real: string; at: number }>()
@@ -278,6 +288,9 @@ export class Router {
   constructor(deps: RouterDeps) {
     this.secrets = deps.secrets
     this.ownerId = deps.ownerId
+    this.build = deps.build ?? null
+    this.schema = deps.schema ?? null
+    this.outboundPending = deps.outboundPending ?? (() => 0)
     this.ownerAlias = deps.ownerAlias ?? null
     this.chatApp = deps.chatApp ?? 'telegram'
     this.configGroupId = deps.groupId ?? null
@@ -367,6 +380,7 @@ export class Router {
     this.chat.onButton((c) => runTraced(newTraceId(), () => onCallback(this, c)))
     this.chat.onChatEvent((e) => runTraced(newTraceId(), () => onChatEvent(this, e)))
     this.chat.onStarted(() => {
+      this.ready = true
       this.chat.setCommands?.(BOT_COMMANDS)
       runTraced(newTraceId(), () => announceBoot(this))
     })

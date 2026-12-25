@@ -126,6 +126,15 @@ async function newDiscord(token: string, ownerId: string | null, secrets: string
   return new DiscordAdapter(client, { ownerId, secrets })
 }
 
+// The build id scripts/build.mjs wrote beside this build (dist/build-id). Null when the router runs from source.
+function readBuildId(): string | null {
+  try {
+    return readFileSync(new URL('./build-id', import.meta.url), 'utf8').trim() || null
+  } catch {
+    return null
+  }
+}
+
 export async function buildRouter(cfg: Config): Promise<Router> {
   const home = homedir()
   const oldTokens = cfg.oldToken ? [cfg.oldToken] : []
@@ -300,6 +309,9 @@ export async function buildRouter(cfg: Config): Promise<Router> {
       }
     : undefined
   const router: Router = new Router({
+    build: readBuildId(),
+    schema: store.schemaVersion(),
+    outboundPending: () => Object.values(queues.depths()).reduce((a, b) => a + b, 0),
     // Before pairing nobody matches '' (see brain/approvals.ts isOwnerUser).
     ownerId: ownerUserId === null ? ('' as UserId) : dcCfg ? dcUser(ownerUserId) : tgUserOf(ownerUserId),
     ownerAlias: tg.chat?.ownerAlias ?? null,
