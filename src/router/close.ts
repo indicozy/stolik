@@ -40,6 +40,8 @@ export async function closeSession(router: Router, s: Session, reason: 'idle' | 
   clearWarning(router, s)
   // A closed session says so in its own notice; the "terminated before it finished answering" notice would repeat it.
   s.pendingTg = null
+  s.phoneTurn = false
+  s.phoneQueued = false
   advance(router, s, 'idle')
   const others = stillOpenHere(router, s)
   const tail = others.length > 0 ? '/resume brings this one back.' : 'Send a message here to start a new session; /resume brings this one back.'

@@ -70,6 +70,16 @@ test('/close <name> in General closes the named session', async () => {
   assert.deepEqual(signalsTo(h, PID).map((x) => x.sig), ['SIGTERM'])
 })
 
+test('/close ends the phone turn: a dying session raises no prompt on the phone', async () => {
+  const h = await groupWithSession()
+  await h.chat.inbound(textFrom('work on it', { chat: topicChat(100) }))
+  const s = h.router.registry.list()[0]
+  assert.equal(s.phoneTurn, true)
+  await h.chat.inbound(textFrom('/close', { chat: topicChat(100) }))
+  assert.equal(s.phoneTurn, false)
+  assert.equal(s.phoneQueued, false)
+})
+
 test('a bare /close in General closes nothing and lists the live sessions', async () => {
   const h = await groupWithSession()
   await h.chat.inbound(textFrom('/close', { chat: GENERAL_CHAT }))
