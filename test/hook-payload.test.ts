@@ -139,3 +139,24 @@ test('PermResolved: a verdict other than allowed or denied sends nothing', async
   assert.deepEqual(await runHook('PermResolved', { tool_name: 'Bash', tool_input: { command: 'ls' }, verdict: 'maybe' }), [])
   assert.deepEqual(await runHook('PermResolved', { tool_name: 'Bash', tool_input: { command: 'ls' } }), [])
 })
+
+// UserPromptSubmit: the prompt text is never sent, only whether it is a channel delivery (from_channel).
+test('UserPromptSubmit: from_channel is true for a channel delivery and false for a desk prompt; the prompt is not sent', async () => {
+  const channel = await runHook('UserPromptSubmit', {
+    session_id: 's1',
+    prompt: '<channel source="stolik" chat_id="1">hello</channel>',
+  })
+  assert.equal(channel.length, 1)
+  assert.equal(channel[0].event, 'UserPromptSubmit')
+  assert.equal(channel[0].payload.from_channel, true)
+  assert.equal('prompt' in channel[0].payload, false)
+  const desk = await runHook('UserPromptSubmit', { session_id: 's1', prompt: 'fix the build' })
+  assert.equal(desk[0].payload.from_channel, false)
+  assert.equal('prompt' in desk[0].payload, false)
+})
+
+test('UserPromptSubmit: a missing prompt gives a missing from_channel, not false', async () => {
+  const msgs = await runHook('UserPromptSubmit', { session_id: 's1' })
+  assert.equal(msgs.length, 1)
+  assert.equal('from_channel' in msgs[0].payload, false)
+})

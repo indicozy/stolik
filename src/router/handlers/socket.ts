@@ -288,6 +288,8 @@ export async function onHook(router: Router, conn: SocketConn, msg: HookMsg): Pr
     switch (msg.event) {
       case 'UserPromptSubmit':
         markPrompt(s, now)
+        // A prompt typed at the desk ends the phone turn. A channel delivery (from_channel) or an unknown prompt does not.
+        if (p.from_channel === false) s.phoneTurn = false
         return
       case 'Stop':
         await onTurnEnded(router, s, {
@@ -308,13 +310,19 @@ export async function onHook(router: Router, conn: SocketConn, msg: HookMsg): Pr
         return
       case 'Notification': {
         const type = str(p.notification_type)
-        const away = await router.platform.isAway()
+        // A phone turn counts as away: the owner's phone message is waiting, whatever the presence at the desk.
+        const away = (await router.platform.isAway()) || hasPhoneTurn(s)
         const text = notificationText(s, { notification_type: type, message: str(p.message) ?? null }, away, now)
         markNotification(s, type, now)
         if (text) await sendForSession(router, s, text, 'response', [], 'hook')
-        // A session that is idle at its prompt has finished its turn (see Stop above).
+        // A session that is idle at its prompt has finished its turn (see Stop above). An open ask of the session keeps
+        // its phone turn: the ask is still waiting for an answer.
         if (type === 'idle_prompt') {
-          s.pendingTg = null
+          if (![...router.asks.values()].some((a) => a.session.key === s.key)) {
+            s.pendingTg = null
+            s.phoneTurn = false
+            s.phoneQueued = false
+          }
           advance(router, s, 'idle')
         }
         return
@@ -353,8 +361,13 @@ export async function onTurnEnded(
     }
   }
   markStop(s, forwarded, now)
-  // The turn is over: the end-of-turn text above was the answer, so later output is no longer a reply to it.
-  if (!p.keepPending) s.pendingTg = null
+  // The turn is over: the end-of-turn text above was the answer, so later output is no longer a reply to it. A phone
+  // message queued during the turn (phoneQueued) is still waiting for its own turn: its pendingTg stays, and so does the
+  // phone turn; the next Stop clears them.
+  const queued = s.phoneQueued && s.pendingTg !== null && !s.pendingTg.replied
+  s.phoneTurn = s.phoneQueued
+  s.phoneQueued = false
+  if (!p.keepPending && !queued) s.pendingTg = null
   advance(router, s, 'stop')
 }
 

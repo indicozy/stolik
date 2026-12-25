@@ -82,6 +82,13 @@ function postToolUseFields(payload: any): { tool_name?: string; tool_use_id?: st
   return out
 }
 
+// The field a UserPromptSubmit event carries: whether the prompt is a channel delivery (its text is never sent). Missing when
+// the payload has no prompt text (a prompt over MAX_STDIN arrives as no payload at all).
+function promptFields(payload: any): { from_channel?: boolean } {
+  if (typeof payload.prompt !== 'string') return {}
+  return { from_channel: payload.prompt.includes('<channel source="stolik"') }
+}
+
 // The fields a PermResolved event carries: the tool, the key of its input (as postToolUseFields), and the verdict. Null
 // when the verdict is not 'allowed' or 'denied', or the tool or its input is missing: nothing is sent then.
 export function permResolvedFields(payload: any): PermResolvedPayload | null {
@@ -146,6 +153,7 @@ async function main(): Promise<void> {
       message: str(payload.message, 2000),
       title: str(payload.title, 500),
       ...(event === 'PostToolUse' ? postToolUseFields(payload) : {}),
+      ...(event === 'UserPromptSubmit' ? promptFields(payload) : {}),
     },
   }
   await oneShot(msg, SEND_TIMEOUT_MS)

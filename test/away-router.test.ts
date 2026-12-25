@@ -12,6 +12,7 @@ import { ASK_TTL_MS } from '../src/router/ask.ts'
 import { RECENT_PERM_TTL_MS } from '../src/router/approvals.ts'
 import { callKey } from '../src/brain/posttool.ts'
 import { tgMsg } from '../src/adapters/chat/tg-ids.ts'
+import type { Inbound } from '../src/brain/chat-types.ts'
 
 const PROJ = `${HOME}/proj`
 const ASK = {
@@ -167,11 +168,9 @@ test('a permission prompt is not forwarded while the idle state is unknown (rele
 
 // ---------- a prompt raised by a phone message (the session has a phone turn) ----------
 
-// The session of pid 4242 has a phone turn: its last phone message is still waiting for the session's answer (pendingTg).
-function givePhoneTurn(router: { registry: { list(): Array<{ pid: number | null; pendingTg: unknown }> } }) {
-  const s = router.registry.list().find((x) => x.pid === 4242)
-  assert.ok(s, 'the session is registered')
-  s.pendingTg = { messageId: tgMsg(7), thread: null, replied: false }
+// The session of pid 4242 has a phone turn: a message from the phone was delivered to it and its turn has not ended.
+async function givePhoneTurn(chat: { inbound(m: Inbound): Promise<void> }) {
+  await chat.inbound(textFrom('from the phone', { messageId: tgMsg(7) }))
 }
 
 // A phone-raised ask is kept at the desk for 10 minutes from its creation, then released as any ask is.
@@ -179,7 +178,7 @@ const PHONE_HOLD_MS = 10 * 60 * 1000
 
 test('an AskUserQuestion of a session with a phone turn is forwarded at the desk (active) and marked phone-raised', async () => {
   const { router, chat, platform, agent, conn } = await started()
-  givePhoneTurn(router)
+  await givePhoneTurn(chat)
   platform.stateOverride = 'active'
   agent.receive(conn, ASK)
   await flush()
@@ -189,8 +188,8 @@ test('an AskUserQuestion of a session with a phone turn is forwarded at the desk
 })
 
 test('an AskUserQuestion of a session with a phone turn is forwarded while the idle state is unknown', async () => {
-  const { router, platform, agent, conn } = await started()
-  givePhoneTurn(router)
+  const { router, chat, platform, agent, conn } = await started()
+  await givePhoneTurn(chat)
   platform.stateOverride = 'unknown'
   agent.receive(conn, ASK)
   await flush()
@@ -199,18 +198,19 @@ test('an AskUserQuestion of a session with a phone turn is forwarded while the i
 
 test('a phone turn does not forward an ask while the router is locked', async () => {
   const { router, chat, platform, agent, conn } = await started()
-  givePhoneTurn(router)
+  await givePhoneTurn(chat)
+  const sentBefore = chat.sent.length
   router.locked = true
   platform.stateOverride = 'active'
   agent.receive(conn, ASK)
   await flush()
   assert.equal(router.asks.size, 0)
-  assert.equal(chat.sent.length, 0)
+  assert.equal(chat.sent.length, sentBefore, 'no question is sent')
 })
 
 test('a phone-raised ask stays at the desk until 10 minutes after its creation, then is released', async () => {
-  const { router, platform, agent, conn, clock } = await started()
-  givePhoneTurn(router)
+  const { router, chat, platform, agent, conn, clock } = await started()
+  await givePhoneTurn(chat)
   platform.stateOverride = 'active'
   agent.receive(conn, ASK)
   await flush()
@@ -238,11 +238,117 @@ test('an ask with no phone turn is still released at the desk on the next sweep,
 
 test('a permission prompt of a session with a phone turn is relayed at the desk (active)', async () => {
   const { router, chat, platform, agent, conn } = await started()
-  givePhoneTurn(router)
+  await givePhoneTurn(chat)
   platform.stateOverride = 'active'
   agent.receive(conn, { t: 'permission_request', request_id: 'abcde', tool_name: 'Bash', description: 'run', input_preview: 'ls' })
   await flush()
   assert.equal(chat.sent.filter((s) => s.opts?.perm).length, 1)
+})
+
+// The phone turn ends with the owner's prompt at the desk: the UserPromptSubmit hook says whether the prompt came from a channel.
+const deskPrompt = (agent: { receive(conn: unknown, msg: unknown): void }, conn: unknown, fromChannel: boolean | undefined) =>
+  agent.receive(conn, { t: 'hook', event: 'UserPromptSubmit', claudePid: 4242, cwd: PROJ, payload: fromChannel === undefined ? {} : { from_channel: fromChannel } })
+
+test('Esc then a desk prompt ends the phone turn: an ask at the desk (active) is released to the terminal', async () => {
+  const { router, chat, platform, agent, conn } = await started()
+  await givePhoneTurn(chat)
+  // Esc at the desk sends no Stop; the owner types a prompt at the terminal.
+  deskPrompt(agent, new FakeConn(), false)
+  await flush()
+  platform.stateOverride = 'active'
+  agent.receive(conn, ASK)
+  await flush()
+  assert.equal(router.asks.size, 0, 'released to the terminal')
+  assert.equal(chat.sent.some((s) => s.text.includes('Which db?')), false, 'the question is not sent to Telegram')
+})
+
+test('a UserPromptSubmit without from_channel (or a channel prompt) leaves the phone turn in place', async () => {
+  const { router, chat, platform, agent, conn } = await started()
+  await givePhoneTurn(chat)
+  deskPrompt(agent, new FakeConn(), undefined)
+  deskPrompt(agent, new FakeConn(), true)
+  await flush()
+  platform.stateOverride = 'active'
+  agent.receive(conn, ASK)
+  await flush()
+  assert.equal(router.asks.size, 1, 'still a phone turn: forwarded')
+})
+
+test('two phone messages mid-turn, then a Stop: the phone turn survives it, and an ask at the desk (active) is forwarded', async () => {
+  const { router, chat, platform, agent, conn } = await started()
+  // A turn that the terminal started is running when the phone messages arrive.
+  deskPrompt(agent, new FakeConn(), true)
+  await flush()
+  await chat.inbound(textFrom('first', { messageId: tgMsg(7) }))
+  await chat.inbound(textFrom('second', { messageId: tgMsg(8) }))
+  agent.receive(new FakeConn(), { t: 'hook', event: 'Stop', claudePid: 4242, cwd: PROJ, payload: { last_assistant_message: 'Done with the first.' } })
+  await flush()
+  platform.stateOverride = 'active'
+  agent.receive(conn, ASK)
+  await flush()
+  assert.equal(router.asks.size, 1, 'forwarded: the second phone message is still waiting')
+  assert.equal([...router.asks.values()][0].phoneRaised, true)
+})
+
+test('a Stop with no phone message queued ends the phone turn: an ask at the desk is released', async () => {
+  const { router, chat, platform, agent, conn } = await started()
+  // The message arrives while idle, so it is not queued: the Stop of the next turn answers it and ends the phone turn.
+  await givePhoneTurn(chat)
+  agent.receive(new FakeConn(), { t: 'hook', event: 'Stop', claudePid: 4242, cwd: PROJ, payload: { last_assistant_message: 'Done.' } })
+  await flush()
+  platform.stateOverride = 'active'
+  agent.receive(conn, ASK)
+  await flush()
+  assert.equal(router.asks.size, 0, 'the one message was answered by the Stop: no phone turn left')
+})
+
+test('idle_prompt during an open phone-raised ask: the phone turn stays', async () => {
+  const { router, chat, platform, agent, conn } = await started()
+  await givePhoneTurn(chat)
+  platform.stateOverride = 'active'
+  agent.receive(conn, ASK)
+  await flush()
+  assert.equal(router.asks.size, 1)
+  agent.receive(new FakeConn(), { t: 'hook', event: 'Notification', claudePid: 4242, cwd: PROJ, payload: { notification_type: 'idle_prompt' } })
+  await flush()
+  agent.receive(conn, { ...ASK, tool_input: { questions: [{ question: 'Again?', header: '', multiSelect: false, options: [{ label: 'Yes' }] }] } })
+  await flush()
+  assert.equal(router.asks.size, 2, 'the second question is still a phone turn: forwarded')
+})
+
+test('idle_prompt with no open ask ends the phone turn', async () => {
+  const { router, chat, platform, agent, conn } = await started()
+  await givePhoneTurn(chat)
+  agent.receive(new FakeConn(), { t: 'hook', event: 'Notification', claudePid: 4242, cwd: PROJ, payload: { notification_type: 'idle_prompt' } })
+  await flush()
+  platform.stateOverride = 'active'
+  agent.receive(conn, ASK)
+  await flush()
+  assert.equal(router.asks.size, 0, 'no phone turn: released to the terminal')
+})
+
+test('a phone-raised ask released after 10 minutes says it moved to the PC, not the back-at-the-desk text', async () => {
+  const { router, chat, platform, agent, conn, clock } = await started()
+  await givePhoneTurn(chat)
+  platform.stateOverride = 'active'
+  agent.receive(conn, ASK)
+  await flush()
+  clock.advance(PHONE_HOLD_MS + 1_000)
+  sweep(router)
+  await flush()
+  assert.equal(router.asks.size, 0)
+  const said = [...chat.sent.map((s) => s.text), ...chat.edits.map((e) => e.text)]
+  assert.ok(said.some((t) => t.includes('⏱ no answer for 10 min, moved to the PC')), 'the 10-minute text is sent')
+  assert.equal(said.some((t) => t.includes('back at the desk')), false, 'not the back-at-the-desk text')
+})
+
+test('a Notification while a phone turn is open is treated as away: a waiting notice is sent at the desk', async () => {
+  const { chat, platform, agent } = await started()
+  await givePhoneTurn(chat)
+  platform.stateOverride = 'active'
+  agent.receive(new FakeConn(), { t: 'hook', event: 'Notification', claudePid: 4242, cwd: PROJ, payload: { notification_type: 'elicitation_dialog', message: 'Pick one' } })
+  await flush()
+  assert.ok(chat.sent.some((s) => s.text.includes('is waiting for you: Pick one')), 'the notice goes out')
 })
 
 // ---------- raced plugin dialogs (the mod spawns the hook with --race) ----------

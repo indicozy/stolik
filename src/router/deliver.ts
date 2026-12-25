@@ -314,6 +314,9 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
   rememberDelivery(router, m.messageId, s)
   // The newest delivered message is the one the session's answers address (see pendingTg in brain/sessions.ts).
   s.pendingTg = { messageId: m.messageId, thread: m.chat.kind === 'home' ? m.chat.thread : null, replied: false }
+  s.phoneTurn = true
+  // A message delivered mid-turn waits for the running turn's Stop, which must not end its phone turn (see onTurnEnded).
+  s.phoneQueued = busy
   traceInbound(router, m.messageId, {
     target: { type: 'session', name: s.name },
     topic_id: sendTarget(router, 'answer', s).thread ?? null,
