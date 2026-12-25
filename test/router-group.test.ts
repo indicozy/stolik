@@ -849,3 +849,38 @@ test('/close in a topic while the session its /new started is still starting say
   assert.ok(h.chat.sent.some((m) => m.text === "proj is still starting; try again in a moment."), 'says it is still starting')
   assert.deepEqual(h.platform.signals.filter((x) => x.pid === 4242), [], 'the old session is not closed')
 })
+
+test('a second bare /new while the first still starts keeps the entry on the same queue', async () => {
+  const h = await groupWithSession()
+  h.agent.trusted.add(PROJ)
+  const old = sessionOf(h.router, 4242)
+  wrote(h.router, old, 50)
+  await h.chat.inbound(textFrom('/new', { messageId: tgMsg(60), chat: topicChat(100) }))
+  const first = h.router.topicNext.get(tgThread(100))?.q
+  assert.ok(first, 'the first /new sets the entry')
+  await h.chat.inbound(textFrom('/new', { messageId: tgMsg(70), chat: topicChat(100) }))
+  assert.equal(h.router.topicNext.get(tgThread(100))?.q, first, 'the entry still points at the queue the first /new made')
+  await h.chat.inbound(textFrom('next step', { messageId: tgMsg(80), chat: topicChat(100) }))
+  await flush()
+  assert.deepEqual(h.agent.sent, [], 'the old session gets nothing')
+})
+
+test('a /new refused after the new session registered keeps the entry: a plain message then reaches the new session', async () => {
+  const h = await groupWithSession()
+  h.agent.trusted.add(PROJ)
+  const old = sessionOf(h.router, 4242)
+  wrote(h.router, old, 50)
+  await h.chat.inbound(textFrom('/new', { messageId: tgMsg(60), chat: topicChat(100) }))
+  h.agent.receive(new FakeConn(), { t: 'register', claudePid: 5151, cwd: PROJ, spawnToken: h.agent.spawnTokens[0] })
+  await flush()
+  h.clock.advance(1000)
+  await flush()
+  const fresh = sessionOf(h.router, 5151)
+  h.agent.trusted.delete(PROJ)
+  await h.chat.inbound(textFrom('/new', { messageId: tgMsg(70), chat: topicChat(100) }))
+  assert.ok(h.router.topicNext.has(tgThread(100)), 'the refused /new keeps the entry')
+  h.agent.sent.length = 0
+  await h.chat.inbound(textFrom('plain', { messageId: tgMsg(80), chat: topicChat(100) }))
+  await flush()
+  assert.deepEqual(h.agent.sent.map((x) => x.key), [fresh.key], 'the plain message reaches the new session')
+})

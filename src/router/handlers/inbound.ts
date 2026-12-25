@@ -310,7 +310,6 @@ async function startInTopic(router: Router, m: Inbound, threadId: ThreadId, text
     body = mention[2] ?? ''
     start = { profile: profile.name }
   }
-  router.topicNext.delete(threadId)
   const queued: { q?: SpawnQueue } = {}
   const onQueued = (q: SpawnQueue) => { queued.q = q; router.topicNext.set(threadId, { real: q.real, q }) }
   const tmuxName = await spawnInTopic(router, rec.cwd, m, body, undefined, { onQueued }, start)
