@@ -11,7 +11,7 @@ import { releaseSessionBackend } from '../spawn.ts'
 import { notifyCrash } from './resume.ts'
 import { expireRoute } from './route.ts'
 import { errMsg } from '../log.ts'
-import { ASK_BACK_TEXT, lastMessageId, type PendingPerm, type PendingAsk } from '../shared.ts'
+import { ASK_BACK_TEXT, PHONE_ASK_HOLD_MS, lastMessageId, type PendingPerm, type PendingAsk } from '../shared.ts'
 import { PERMISSION_TTL_MS, permissionExpired, bootAnnouncementText, BOOT_ANNOUNCE_RETRY_MS, shouldAnnounceBoot, APPROVAL_EXPIRED_TEXT, approvalReminderDue, approvalReminderText } from '../state.ts'
 import { logOutgoing } from '../send.ts'
 import { logSessionOut, rememberRecentPerm, syncPendingMarker } from '../approvals.ts'
@@ -157,7 +157,8 @@ export function sweep(router: Router): void {
   if (router.asks.size > 0) void sweepAsks(router, now)
 }
 
-// Expired asks are released. Pending asks are released once the user is back at the desk; while still away,
+// Expired asks are released. Pending asks are released once the user is back at the desk (a phone-raised one after
+// PHONE_ASK_HOLD_MS, see below); while still away,
 // they get their reminder.
 export async function sweepAsks(router: Router, now: number): Promise<void> {
   for (const a of [...router.asks.values()]) {
@@ -169,7 +170,11 @@ export async function sweepAsks(router: Router, now: number): Promise<void> {
     for (const a of [...router.asks.values()]) if (approvalReminderDue(a, now, ASK_TTL_MS)) remindAsk(router, a, now)
     return
   }
-  for (const a of [...router.asks.values()]) releaseAsk(router, a, ASK_BACK_TEXT, 'released')
+  // At the desk a phone-raised ask stays for PHONE_ASK_HOLD_MS from its creation (its prompt came from the phone); the others go.
+  for (const a of [...router.asks.values()]) {
+    if (a.phoneRaised && now - a.createdAt <= PHONE_ASK_HOLD_MS) continue
+    releaseAsk(router, a, ASK_BACK_TEXT, 'released')
+  }
 }
 
 // Reads the idle source once per sweep, so its hold and alert state stay current, and posts the one-shot alert

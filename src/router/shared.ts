@@ -18,6 +18,8 @@ export const TYPING_REFRESH_MS = 4_000
 export const LOCK_TEXT = '🔒 locked — unlock at the desk with `stolik-ctl unlock`'
 export const ASK_BACK_TEXT = '🖥 back at the desk — answer in the terminal'
 export const ASK_CANCELLED_TEXT = '✖ cancelled'
+// A phone-raised ask (see PendingAsk.phoneRaised) stays at the desk this long from its creation, then is released.
+export const PHONE_ASK_HOLD_MS = 10 * MINUTE
 // The idle close warning comes this long before the close (idle close: the session is closed at idleCloseMinutes).
 export const IDLE_WARN_MS = 5 * MINUTE
 
@@ -62,6 +64,13 @@ export type PendingAsk = {
   selected: Set<number>
   answers: Record<string, string>
   reminded: boolean
+  // Raised by a session that has a phone turn (hasPhoneTurn): forwarded at the desk too, and kept there PHONE_ASK_HOLD_MS.
+  phoneRaised: boolean
+}
+
+// A session has a phone turn when its last message from the phone is still waiting for the session's answer (pendingTg).
+export function hasPhoneTurn(s: { pendingTg: unknown } | undefined): boolean {
+  return s !== undefined && s.pendingTg !== null
 }
 
 // A permission message whose prompt ended without a verdict from the terminal the router saw: a released or dropped Permission

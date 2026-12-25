@@ -11,6 +11,7 @@ import { PERM_DENY_MESSAGE, denyFeedbackMessage } from '../src/router/ask.ts'
 import { ASK_TTL_MS } from '../src/router/ask.ts'
 import { RECENT_PERM_TTL_MS } from '../src/router/approvals.ts'
 import { callKey } from '../src/brain/posttool.ts'
+import { tgMsg } from '../src/adapters/chat/tg-ids.ts'
 
 const PROJ = `${HOME}/proj`
 const ASK = {
@@ -162,6 +163,86 @@ test('a permission prompt is not forwarded while the idle state is unknown (rele
   assert.equal(chat.sent.filter((s) => s.text.includes('wants to run')).length, 0)
   assert.equal(agent.askDecisions.length, 1)
   assert.equal(agent.askDecisions[0].decision, null)
+})
+
+// ---------- a prompt raised by a phone message (the session has a phone turn) ----------
+
+// The session of pid 4242 has a phone turn: its last phone message is still waiting for the session's answer (pendingTg).
+function givePhoneTurn(router: { registry: { list(): Array<{ pid: number | null; pendingTg: unknown }> } }) {
+  const s = router.registry.list().find((x) => x.pid === 4242)
+  assert.ok(s, 'the session is registered')
+  s.pendingTg = { messageId: tgMsg(7), thread: null, replied: false }
+}
+
+// A phone-raised ask is kept at the desk for 10 minutes from its creation, then released as any ask is.
+const PHONE_HOLD_MS = 10 * 60 * 1000
+
+test('an AskUserQuestion of a session with a phone turn is forwarded at the desk (active) and marked phone-raised', async () => {
+  const { router, chat, platform, agent, conn } = await started()
+  givePhoneTurn(router)
+  platform.stateOverride = 'active'
+  agent.receive(conn, ASK)
+  await flush()
+  assert.equal(router.asks.size, 1)
+  assert.equal([...router.asks.values()][0].phoneRaised, true)
+  assert.ok(chat.sent.length > 0, 'the question is sent to Telegram')
+})
+
+test('an AskUserQuestion of a session with a phone turn is forwarded while the idle state is unknown', async () => {
+  const { router, platform, agent, conn } = await started()
+  givePhoneTurn(router)
+  platform.stateOverride = 'unknown'
+  agent.receive(conn, ASK)
+  await flush()
+  assert.equal(router.asks.size, 1)
+})
+
+test('a phone turn does not forward an ask while the router is locked', async () => {
+  const { router, chat, platform, agent, conn } = await started()
+  givePhoneTurn(router)
+  router.locked = true
+  platform.stateOverride = 'active'
+  agent.receive(conn, ASK)
+  await flush()
+  assert.equal(router.asks.size, 0)
+  assert.equal(chat.sent.length, 0)
+})
+
+test('a phone-raised ask stays at the desk until 10 minutes after its creation, then is released', async () => {
+  const { router, platform, agent, conn, clock } = await started()
+  givePhoneTurn(router)
+  platform.stateOverride = 'active'
+  agent.receive(conn, ASK)
+  await flush()
+  clock.advance(PHONE_HOLD_MS - 60_000)
+  sweep(router)
+  await flush()
+  assert.equal(router.asks.size, 1, 'kept before 10 minutes')
+  clock.advance(60_000 + 1_000)
+  sweep(router)
+  await flush()
+  assert.equal(router.asks.size, 0, 'released after 10 minutes')
+})
+
+test('an ask with no phone turn is still released at the desk on the next sweep, as before', async () => {
+  const { router, platform, agent, conn } = await started()
+  platform.stateOverride = 'idle'
+  agent.receive(conn, ASK)
+  await flush()
+  assert.equal(router.asks.size, 1)
+  platform.stateOverride = 'active'
+  sweep(router)
+  await flush()
+  assert.equal(router.asks.size, 0)
+})
+
+test('a permission prompt of a session with a phone turn is relayed at the desk (active)', async () => {
+  const { router, chat, platform, agent, conn } = await started()
+  givePhoneTurn(router)
+  platform.stateOverride = 'active'
+  agent.receive(conn, { t: 'permission_request', request_id: 'abcde', tool_name: 'Bash', description: 'run', input_preview: 'ls' })
+  await flush()
+  assert.equal(chat.sent.filter((s) => s.opts?.perm).length, 1)
 })
 
 // ---------- raced plugin dialogs (the mod spawns the hook with --race) ----------

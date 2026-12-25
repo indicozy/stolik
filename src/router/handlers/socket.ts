@@ -10,7 +10,7 @@ import { wireNum } from '../deliver.ts'
 import { parseLevel, LEVEL_ERROR } from '../../brain/notify-level.ts'
 import { ANSWERED_AT_DESK_TEXT, answeredAtDesk, callKey, previewMatches, type CallKey } from '../../brain/posttool.ts'
 import { syncPendingMarker, logSessionOut, pruneRecentPerms } from '../approvals.ts'
-import { PENDING_CAP, str, type PendingPerm } from '../shared.ts'
+import { PENDING_CAP, hasPhoneTurn, str, type PendingPerm } from '../shared.ts'
 import { claimSpawn, flushSpawn } from '../spawn.ts'
 import { procRef, type SessionKey } from '../../brain/sessions.ts'
 import { onE2e } from './e2e.ts'
@@ -229,7 +229,8 @@ export async function onPermissionRequest(router: Router, conn: SocketConn, msg:
   }
   try {
     const state = await router.platform.awayState()
-    if (state === 'active') return // at the desk: the terminal prompt handles it
+    // At the desk the terminal prompt handles it, unless a phone message raised this prompt (the session has a phone turn).
+    if (state === 'active' && !hasPhoneTurn(s)) return
     const redacted = permissionRedacted(details, router.secrets)
     // Unknown idle time still relays the prompt (it is answerable at either place), marked as such.
     const text = permissionPromptText(s.name, details, router.secrets, redacted) + (state === 'unknown' ? `\n\n${UNKNOWN_AWAY_NOTE}` : '')

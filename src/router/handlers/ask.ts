@@ -9,7 +9,7 @@ import { errMsg } from '../log.ts'
 import { recordMsg } from '../send.ts'
 import { inTopic, sendTarget } from '../topics.ts'
 import { logSessionOut, rememberRecentPerm } from '../approvals.ts'
-import { PENDING_CAP, ASK_CANCELLED_TEXT, newRouteId, lastMessageId, str, type PendingAsk, type Answer } from '../shared.ts'
+import { PENDING_CAP, ASK_CANCELLED_TEXT, hasPhoneTurn, newRouteId, lastMessageId, str, type PendingAsk, type Answer } from '../shared.ts'
 import { redact } from '../../brain/common.ts'
 import { callKey } from '../../brain/posttool.ts'
 import { APPROVAL_EXPIRED_TEXT, textLimit } from '../state.ts'
@@ -37,6 +37,8 @@ export async function onAsk(router: Router, conn: SocketConn, msg: AskMsg): Prom
   if (!input) return release('unreadable input')
   if (router.locked) return release('router locked')
   if (!router.agent.isInteractive(pid)) return release('not an interactive session')
+  // Set for a non-race ask of a session with a phone turn (below): the ask is kept at the desk for PHONE_ASK_HOLD_MS.
+  let phoneRaised = false
   if (msg.race === true) {
     const delay = router.askDelay[await router.platform.resourceMode()]
     if (delay > 0) await new Promise<void>((resolve) => { router.clock.setTimer(() => resolve(), delay * 1000) })
@@ -45,9 +47,11 @@ export async function onAsk(router: Router, conn: SocketConn, msg: AskMsg): Prom
       return
     }
   } else {
-    // Only a known away answers the question here. Unknown idle time (the source is down) releases it to the terminal.
+    // Only a known away answers the question here, or a session with a phone turn (its prompt follows a phone message).
+    // Unknown idle time (the source is down) releases it to the terminal.
     const state = await router.platform.awayState()
-    if (state !== 'idle' || router.locked) return release(`not away (${state})`)
+    phoneRaised = hasPhoneTurn(pid === null ? undefined : router.registry.list().find((x) => x.pid === pid))
+    if ((state !== 'idle' && !phoneRaised) || router.locked) return release(`not away (${state})`)
     if (conn.destroyed) return
   }
   const now = router.clock.now()
@@ -61,7 +65,7 @@ export async function onAsk(router: Router, conn: SocketConn, msg: AskMsg): Prom
   }
   const a: PendingAsk = {
     id: newRouteId(), ...(raceId !== undefined ? { raceId } : {}), input, toolInput: msg.tool_input, session, conn, createdAt: now,
-    messageIds: [], text: '', qIdx: 0, selected: new Set(), answers: {}, reminded: false,
+    messageIds: [], text: '', qIdx: 0, selected: new Set(), answers: {}, reminded: false, phoneRaised,
   }
   router.asks.set(a.id, a)
   router.audit.event({ event: 'ask', tool: askToolName(input), session: session.name })
