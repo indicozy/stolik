@@ -604,17 +604,27 @@ test('a recorded message of the old session does not drop the entry of the new o
   assert.deepEqual(h.agent.sent.map((x) => x.key), [fresh.key])
 })
 
-test('a photo without caption after a /new with text joins the new start\'s queue, not the old session', async () => {
+test('a photo without caption after a /new with text reaches the new session with its image', async () => {
   const h = await groupWithSession()
   h.agent.trusted.add(PROJ)
   const old = sessionOf(h.router, 4242)
   wrote(h.router, old, 50)
+  Object.assign(h.chat, { download: async () => {} })
   await h.chat.inbound(textFrom('/new hi', { messageId: tgMsg(60), chat: topicChat(100) }))
   assert.ok(h.router.topicNext.has(tgThread(100)), 'the entry is set by /new with text too')
   await h.chat.inbound({ ...textFrom('', { messageId: tgMsg(70), chat: topicChat(100) }), kind: 'photo', fileRef: 'ph1' })
   await flush()
   assert.deepEqual(h.agent.sent, [], 'the old session gets nothing')
   assert.deepEqual(h.router.spawns.get(PROJ)?.items.map((i) => i.content), ['hi', ''])
+
+  h.agent.receive(new FakeConn(), { t: 'register', claudePid: 5151, cwd: PROJ, spawnToken: h.agent.spawnTokens[0] })
+  await flush()
+  h.clock.advance(1000)
+  await flush()
+  const fresh = sessionOf(h.router, 5151)
+  assert.deepEqual(h.agent.sent.map((x) => x.key), [fresh.key, fresh.key], 'the text and the photo are delivered to the new session')
+  assert.equal(h.agent.sent[0]?.content, 'hi')
+  assert.ok(typeof h.agent.sent[1]?.meta.image_path === 'string', 'the photo reaches the session with its image_path')
 })
 
 test('/new with text keeps the entry: a plain message while the new session starts joins its queue, then goes to it', async () => {

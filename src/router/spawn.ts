@@ -279,7 +279,7 @@ export async function flushSpawn(router: Router, s: Session, q: SpawnQueue): Pro
   s.backendKey = q.token
   if (q.tmuxName) router.tmuxBySession.set(s.key, q.tmuxName)
   for (const it of q.items) {
-    if (!hasDeliverableBody(it)) continue
+    if (it.m.kind === 'text' && !hasDeliverableBody(it)) continue
     if (it.prepared) await send(router, s, it.m, it.prepared)
     else await deliver(router, s, it.m, it.content)
   }
