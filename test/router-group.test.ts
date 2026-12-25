@@ -8,6 +8,7 @@ import { tgChat, tgMsg, tgThread, tgUser } from '../src/adapters/chat/tg-ids.ts'
 import type { Inbound } from '../src/brain/chat-types.ts'
 import { ChatError } from '../src/brain/chat-types.ts'
 import { SWEEP_MS } from '../src/router/shared.ts'
+import { recordMsg } from '../src/router/send.ts'
 
 const PROJ = `${HOME}/proj`
 const GROUP = -1001234567890
@@ -557,7 +558,8 @@ test('after a bare /new, a plain message while the new session is still starting
   assert.equal(h.agent.sent[0]?.content, 'next step')
 })
 
-test('after a bare /new and its registration, the next plain message goes to the new session, then normal routing resumes', async () => {
+// A bare /new in topic 100 of the old session's folder, the new session registered (pid 5151) and silent.
+async function registeredNewAfterBareNew() {
   const h = await groupWithSession()
   h.agent.trusted.add(PROJ)
   const old = sessionOf(h.router, 4242)
@@ -567,17 +569,75 @@ test('after a bare /new and its registration, the next plain message goes to the
   await flush()
   h.clock.advance(1000)
   await flush()
-  const fresh = sessionOf(h.router, 5151)
+  return { h, old, fresh: sessionOf(h.router, 5151) }
+}
 
+test('after a bare /new and its registration, plain messages go to the new session while it is silent, and the entry stays', async () => {
+  const { h, old, fresh } = await registeredNewAfterBareNew()
+  await h.chat.inbound(textFrom('first for new', { messageId: tgMsg(70), chat: topicChat(100) }))
+  await h.chat.inbound(textFrom('second for new', { messageId: tgMsg(71), chat: topicChat(100) }))
+  await flush()
+  assert.deepEqual(h.agent.sent.map((x) => x.key), [fresh.key, fresh.key], 'both go to the new session, not the old one')
+  assert.ok(h.router.topicNext.has(tgThread(100)), 'the entry stays until the new session writes in the topic')
+})
+
+test('once the new session has written in the topic, the entry is dropped and the last writer gets the next plain message', async () => {
+  const { h, old, fresh } = await registeredNewAfterBareNew()
   await h.chat.inbound(textFrom('first for new', { messageId: tgMsg(70), chat: topicChat(100) }))
   assert.deepEqual(h.agent.sent.map((x) => x.key), [fresh.key], 'the new session, not the old one')
-  assert.equal(h.router.topicNext.has(tgThread(100)), false, 'the entry is used up')
 
-  // The new session writes last; the old one writes after it. Normal routing: the last writer gets the next message.
-  wrote(h.router, fresh, 75)
+  // The new session writes (recorded in the topic); the old one writes after it. Normal routing: the old one gets the next message.
+  recordMsg(h.router, fresh, tgMsg(75), tgThread(100))
+  assert.equal(h.router.topicNext.has(tgThread(100)), false, 'the entry is dropped by the new session\'s first recorded message')
   wrote(h.router, old, 76)
   await h.chat.inbound(textFrom('second', { messageId: tgMsg(80), chat: topicChat(100) }))
+  await flush()
   assert.deepEqual(h.agent.sent.map((x) => x.key), [fresh.key, old.key])
+})
+
+test('a recorded message of the old session does not drop the entry of the new one', async () => {
+  const { h, old, fresh } = await registeredNewAfterBareNew()
+  recordMsg(h.router, old, tgMsg(65), tgThread(100))
+  assert.ok(h.router.topicNext.has(tgThread(100)), 'only the new session\'s own message ends the entry')
+  await h.chat.inbound(textFrom('still new', { messageId: tgMsg(70), chat: topicChat(100) }))
+  await flush()
+  assert.deepEqual(h.agent.sent.map((x) => x.key), [fresh.key])
+})
+
+test('a photo without caption after a /new with text joins the new start\'s queue, not the old session', async () => {
+  const h = await groupWithSession()
+  h.agent.trusted.add(PROJ)
+  const old = sessionOf(h.router, 4242)
+  wrote(h.router, old, 50)
+  await h.chat.inbound(textFrom('/new hi', { messageId: tgMsg(60), chat: topicChat(100) }))
+  assert.ok(h.router.topicNext.has(tgThread(100)), 'the entry is set by /new with text too')
+  await h.chat.inbound({ ...textFrom('', { messageId: tgMsg(70), chat: topicChat(100) }), kind: 'photo', fileRef: 'ph1' })
+  await flush()
+  assert.deepEqual(h.agent.sent, [], 'the old session gets nothing')
+  assert.deepEqual(h.router.spawns.get(PROJ)?.items.map((i) => i.content), ['hi', ''])
+})
+
+test('/new with text keeps the entry: a plain message while the new session starts joins its queue, then goes to it', async () => {
+  const h = await groupWithSession()
+  h.agent.trusted.add(PROJ)
+  const old = sessionOf(h.router, 4242)
+  wrote(h.router, old, 50)
+  await h.chat.inbound(textFrom('/new hi', { messageId: tgMsg(60), chat: topicChat(100) }))
+  await h.chat.inbound(textFrom('next', { messageId: tgMsg(70), chat: topicChat(100) }))
+  await flush()
+  assert.deepEqual(h.agent.sent, [], 'the old session gets nothing')
+  assert.deepEqual(h.router.spawns.get(PROJ)?.items.map((i) => i.content), ['hi', 'next'])
+
+  h.agent.receive(new FakeConn(), { t: 'register', claudePid: 5151, cwd: PROJ, spawnToken: h.agent.spawnTokens[0] })
+  await flush()
+  h.clock.advance(1000)
+  await flush()
+  const fresh = sessionOf(h.router, 5151)
+  assert.deepEqual(h.agent.sent.map((x) => x.key), [fresh.key, fresh.key], 'the queue is delivered to the new session')
+  await h.chat.inbound(textFrom('after connect', { messageId: tgMsg(75), chat: topicChat(100) }))
+  await flush()
+  assert.deepEqual(h.agent.sent.map((x) => x.key), [fresh.key, fresh.key, fresh.key], 'and so is a later plain message, until it writes')
+  assert.ok(h.router.topicNext.has(tgThread(100)))
 })
 
 test('a plain message while the new start is still inside startSession (before spawnFor returns) joins the new queue', async () => {
@@ -626,18 +686,6 @@ test('a swipe-reply to an old-session message after a bare /new still goes to th
   assert.deepEqual(h.agent.sent.map((x) => x.key), [old.key])
   assert.deepEqual(h.router.spawns.get(PROJ)?.items.map((i) => i.content), [''], 'the swipe-reply did not join the new start')
   assert.ok(h.router.topicNext.has(tgThread(100)), 'the entry is kept for the next plain message')
-})
-
-test('/new with text leaves no entry: the next plain message routes normally', async () => {
-  const h = await groupWithSession()
-  h.agent.trusted.add(PROJ)
-  const old = sessionOf(h.router, 4242)
-  wrote(h.router, old, 50)
-  await h.chat.inbound(textFrom('/new hi', { messageId: tgMsg(60), chat: topicChat(100) }))
-  assert.equal(h.router.topicNext.has(tgThread(100)), false)
-  await h.chat.inbound(textFrom('next', { messageId: tgMsg(70), chat: topicChat(100) }))
-  await flush()
-  assert.deepEqual(h.agent.sent.map((x) => x.key), [old.key], 'the session that wrote last gets it')
 })
 
 test('two sends into a gone folder topic make one new topic for the folder', async () => {

@@ -194,10 +194,13 @@ export function mentionedImages(router: Router, text: string, explicit: readonly
 }
 
 // Records a message a session sent, with the topic it went into (null: General). A topic reply finds its session by the
-// last message written in that topic (see topicSessionFor).
+// last message written in that topic (see topicSessionFor). The first message written in a topic by the instance a `/new`
+// started there ends that topic's entry (topicNext): the topic's plain messages then route as usual.
 export function recordMsg(router: Router, s: Session, messageId: MessageId, thread: ThreadId | null): void {
   const entry: MsgEntry = { key: s.key as SessionKey, name: s.name, cwd: s.cwd, ...(thread !== null ? { thread } : {}), ctx: contextStamp(s) }
   router.msgMap.record(messageId, entry)
+  const next = thread === null ? undefined : router.topicNext.get(thread)
+  if (thread !== null && next !== undefined && router.tmuxBySession.get(s.key as SessionKey) === next.q.tmuxName) router.topicNext.delete(thread)
   scheduleSave(router)
 }
 

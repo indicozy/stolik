@@ -263,9 +263,10 @@ export class Router {
   deskCheckAt = -Infinity
   // The tmux session of each router-started session (for /debug), by session key.
   readonly tmuxBySession = new Map<SessionKey, string>()
-  // The queue of the instance a bare `/new` started in a folder topic (by thread id), until a message reaches it. Without
-  // it the topic's next plain message would go to the session that wrote last there, which is the old one. The queue is
-  // set as soon as the start is queued (SpawnOptions.onQueued), so a message during the tmux start already finds it.
+  // The queue of the instance a `/new` started in a folder topic (by thread id). The topic's plain messages go to it until
+  // that instance writes in the topic (recordMsg), or it is gone. Without it they would go to the session that wrote last
+  // there, which is the old one. The queue is set as soon as the start is queued (SpawnOptions.onQueued), so a message
+  // during the tmux start already finds it.
   readonly topicNext = new Map<ThreadId, { real: string; q: SpawnQueue }>()
   readonly traces: TraceSink | null
   readonly logsTopic: LogsTopic | null

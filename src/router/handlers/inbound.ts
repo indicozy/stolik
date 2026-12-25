@@ -246,18 +246,19 @@ export const NO_LIVE_IN_FOLDER_TEXT = 'No live session in this folder. Send /new
 async function routeToTopic(router: Router, m: Inbound, threadId: ThreadId, prepared?: Prepared): Promise<void> {
   const rec = topicForThread(router, threadId)
   if (!rec || rec.cwd === null) return say(router, NO_FOLDER_TOPIC_TEXT, m.messageId, inboundTarget(router, m))
-  // After a bare `/new` (startInTopic), the topic's next plain message goes to the instance it started. A swipe-reply still
-  // picks its session. While that start is pending (its queue is still in router.spawns) the message joins the queue and is
-  // delivered on register; the entry is used up only by a message that reaches the live instance (or when it is gone).
+  // After a `/new` (startInTopic), the topic's plain messages go to the instance it started, until that instance writes in
+  // the topic (recordMsg drops the entry then). A swipe-reply still picks its session. While that start is pending (its queue
+  // is still in router.spawns) the message joins the queue and is delivered on register. The entry is dropped only when the
+  // instance is gone, and then the message routes as usual.
   const next = m.replyToId === null ? router.topicNext.get(threadId) : undefined
   if (next !== undefined) {
     if (router.spawns.get(next.real) === next.q) {
       await spawnFor(router, basename(next.real), next.real, m, m.text, prepared)
       return
     }
-    router.topicNext.delete(threadId)
     const s = router.registry.list().find((x) => router.tmuxBySession.get(x.key) === next.q.tmuxName)
     if (s) return deliver(router, s, m, m.text, prepared)
+    router.topicNext.delete(threadId)
   }
   const live = router.registry.list().filter((x) => x.cwd === rec.cwd)
   const s = topicSessionFor(router, rec, m, live)
@@ -282,10 +283,9 @@ async function routeToTopic(router: Router, m: Inbound, threadId: ThreadId, prep
 }
 
 // `/new [@profile] [text]` in a folder topic: a new session in that folder, with the default profile unless `@name` names
-// another one. The text after it is the session's first message;
-// with no text the session starts empty (spawnFor skips an empty first message), and the topic's next plain message goes
-// to it (topicNext). Every /new drops an earlier entry of the topic; a bare one sets the entry when its queue is made, and
-// drops it again if the start then fails.
+// another one. The text after it is the session's first message; with no text the session starts empty (spawnFor skips an
+// empty first message). Every /new drops an earlier entry of the topic, and sets the entry (topicNext) when its queue is
+// made: the topic's plain messages go to it until it writes there. The entry is dropped again if the start then fails.
 async function startInTopic(router: Router, m: Inbound, threadId: ThreadId, text: string): Promise<void> {
   const rec = topicForThread(router, threadId)
   if (!rec || rec.cwd === null) return say(router, NO_FOLDER_TOPIC_TEXT, m.messageId, inboundTarget(router, m))
@@ -304,7 +304,7 @@ async function startInTopic(router: Router, m: Inbound, threadId: ThreadId, text
   }
   router.topicNext.delete(threadId)
   const queued: { q?: SpawnQueue } = {}
-  const onQueued = body === '' ? (q: SpawnQueue) => { queued.q = q; router.topicNext.set(threadId, { real: q.real, q }) } : undefined
+  const onQueued = (q: SpawnQueue) => { queued.q = q; router.topicNext.set(threadId, { real: q.real, q }) }
   const tmuxName = await spawnInTopic(router, rec.cwd, m, body, undefined, { onQueued }, start)
   if (tmuxName === null && queued.q !== undefined && router.topicNext.get(threadId)?.q === queued.q) router.topicNext.delete(threadId)
 }
