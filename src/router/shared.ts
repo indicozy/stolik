@@ -7,6 +7,7 @@ import type { AgentKind, SocketConn, StartSpec } from '../ports.ts'
 import type { CallKey } from '../brain/posttool.ts'
 import type { AskInput } from './ask.ts'
 import type { PermissionDetails, Session } from './state.ts'
+import type { Router } from './core.ts'
 import { MINUTE } from '../brain/common.ts'
 import type { MessageId } from '../brain/chat-types.ts'
 
@@ -168,4 +169,9 @@ export function str(v: unknown): string | undefined {
 
 export function metaSafe(v: string): string {
   return v.replace(/[^A-Za-z0-9 _.@-]/g, '_').slice(0, 64)
+}
+
+// Drops the topic entries (Router.topicNext) that `drop` picks. An entry goes when its instance is gone or replaced.
+export function dropTopicNext(router: Router, drop: (next: { real: string; q: SpawnQueue }) => boolean): void {
+  for (const [threadId, next] of router.topicNext) if (drop(next)) router.topicNext.delete(threadId)
 }

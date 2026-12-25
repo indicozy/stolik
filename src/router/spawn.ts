@@ -17,7 +17,7 @@ import { errMsg } from './log.ts'
 import { warnOrLog } from '../brain/observe.ts'
 import { say, sayStatus } from './send.ts'
 import { inboundTarget } from './topics.ts'
-import { SPAWN_TIMEOUT_MS, type Prepared, type SpawnQueue } from './shared.ts'
+import { dropTopicNext, SPAWN_TIMEOUT_MS, type Prepared, type SpawnQueue } from './shared.ts'
 import { hasDeliverableBody, type Session } from './state.ts'
 import type { Router } from './core.ts'
 import type { AcquireResult } from './backends.ts'
@@ -150,6 +150,7 @@ export async function spawnFor(
   const spec: StartSpec = { project, dir: real, profile: startingProfile(router, profile), readOnly: start.readOnly === true || profile.readOnly, spawnToken: token }
   const q: SpawnQueue = { project, real, agent: profile.engine, tmuxName: '', items: [{ m, content, prepared }], timer: null, token, panePid: null, spec, profile: profile.name }
   router.spawns.set(real, q)
+  dropTopicNext(router, (n) => n.real === real)
   options.onQueued?.(q)
   if (profile.backend) {
     if (!(await admitBackend(router, profile.backend, q, m.messageId, inboundTarget(router, m)))) return null
@@ -333,6 +334,7 @@ export async function resumeEnded(router: Router, it: ResumeItem, to: SendTarget
   const spec: StartSpec = { project: folder, dir: real, profile, readOnly: profile.readOnly || (engine === 'pi' ? it.readOnly !== false : false), resumeId: it.id, spawnToken: token }
   const q: SpawnQueue = { project: folder, real, agent: engine, tmuxName: '', items: [], timer: null, resumeOf: it.id, token, panePid: null, spec, profile: profile.name }
   router.spawns.set(real, q)
+  dropTopicNext(router, (n) => n.real === real)
   if (profile.backend) {
     if (!(await admitBackend(router, profile.backend, q, undefined, to))) {
       router.resumingIds.delete(it.id)

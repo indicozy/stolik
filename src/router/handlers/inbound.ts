@@ -238,11 +238,20 @@ function profileAliases(router: Router): string[] {
 export const NO_FOLDER_TOPIC_TEXT = 'This topic has no folder. Start a session in General with "new <project>:".'
 export const NO_LIVE_IN_FOLDER_TEXT = 'No live session in this folder. Send /new to start one (/new <text> to start it with a message).'
 
+// How long a topic's `/new` instance keeps the topic's plain messages (topicNext) before the entry lapses.
+const TOPIC_NEXT_MS = 2 * 60 * 60 * 1000
+
 // The instance a `/new` started in the topic (topicNext), where the topic's plain messages go: 'starting' while its queue
 // is in router.spawns, else its live session. Null when the topic has no entry; an entry whose instance is gone is dropped.
-function topicNextTarget(router: Router, threadId: ThreadId): { kind: 'starting'; real: string } | { kind: 'session'; s: Session } | null {
+// A message older than the `/new` (`messageId`: a voice message is routed after its transcription) routes as if there were none.
+function topicNextTarget(router: Router, threadId: ThreadId, messageId: MessageId): { kind: 'starting'; real: string } | { kind: 'session'; s: Session } | null {
   const next = router.topicNext.get(threadId)
   if (next === undefined) return null
+  if (router.clock.now() - next.at > TOPIC_NEXT_MS) {
+    router.topicNext.delete(threadId)
+    return null
+  }
+  if (router.chat.compareMessages(messageId, next.after) < 0) return null
   if (router.spawns.get(next.real) === next.q) return { kind: 'starting', real: next.real }
   // The session is the one the queue's spawn token made, in the topic's folder, and not closing.
   const rec = topicForThread(router, threadId)
@@ -264,7 +273,7 @@ async function routeToTopic(router: Router, m: Inbound, threadId: ThreadId, prep
   // the topic (recordMsg drops the entry then). A swipe-reply still picks its session. While that start is pending (its queue
   // is still in router.spawns) the message joins the queue and is delivered on register. The entry is dropped only when the
   // instance is gone, and then the message routes as usual.
-  const next = m.replyToId === null ? topicNextTarget(router, threadId) : null
+  const next = m.replyToId === null ? topicNextTarget(router, threadId, m.messageId) : null
   if (next?.kind === 'starting') {
     await spawnFor(router, basename(next.real), next.real, m, m.text, prepared)
     return
@@ -313,7 +322,7 @@ async function startInTopic(router: Router, m: Inbound, threadId: ThreadId, text
     start = { profile: profile.name }
   }
   const queued: { q?: SpawnQueue } = {}
-  const onQueued = (q: SpawnQueue) => { queued.q = q; router.topicNext.set(threadId, { real: q.real, q }) }
+  const onQueued = (q: SpawnQueue) => { queued.q = q; router.topicNext.set(threadId, { real: q.real, q, at: router.clock.now(), after: m.messageId }) }
   const tmuxName = await spawnInTopic(router, rec.cwd, m, body, undefined, { onQueued }, start)
   if (tmuxName === null && queued.q !== undefined && router.topicNext.get(threadId)?.q === queued.q) router.topicNext.delete(threadId)
 }
@@ -410,7 +419,7 @@ async function closeInTopic(router: Router, m: Inbound, threadId: ThreadId, arg:
   const to = inboundTarget(router, m)
   const rec = topicForThread(router, threadId)
   // A bare /close (no reply) picks the session a `/new` started here, as the topic's plain messages do (topicNextTarget).
-  const next = arg === '' && m.replyToId === null ? topicNextTarget(router, threadId) : null
+  const next = arg === '' && m.replyToId === null ? topicNextTarget(router, threadId, m.messageId) : null
   if (next?.kind === 'starting') return say(router, `${basename(next.real)} is still starting; try again in a moment.`, m.messageId, to)
   if (next?.kind === 'session') return closeRequested(router, next.s, m)
   const live = rec?.cwd == null ? [] : router.registry.list().filter((s) => s.cwd === rec.cwd)

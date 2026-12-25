@@ -9,7 +9,7 @@ import { activityVerdict, idleVerdict, type IdleVerdict } from '../brain/idle.ts
 import { logSessionOut } from './approvals.ts'
 import { errMsg } from './log.ts'
 import type { Router } from './core.ts'
-import { IDLE_WARN_MS, type IdleWarning } from './shared.ts'
+import { dropTopicNext, IDLE_WARN_MS, type IdleWarning } from './shared.ts'
 import type { Session } from './state.ts'
 import { inTopic, sendTarget } from './topics.ts'
 import { advance } from './reactions.ts'
@@ -36,6 +36,7 @@ export async function closeSession(router: Router, s: Session, reason: 'idle' | 
   const tmux = router.tmuxBySession.get(s.key)
   if (tmux === undefined && s.pid === null) return false
   router.closing.add(s.key)
+  dropTopicNext(router, (n) => n.q.token === s.backendKey)
   clearWarning(router, s)
   // A closed session says so in its own notice; the "terminated before it finished answering" notice would repeat it.
   s.pendingTg = null
@@ -65,6 +66,7 @@ async function detachDesk(router: Router, s: Session): Promise<boolean> {
   const to = sendTarget(router, 'idle-close', s)
   const others = stillOpenHere(router, s)
   router.desk?.detach(s.key)
+  dropTopicNext(router, (n) => n.q.token === s.backendKey)
   router.registry.remove(s.key)
   await sayStatus(router, `[${s.name}] Detached (the opencode session itself is kept).${stillOpenLine(others)}`, undefined, to)
   return true
@@ -141,6 +143,7 @@ function releaseIdleDesk(router: Router, s: Session, now: number, idleMs: number
   try {
     if (s.inTurn && router.agentFor(s.key).isConnected(s.key)) return
     router.desk?.release(s.key)
+    dropTopicNext(router, (n) => n.q.token === s.backendKey)
     router.registry.remove(s.key)
     router.logger.log(`idle desk session released: ${s.name}; lastActive ${isoOrNever(s.lastActive)} by ${s.lastActiveBy}`)
   } catch (e) {

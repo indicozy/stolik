@@ -890,17 +890,18 @@ async function registeredNewForTopic(h: Awaited<ReturnType<typeof groupWithSessi
   h.agent.trusted.add(PROJ)
   wrote(h.router, sessionOf(h.router, 4242), 50)
   await h.chat.inbound(textFrom('/new', { messageId: tgMsg(60), chat: topicChat(100) }))
-  h.agent.receive(new FakeConn(), { t: 'register', claudePid: 5151, cwd: PROJ, spawnToken: h.agent.spawnTokens[0] })
+  const conn = new FakeConn()
+  h.agent.receive(conn, { t: 'register', claudePid: 5151, cwd: PROJ, spawnToken: h.agent.spawnTokens[0] })
   await flush()
   h.clock.advance(1000)
   await flush()
   h.agent.sent.length = 0
-  return sessionOf(h.router, 5151)
+  return { fresh: sessionOf(h.router, 5151), conn }
 }
 
 test('a plain message in the topic finds the new session by its spawn token, even without its tmux entry', async () => {
   const h = await groupWithSession()
-  const fresh = await registeredNewForTopic(h)
+  const { fresh } = await registeredNewForTopic(h)
   h.router.tmuxBySession.delete(fresh.key)
   await h.chat.inbound(textFrom('plain', { messageId: tgMsg(80), chat: topicChat(100) }))
   await flush()
@@ -909,7 +910,7 @@ test('a plain message in the topic finds the new session by its spawn token, eve
 
 test('a plain message in the topic is not delivered to a new session whose folder is not the topic\'s', async () => {
   const h = await groupWithSession()
-  const fresh = await registeredNewForTopic(h)
+  const { fresh } = await registeredNewForTopic(h)
   fresh.cwd = '/elsewhere'
   await h.chat.inbound(textFrom('plain', { messageId: tgMsg(80), chat: topicChat(100) }))
   await flush()
@@ -918,9 +919,60 @@ test('a plain message in the topic is not delivered to a new session whose folde
 
 test('a plain message in the topic is not delivered to a new session that is closing', async () => {
   const h = await groupWithSession()
-  const fresh = await registeredNewForTopic(h)
+  const { fresh } = await registeredNewForTopic(h)
   h.router.closing.add(fresh.key)
   await h.chat.inbound(textFrom('plain', { messageId: tgMsg(80), chat: topicChat(100) }))
   await flush()
   assert.ok(!h.agent.sent.some((x) => x.key === fresh.key), 'the closing session gets nothing')
+})
+
+test('a bare /close in the topic drops the topic\'s entry', async () => {
+  const h = await groupWithSession()
+  await registeredNewForTopic(h)
+  await h.chat.inbound(textFrom('/close', { messageId: tgMsg(80), chat: topicChat(100) }))
+  await flush()
+  assert.ok(!h.router.topicNext.has(tgThread(100)), 'the entry is gone with the session')
+})
+
+test('`new proj: hi` in General drops the topic\'s entry: another start of the folder replaces it', async () => {
+  const h = await groupWithSession()
+  await registeredNewForTopic(h)
+  assert.ok(h.router.topicNext.has(tgThread(100)))
+  await h.chat.inbound(textFrom('new proj: hi', { messageId: tgMsg(75), chat: GROUP_CHAT }))
+  await flush()
+  const prompt = h.chat.sent.find((x) => x.text === 'Start proj: read-only or full?')!
+  await h.chat.callback({ pressId: 'cb', data: prompt.opts!.rows![0][0].data, message: prompt.id, from: OWNER, chat: GROUP_CHAT })
+  await flush()
+  assert.ok(!h.router.topicNext.has(tgThread(100)), 'the folder\'s new start drops the entry')
+})
+
+test('the first write of the new session drops the topic\'s entry', async () => {
+  const h = await groupWithSession()
+  const { conn } = await registeredNewForTopic(h)
+  assert.ok(h.router.topicNext.has(tgThread(100)))
+  h.agent.receive(conn, { t: 'reply', reqId: 'r1', text: 'Done.', kind: 'response' })
+  await flush()
+  assert.ok(!h.router.topicNext.has(tgThread(100)), 'the session wrote in the topic: the entry ends')
+})
+
+test('after two hours the topic\'s entry lapses: a plain message does not go to the new session, which stays registered', async () => {
+  const h = await groupWithSession()
+  const { fresh } = await registeredNewForTopic(h)
+  h.clock.advance(2 * 60 * 60 * 1000 + 1)
+  await flush()
+  await h.chat.inbound(textFrom('plain', { messageId: tgMsg(80), chat: topicChat(100) }))
+  await flush()
+  assert.ok(!h.agent.sent.some((x) => x.key === fresh.key), 'the lapsed entry sends nothing to the new session')
+  assert.ok(h.router.registry.list().some((x) => x.key === fresh.key), 'the session is still registered')
+})
+
+test('a message older than the /new but handled after it goes to the old session, and the entry stays', async () => {
+  const h = await groupWithSession()
+  await registeredNewForTopic(h)
+  const old = sessionOf(h.router, 4242)
+  // A voice message is routed after its transcription: its id is older than the /new (60).
+  await h.chat.inbound(textFrom('said before the /new', { messageId: tgMsg(55), chat: topicChat(100) }))
+  await flush()
+  assert.deepEqual(h.agent.sent.map((x) => x.key), [old.key])
+  assert.ok(h.router.topicNext.has(tgThread(100)), 'the entry stays for later messages')
 })

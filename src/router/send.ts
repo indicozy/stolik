@@ -8,6 +8,7 @@ import { AUTO_IMAGE_MAX_BYTES, fileAllowed, findImagePaths, formatForSession, is
 import { newChatLine, type ChatLineInput, type ChatTrace } from '../brain/chatlog.ts'
 import { redact } from '../brain/common.ts'
 import type { Router } from './core.ts'
+import { dropTopicNext } from './shared.ts'
 import type { MessageId, SendTarget, ThreadId } from '../brain/chat-types.ts'
 import type { Inbound } from '../brain/chat-types.ts'
 import { ChunkSendError } from '../brain/outbound-queue.ts'
@@ -199,8 +200,7 @@ export function mentionedImages(router: Router, text: string, explicit: readonly
 export function recordMsg(router: Router, s: Session, messageId: MessageId, thread: ThreadId | null): void {
   const entry: MsgEntry = { key: s.key as SessionKey, name: s.name, cwd: s.cwd, ...(thread !== null ? { thread } : {}), ctx: contextStamp(s) }
   router.msgMap.record(messageId, entry)
-  const next = thread === null ? undefined : router.topicNext.get(thread)
-  if (thread !== null && next !== undefined && s.backendKey === next.q.token) router.topicNext.delete(thread)
+  dropTopicNext(router, (n) => n.q.token === s.backendKey)
   scheduleSave(router)
 }
 

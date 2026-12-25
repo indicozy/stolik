@@ -266,8 +266,9 @@ export class Router {
   // The queue of the instance a `/new` started in a folder topic (by thread id). The topic's plain messages go to it until
   // that instance writes in the topic (recordMsg), or it is gone. Without it they would go to the session that wrote last
   // there, which is the old one. The queue is set as soon as the start is queued (SpawnOptions.onQueued), so a message
-  // during the tmux start already finds it.
-  readonly topicNext = new Map<ThreadId, { real: string; q: SpawnQueue }>()
+  // during the tmux start already finds it. An entry lapses two hours after its start (`at`, checked in topicNextTarget),
+  // and it takes only messages newer than the `/new` itself (`after`).
+  readonly topicNext = new Map<ThreadId, { real: string; q: SpawnQueue; at: number; after: MessageId }>()
   readonly traces: TraceSink | null
   readonly logsTopic: LogsTopic | null
   readonly forensics: ((req: ForensicsRequest) => Promise<string | null>) | null

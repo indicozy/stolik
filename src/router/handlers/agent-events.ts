@@ -4,6 +4,7 @@ import type { AgentEvent } from '../../ports.ts'
 import type { SessionKey } from '../../brain/sessions.ts'
 import { errMsg } from '../log.ts'
 import type { Router } from '../core.ts'
+import { dropTopicNext } from '../shared.ts'
 import { sendForSession } from '../send.ts'
 import { announceTerminated, onSessionRegistered } from '../topics.ts'
 import { markPrompt, markStop } from '../state.ts'
@@ -39,6 +40,7 @@ export async function onAgentEvent(router: Router, e: AgentEvent): Promise<void>
     }
     case 'session-closed':
       announceTerminated(router, s)
+      dropTopicNext(router, (n) => n.q.token === s.backendKey)
       router.registry.remove(e.key)
       return
     default:
