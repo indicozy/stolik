@@ -19,6 +19,7 @@ import type { Router } from './core.ts'
 import { advance, track } from './reactions.ts'
 import type { MessageId } from '../brain/chat-types.ts'
 import { contextStamp } from '../brain/msgmap.ts'
+import { labelOf } from '../brain/sessions.ts'
 
 // The message id in the channel protocol meta: Telegram's own number ("tg:123" gives "123"), and the old negative number
 // for an e2e id (ringNum in the Telegram adapter). An id of another platform has no number: the id string itself.
@@ -227,19 +228,20 @@ function isOwnReply(router: Router, s: Session, m: Inbound): boolean {
   const e = router.msgMap.get(m.replyToId)
   return e !== undefined && e.key === s.key && e.ctx === contextStamp(s)
 }
-// The short quote of the session's own message: its text without the `[name] ` prefix, cut to SHORT_QUOTE_MAX.
-function shortQuoteText(text: string, name: string): string {
-  const prefix = `[${name}] `
-  const body = text.startsWith(prefix) ? text.slice(prefix.length) : text
+// The short quote of the session's own message: its text without the `[label] ` prefix (or the older `[name] ` one),
+// cut to SHORT_QUOTE_MAX.
+function shortQuoteText(text: string, own: Pick<Session, 'name' | 'backendSessionId'>): string {
+  const prefix = [`[${labelOf(own)}] `, `[${own.name}] `].find((p) => text.startsWith(p)) ?? ''
+  const body = text.slice(prefix.length)
   const chars = Array.from(body)
   return chars.length > SHORT_QUOTE_MAX ? `${chars.slice(0, SHORT_QUOTE_MAX).join('')}…` : body
 }
 // `linked` are lines from linkedLines (the home-chat links of the message), placed between the quote and the body.
 // `own` is the session when the message replies to its own message (isOwnReply): that quote is short.
-export function withReplyQuote(m: Inbound, body: string, linked: readonly string[] = [], own: Pick<Session, 'name'> | null = null): string {
+export function withReplyQuote(m: Inbound, body: string, linked: readonly string[] = [], own: Pick<Session, 'name' | 'backendSessionId'> | null = null): string {
   const lines: string[] = []
   if (own !== null && m.replyToId !== null && m.replyToText !== null && !m.replyQuoted) {
-    lines.push(`[reply to #${wireNum(m.replyToId)} (your message): "${shortQuoteText(m.replyToText, own.name)}"]`)
+    lines.push(`[reply to #${wireNum(m.replyToId)} (your message): "${shortQuoteText(m.replyToText, own)}"]`)
   } else if (m.replyToText !== null) {
     const to = m.replyToId === null ? 'reply to' : `reply to #${wireNum(m.replyToId)}`
     lines.push(m.replyQuoted ? `[${to}, quoting: "${quoteText(m.replyToText)}"]` : `[${to}: "${quoteText(m.replyToText)}"]`)

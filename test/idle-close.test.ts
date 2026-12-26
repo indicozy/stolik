@@ -59,7 +59,7 @@ function exitOnTerm(h: { platform: { signal: (pid: number, sig: 'SIGTERM' | 'SIG
 
 const sentWith = (h: { chat: { sent: Array<{ text: string; opts?: any }> } }, prefix: string) =>
   h.chat.sent.filter((m) => m.text.startsWith(prefix))
-const warnings = (h: Parameters<typeof sentWith>[0]) => sentWith(h, '💤 Closing this session')
+const warnings = (h: Parameters<typeof sentWith>[0]) => sentWith(h, '💤 [')
 const closeNotices = (h: Parameters<typeof sentWith>[0]) => h.chat.sent.filter((m) => m.text.includes('] Closed '))
 const signalsTo = (h: { platform: { signals: Array<{ pid: number; sig: string }> } }, pid: number) =>
   h.platform.signals.filter((x) => x.pid === pid)

@@ -5,6 +5,7 @@
 // `cwd:<folder>`. A key is fixed once assigned: a pid-less session that later gets a pid keeps its key, and is found by
 // pid and start (Registry.claim), so topics and the message map never need rekeying.
 import { basename } from 'node:path'
+import { createHash } from 'node:crypto'
 import { OutboundLedger } from '../router/outbound.ts'
 import { MINUTE, cutAt, redact } from './common.ts'
 import type { MessageId, ReactKind, ThreadId } from './chat-types.ts'
@@ -143,6 +144,19 @@ export function newSession(key: SessionKey, name: string, cwd: string, pid: numb
 export const SESSION_ID_RE = /^[A-Za-z0-9-]{1,200}$/
 export function validSessionId(v: unknown): string | null {
   return typeof v === 'string' && SESSION_ID_RE.test(v) ? v : null
+}
+
+// The short id of a chat: 3 characters from the sha256 of its backend session id. Nothing is stored, so it is the same
+// after a restart; a new backend session (a new chat, /clear) gets a new one.
+const CHAT_ID_ALPHABET = '23456789abcdefghjkmnpqrstuvwxyz'
+export function chatId(backendSessionId: string): string {
+  const digest = createHash('sha256').update(backendSessionId).digest()
+  return Array.from(digest.subarray(0, 3), (b) => CHAT_ID_ALPHABET[b % CHAT_ID_ALPHABET.length]).join('')
+}
+
+// What the owner reads for a session: its name, and `name·id` once it has a backend session id.
+export function labelOf(s: Pick<Session, 'name' | 'backendSessionId'>): string {
+  return s.backendSessionId ? `${s.name}·${chatId(s.backendSessionId)}` : s.name
 }
 
 // Records one exchanged message. Redacts first, then truncates, so a secret cut at the limit cannot leak.

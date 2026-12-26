@@ -1,6 +1,7 @@
 // Closing a session: the idle sweep (warning, then close) and the owner's request. A session's process is stopped the
 // way it was started: a tmux session by its name, anything else by signal, and its terminal window goes too when that
 // window hosted nothing else.
+import { labelOf } from '../brain/sessions.ts'
 import { readFileSync } from 'node:fs'
 import { latestTranscriptMtime, transcriptPath } from '../adapters/transcripts.ts'
 import { ChatError, type ButtonPress } from '../brain/chat-types.ts'
@@ -46,7 +47,7 @@ export async function closeSession(router: Router, s: Session, reason: 'idle' | 
   const others = stillOpenHere(router, s)
   const tail = others.length > 0 ? '/resume brings this one back.' : 'Send a message here to start a new session; /resume brings this one back.'
   const what = reason === 'idle' ? `Closed after ${router.idleCloseMinutes} min idle.` : 'Closed on request.'
-  const text = `[${s.name}] ${what} ${tail}${stillOpenLine(others)}`
+  const text = `[${labelOf(s)}] ${what} ${tail}${stillOpenLine(others)}`
   const logKind = reason === 'idle' ? 'idle-close' : 'close-request'
   // The notice is not awaited: it waits in the outbound queue, and the process must not wait for it.
   // The end notice is a status notice: silent. (The idle-close warning below is default level.)
@@ -70,13 +71,13 @@ async function detachDesk(router: Router, s: Session): Promise<boolean> {
   router.desk?.detach(s.key)
   dropTopicNext(router, (n) => n.q.token === s.backendKey)
   router.registry.remove(s.key)
-  await sayStatus(router, `[${s.name}] Detached (the opencode session itself is kept).${stillOpenLine(others)}`, undefined, to)
+  await sayStatus(router, `[${labelOf(s)}] Detached (the opencode session itself is kept).${stillOpenLine(others)}`, undefined, to)
   return true
 }
 
 // The other live sessions of `s`'s folder that stay open when `s` goes: not `s`, and not already closing.
 function stillOpenHere(router: Router, s: Session): string[] {
-  return router.registry.list().filter((x) => x.cwd === s.cwd && x.key !== s.key && !router.closing.has(x.key)).map((x) => x.name)
+  return router.registry.list().filter((x) => x.cwd === s.cwd && x.key !== s.key && !router.closing.has(x.key)).map((x) => labelOf(x))
 }
 
 // The second line of a close notice, naming the sessions still open in the folder ('' when there are none).
@@ -224,7 +225,7 @@ function warnIdle(router: Router, s: Session, now: number, minutes: number): voi
   const data = `${KEEP_OPEN_PREFIX}${s.key}`
   // No button, no warning, and so no close: a session the owner cannot keep open is not closed.
   if (Buffer.byteLength(data) > KEEP_OPEN_MAX_BYTES) return
-  const text = `💤 Closing this session in 5 min (idle ${minutes} min).`
+  const text = `💤 [${labelOf(s)}] Closing this session in 5 min (idle ${minutes} min).`
   // Set before the send, so a sweep that runs while the send is in flight does not warn twice.
   const entry: IdleWarning = { messageId: null, at: now, text }
   router.idleWarned.set(s.key, entry)

@@ -17,7 +17,7 @@ import {
   HISTORY_CHARS, HISTORY_LEN, NULL_PID_TTL_MS, SESSION_ID_RE, Registry, assignName, detachedSession, mostRecentInProject,
   newSession, pushHistory, validSessionId,
 } from '../brain/sessions.ts'
-import type { HistoryEntry, Session, SessionKey } from '../brain/sessions.ts'
+import { labelOf, type HistoryEntry, type Session, type SessionKey } from '../brain/sessions.ts'
 import { MSG_MAP_CAP, MsgMap, loadMsgMap, resolveMsgRef } from '../brain/msgmap.ts'
 import type { MsgEntry, ReplyRef } from '../brain/msgmap.ts'
 import {
@@ -204,6 +204,11 @@ function routePlain(content: string, live: Session[]): Route {
   return { type: 'general', candidates: live.filter((s) => s.hasChannel), content }
 }
 
+// The label of a reply target for the owner: a dead one is labelled from the message's context stamp.
+function replyLabel(r: ReplyRef): string {
+  return r.status === 'live' ? labelOf(r.session) : labelOf({ name: r.name, backendSessionId: r.backendSessionId })
+}
+
 export function routeInbound(text: string, now: number, ctx: RouteCtx): Route {
   const trimmed = text.trim()
   const c = parseCommandWord(trimmed, ctx.forwarded)
@@ -217,7 +222,7 @@ export function routeInbound(text: string, now: number, ctx: RouteCtx): Route {
   }
   if (ctx.replyTo) {
     if (ctx.replyTo.status === 'dead') {
-      return { type: 'error', text: `[${ctx.replyTo.name}] is no longer running. ${liveSummary(ctx.live)}` }
+      return { type: 'error', text: `[${replyLabel(ctx.replyTo)}] is no longer running. ${liveSummary(ctx.live)}` }
     }
     return toSession(ctx.replyTo.session, trimmed)
   }
@@ -271,7 +276,7 @@ export function askOrder(candidates: readonly Session[]): Session[] {
 // Buttons of a plain message: one per open session (in the order given; the index is what the tap carries), then New,
 // then quick, read and web. The pending entry keeps the sessions in that order.
 export function routeRows(pendingId: string, ordered: readonly Session[]): Rows {
-  const rows: Rows = ordered.map((s, i) => [{ text: s.name + (s.waiting ? ' ⏳' : ''), data: `rt:s:${pendingId}:${i}` }])
+  const rows: Rows = ordered.map((s, i) => [{ text: labelOf(s) + (s.waiting ? ' ⏳' : ''), data: `rt:s:${pendingId}:${i}` }])
   rows.push([{ text: NEW_LABEL, data: `rt:n:${pendingId}` }])
   rows.push(ROUTE_MODES.map((m) => ({ text: m, data: `rt:m:${pendingId}:${m}` })))
   return rows
@@ -569,7 +574,7 @@ export function formatList(live: Session[], now: number): string {
     .map((s) => {
       const state = s.waiting ? '⏳ waiting on you' : '🛠 working'
       const channel = s.hasChannel ? '' : ' (no channel)'
-      return `${s.name} — idle ${formatIdle(now - s.lastActive)} — ${state}${channel}`
+      return `${labelOf(s)} — idle ${formatIdle(now - s.lastActive)} — ${state}${channel}`
     })
     .join('\n')
 }

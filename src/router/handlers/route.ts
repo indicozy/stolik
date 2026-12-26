@@ -8,6 +8,7 @@
 // addon they say which addon would answer it (or "not installed"). New… opens the folder picker. Also the prefix
 // "new <project>:" (startNewFromPrefix) and a profile word such as "oc <project>:" (startProfileFromPrefix). Every decision is audited as a
 // `route` event.
+import { labelOf } from '../../brain/sessions.ts'
 import { basename, join } from 'node:path'
 import type { ButtonPress, Inbound } from '../../brain/chat-types.ts'
 import type { MessageId } from '../../brain/chat-types.ts'
@@ -203,7 +204,7 @@ async function routeViaModel(router: Router, live: Session[], alive: Session[], 
 // "Send to <session>?" [Yes] [Other…], as a reply to the message.
 async function askSend(router: Router, s: Session, m: Inbound, prepared: Prepared, alive: Session[], via: RoutePending['via']): Promise<void> {
   const id = newRouteId()
-  const text = `Send to ${s.name}?`
+  const text = `Send to ${labelOf(s)}?`
   const messageId = await router.chat
     .sendText(text, { replyTo: m.messageId, ...inboundTarget(router, m), rows: sendRows(id) })
     .catch((e) => {
@@ -282,7 +283,7 @@ function wrongOneRows(id: string): Rows {
 export async function forwardPlain(router: Router, s: Session, m: Inbound, prepared: Prepared): Promise<void> {
   if (!(await send(router, s, m, prepared))) return
   const id = newRouteId()
-  const text = `→ [${s.name}]`
+  const text = `→ [${labelOf(s)}]`
   const messageId = await router.chat
     .sendText(text, { replyTo: m.messageId, ...inboundTarget(router, m), rows: [[{ text: '↩ wrong one?', data: `rt:w:${id}` }]] })
     .catch((e) => {
@@ -402,7 +403,7 @@ export function putRoutePending(router: Router, id: string, p: RoutePending): vo
 export function expireRoute(router: Router, id: string, p: RoutePending): void {
   router.routePending.delete(id)
   const keep = p.mode === 'delivered' || p.mode === 'started'
-  const text = keep ? p.text : p.mode === 'moving' && p.from ? `→ [${p.from.name}]` : `${p.text}\n\n⌛ expired, resend`
+  const text = keep ? p.text : p.mode === 'moving' && p.from ? `→ [${labelOf(p.from)}]` : `${p.text}\n\n⌛ expired, resend`
   router.chat.editRows(p.messageId, text, []).catch(() => {})
 }
 
@@ -454,7 +455,7 @@ export async function offerMove(router: Router, id: string, p: RoutePending, ans
   const others = deliverable(router).filter((s) => s !== p.from)
   p.candidates = askOrder(others)
   p.mode = 'moving'
-  p.text = `→ [${p.from.name}] — move to:`
+  p.text = `→ [${labelOf(p.from)}] — move to:`
   void router.chat.editRows(p.messageId, p.text, routeRows(id, p.candidates)).catch(() => {})
   return answer()
 }
@@ -472,7 +473,7 @@ export async function confirmSend(router: Router, id: string, p: RoutePending, a
   p.mode = 'delivered'
   p.from = s
   p.pick = undefined
-  p.text = `→ [${s.name}]`
+  p.text = `→ [${labelOf(s)}]`
   recordMsg(router, s, p.messageId, null)
   logRouteDecision(router, p.m, s)
   await router.chat.editRows(p.messageId, p.text, [[{ text: '↩ wrong one?', data: `rt:w:${id}` }]]).catch(() => {})
@@ -532,7 +533,7 @@ export async function pickSession(router: Router, id: string, p: RoutePending, i
   if (!target || !deliverable(router).includes(target)) return answer('That session is no longer running.')
   if (!(await send(router, target, p.m, p.prepared))) return answer('Not connected.')
   router.routePending.delete(id)
-  const text = p.mode === 'moving' ? `→ [${target.name}] (moved)` : `→ [${target.name}]`
+  const text = p.mode === 'moving' ? `→ [${labelOf(target)}] (moved)` : `→ [${labelOf(target)}]`
   recordMsg(router, target, p.messageId, null)
   logRouteDecision(router, p.m, target)
   void router.chat.editRows(p.messageId, text, []).catch(() => {})

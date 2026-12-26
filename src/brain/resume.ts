@@ -2,6 +2,7 @@
 // button data. The readers that feed it (transcript scan, live session pids) are in adapters/transcripts.ts.
 import { basename } from 'node:path'
 import type { Session } from '../router/state.ts'
+import { chatId } from './sessions.ts'
 
 export const RESUME_LIST_MAX = 10
 export const RESUME_TITLE_MAX = 60
@@ -137,7 +138,9 @@ const STATE_MARK: Record<ResumeState, string> = {
 // button width.
 export function resumeLabel(item: ResumeItem, now: number): string {
   const folder = basename(item.cwd) || item.cwd
-  const rest = ` · ${folder} · ${relativeAgo(item.lastActive, now)}${STATE_MARK[item.state]}`
+  // The short chat id (chatId) of a Claude session: its id is the backend session id.
+  const id = item.engine === 'claude' ? ` · ${chatId(item.id)}` : ''
+  const rest = ` · ${folder}${id} · ${relativeAgo(item.lastActive, now)}${STATE_MARK[item.state]}`
   const room = LABEL_MAX - Array.from(rest).length
   return cleanTitle(item.title, Math.max(8, room)) + rest
 }

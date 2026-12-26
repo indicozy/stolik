@@ -137,7 +137,7 @@ test('the message map keeps a bare-pid entry from before the identity change: it
 test('resolveMsgRef: the key must come with the same folder; a key match in another folder is not the session', () => {
   const live = [newSession('5:s', 'proj', '/a', 5, T0, 's')]
   assert.equal(resolveMsgRef({ key: '5:s', name: 'proj', cwd: '/a' }, live)?.status, 'live')
-  assert.deepEqual(resolveMsgRef({ key: '5:s', name: 'other', cwd: '/b' }, live), { status: 'dead', name: 'other' })
+  assert.deepEqual(resolveMsgRef({ key: '5:s', name: 'other', cwd: '/b' }, live), { status: 'dead', name: 'other', backendSessionId: null })
 })
 
 // ---------- process facts ----------

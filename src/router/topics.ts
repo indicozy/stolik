@@ -2,6 +2,7 @@
 // One topic per folder: every session in a folder shares its topic. The rules are pure (src/brain/topics.ts,
 // src/brain/destinations.ts); this file applies them to the router's state. In DM mode (no group bound) every function
 // here does nothing and every send keeps today's target.
+import { labelOf } from '../brain/sessions.ts'
 import { basename } from 'node:path'
 import type { Inbound } from '../brain/chat-types.ts'
 import type { MessageId, SendTarget, ThreadId } from '../brain/chat-types.ts'
@@ -64,7 +65,7 @@ export function announceTerminated(router: Router, s: Session): void {
   s.pendingTg = null
   s.phoneTurn = false
   s.phoneQueued = false
-  void say(router, `⚠️ [${s.name}] was terminated before it finished answering this message.`, pending.messageId, threadTarget(router, pending.thread))
+  void say(router, `⚠️ [${labelOf(s)}] was terminated before it finished answering this message.`, pending.messageId, threadTarget(router, pending.thread))
 }
 
 // Session output kinds: a Stop-hook text ends the turn; a proactive reply is a proactive ping; the rest are answers.

@@ -107,7 +107,7 @@ test('resolveMsgRef finds a live session by key, falls back to name+cwd, else de
   const byName = resolveMsgRef({ key: 9, name: 'proj', cwd: '/c' }, live)
   assert.equal(byName?.status, 'live')
   const dead = resolveMsgRef({ key: 9, name: 'gone', cwd: '/c' }, live)
-  assert.deepEqual(dead, { status: 'dead', name: 'gone' })
+  assert.deepEqual(dead, { status: 'dead', name: 'gone', backendSessionId: null })
   assert.equal(resolveMsgRef(undefined, live), null)
 })
 
