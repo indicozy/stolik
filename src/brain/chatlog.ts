@@ -28,6 +28,8 @@ export type ChatLine = {
   tg_message_id: MessageId | null
   // The message this incoming message replies to (incoming lines only). Old lines have none: null.
   reply_to: MessageId | null
+  // Whether the owner forwarded this incoming message (incoming lines only). Outgoing and old lines: null.
+  forwarded: boolean | null
 }
 
 // The fields a caller gives; the rest take their empty values.
@@ -44,6 +46,7 @@ export function newChatLine(input: ChatLineInput): ChatLine {
     attachments: [],
     tg_message_id: null,
     reply_to: null,
+    forwarded: null,
     ...input,
   }
 }
@@ -94,6 +97,8 @@ export function jsonlLine(line: ChatLine): string {
     ...(msg !== null && !hasDbNumber(msg) ? { message_id: msg } : {}),
     // Written only when set, so lines of messages that reply to nothing keep their old shape.
     ...(reply !== null ? { reply_to: hasDbNumber(reply) ? toDbId(reply) : reply } : {}),
+    // Written only on incoming lines, so outgoing and old lines keep their shape.
+    ...(line.forwarded !== null ? { forwarded: line.forwarded } : {}),
   }
   return JSON.stringify(out) + '\n'
 }
@@ -120,6 +125,7 @@ export function parseJsonl(text: string): ChatLine[] {
         attachments: Array.isArray(o.attachments) ? o.attachments.map(String) : [],
         tg_message_id: typeof o.tg_message_id === 'number' ? fromDbMsg(o.tg_message_id) : typeof o.message_id === 'string' && isWellFormedId(o.message_id) ? (o.message_id as MessageId) : null,
         reply_to: typeof o.reply_to === 'number' ? fromDbMsg(o.reply_to) : typeof o.reply_to === 'string' && isWellFormedId(o.reply_to) ? (o.reply_to as MessageId) : null,
+        forwarded: typeof o.forwarded === 'boolean' ? o.forwarded : null,
       })
     } catch {
       // Not JSON: skip it.

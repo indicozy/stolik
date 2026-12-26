@@ -240,6 +240,7 @@ export function logRouteDecision(router: Router, m: Inbound, s: Session): void {
       scores: null,
       gap: null,
       tg_message_id: m.messageId,
+      forwarded: m.forwarded,
     }),
   )
 }

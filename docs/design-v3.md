@@ -353,7 +353,7 @@ Headless JSON output fields (ticket 08): `result`, `session_id`, `is_error`, `su
 Every incoming and outgoing message is logged with its **topic and session**, plus the v2 T1 fields
 . Files: `log/YYYY-MM.jsonl` and a readable `YYYY-MM-DD.md`; read mode can grep them.
 
-Chat-log JSON fields: ts, dir, kind, text, raw, target {type, name}, topic_id, backend, scores, gap, attachments, tg_message_id (v2 T1 list plus topic_id and backend). The headless output fields are fixed, see §4.10.
+Chat-log JSON fields: ts, dir, kind, text, raw, target {type, name}, topic_id, backend, scores, gap, attachments, tg_message_id (v2 T1 list plus topic_id and backend), forwarded (incoming lines only: true or false; outgoing and old lines have no key and read as null). The headless output fields are fixed, see §4.10.
 
 ### 4.12 Voice
 
