@@ -1,0 +1,100 @@
+// The buttons under a message that a restart left to the owner (replay.ts): Send now, Run again or Retry, and Drop. A tap
+// is taken once: the claim and the change of the message are one write, so a restart cannot take the tap twice.
+import { randomBytes } from 'node:crypto'
+import type { ButtonPress, Inbound, MessageId } from '../../brain/chat-types.ts'
+import { ASK_EXPIRE_MS } from '../../brain/inbox.ts'
+import type { InboxRow } from '../../brain/messages-types.ts'
+import type { Router } from '../core.ts'
+import { errMsg } from '../log.ts'
+import { goOnLate } from '../replay.ts'
+import { logOutgoing } from '../send.ts'
+import type { Rows } from '../state.ts'
+import { inboundTarget } from '../topics.ts'
+
+// Callback data: lt:<12 hex digits of the button's ref>:<s or d>. Telegram allows 64 bytes; this is 18.
+export type LateTap = { ref: string; action: 'send' | 'drop' }
+
+export function parseLateCallback(data: string): LateTap | null {
+  const m = /^lt:([0-9a-f]{12}):([sd])$/.exec(data)
+  if (!m) return null
+  return { ref: m[1] ?? '', action: m[2] === 'd' ? 'drop' : 'send' }
+}
+
+// The label of the go-on button, by why the message waits for the owner.
+export function goLabel(row: InboxRow): string {
+  if (row.reason === 'interrupted') return 'Run again'
+  if (row.reason === 'start-failed') return 'Retry'
+  return 'Send now'
+}
+
+// A step that means something at start is kept: a command or an addon runs again from where it was, the rest starts over.
+const KEEP_STEP = /^(command:|prefix:|addon:)/
+
+// Tells the owner about a message that does not go on by itself, with its buttons. The button is recorded only after the
+// notice went out: a notice that failed is asked again at the next start.
+export async function askOwner(router: Router, row: InboxRow, m: Inbound, text: string): Promise<void> {
+  const messages = router.intake?.messages
+  if (!messages) return
+  const ref = randomBytes(6).toString('hex')
+  const label = goLabel(messages.get(row.id) ?? row)
+  const to = inboundTarget(router, m)
+  const rows: Rows = [[{ text: label, data: `lt:${ref}:s` }, { text: 'Drop', data: `lt:${ref}:d` }]]
+  let messageId: MessageId
+  try {
+    messageId = await router.chat.sendText(text, { replyTo: m.messageId, ...to, rows })
+  } catch (e) {
+    router.logger.log(`send failed: ${errMsg(e)}`)
+    return
+  }
+  logOutgoing(router, { kind: 'notice', text, tg_message_id: messageId })
+  const now = router.clock.now()
+  messages.button({
+    kind: 'late',
+    ref,
+    messageId,
+    dm: to.dm === true,
+    inboxId: row.id,
+    outboxId: null,
+    payload: { rowId: row.id, text },
+    expiresAt: now + ASK_EXPIRE_MS,
+  }, now)
+  router.intake?.noteAsked(row.id)
+}
+
+// A tap on one of the buttons. A tap that is not live (taken, dropped, or ended) changes nothing.
+export async function onLateCallback(router: Router, cb: ButtonPress, tap: LateTap): Promise<void> {
+  const answer = (t?: string) => router.chat.ackButton(cb.pressId, t).catch(() => {})
+  const messages = router.intake?.messages
+  const b = messages?.buttonBy('late', tap.ref) ?? null
+  if (!messages || !b) return answer('Expired or already answered.')
+  if (b.state !== 'live' || b.inboxId === null) return answer('Already handled.')
+  const id = b.inboxId
+  const row = messages.get(id)
+  if (!row) return answer('Already handled.')
+  const payload = b.payload as { rowId: number; text: string }
+  const now = router.clock.now()
+  let taken = false
+  try {
+    taken = messages.claim(b.id, tap.action, cb.pressId, now, (tx) => {
+      if (tap.action === 'drop') {
+        tx.apply(id, { event: { t: 'drop' } }, now)
+        return
+      }
+      const cur = tx.get(id)
+      tx.apply(id, { event: { t: 'send-now' }, set: { askedAt: null } }, now)
+      if (cur?.step && !KEEP_STEP.test(cur.step)) tx.setStep(id, null, now)
+    })
+  } catch (e) {
+    router.logger.log(`late button not taken: ${errMsg(e)}`)
+    taken = false
+  }
+  if (!taken) {
+    if (b.messageId !== null) void router.chat.editKeyboard?.(b.messageId, [], { dm: b.dm }).catch(() => {})
+    return answer('Already handled.')
+  }
+  const mark = tap.action === 'drop' ? '→ Dropped' : row.reason === 'interrupted' ? '→ Run again' : '→ Sent on'
+  messages.finishButton(b.id, tap.action === 'drop' ? 'dropped' : 'sent', now)
+  answer(tap.action === 'drop' ? 'Dropped' : undefined)
+  if (b.messageId !== null) await router.chat.editRows(b.messageId, `${payload.text}\n\n${mark}`, []).catch(() => {})
+  if (tap.action === 'send') goOnLate(router, row)
+}

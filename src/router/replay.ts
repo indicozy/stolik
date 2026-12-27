@@ -12,11 +12,15 @@ import { isOwnerUser } from '../brain/approvals.ts'
 import { AUTO_DELIVER_MS } from '../brain/inbox.ts'
 import type { MessagesStore } from '../brain/messages-types.ts'
 import { newTraceId, runTraced } from '../brain/observe.ts'
+import { basename } from 'node:path'
 import type { Router } from './core.ts'
 import { prepare, send } from './deliver.ts'
+import { errMsg } from './log.ts'
 import { onInbound } from './handlers/inbound.ts'
+import { askOwner } from './handlers/late.ts'
 import { openInbound, settle, settleNotDelivered } from './outcome.ts'
-import { say, sayChecked } from './send.ts'
+import { spawnFor } from './spawn.ts'
+import { say } from './send.ts'
 import { LOCK_TEXT, SPAWN_TIMEOUT_MS } from './shared.ts'
 import { hasDeliverableBody, SPAWN_FLUSH_DELAY_MS } from './state.ts'
 import { inboundTarget } from './topics.ts'
@@ -29,19 +33,22 @@ export const SESSIONS_BACK_MS = 16_000
 export const SAME_SESSION_MS = 60_000
 const LOOK_EVERY_MS = 500
 
-type Job = { how: 'again' } | { how: 'repeat'; row: InboxRow }
+// 'late': the owner pressed a button of the notice (handlers/late.ts), so the message goes on from where it waits.
+type Job = { how: 'again' } | { how: 'repeat'; row: InboxRow } | { how: 'late'; row: InboxRow }
 type Awaited = { m: Inbound; row: InboxRow }
 type State = { jobs: Map<Inbound, Job>; starting: Map<string, Awaited[]>; startedAt: number }
 const states = new WeakMap<Router, State>()
 
-const INTERRUPTED = 'A restart cut this off. It may or may not have run. Check, and send it again if it is needed.'
-const STALE = 'This was not delivered before the restart, and it is more than 10 minutes old. Send it again if it is still needed.'
-const MAYBE_LATE = 'A restart cut off the delivery of this, and it is more than 10 minutes old. It may have arrived. Send it again if it is needed.'
-const NOT_STARTED = 'The session that was starting for this did not connect after the restart. Send it again.'
-const NOT_BACK = 'The session this was going to did not come back after the restart. It may have arrived there. Send it again if it is needed.'
+// The notices say what happened; the buttons under them say what to do.
+const INTERRUPTED = 'A restart cut this off. It may or may not have run. Use a button below to run it again, or drop it.'
+const STALE = 'This was not delivered before the restart, and it is more than 10 minutes old. Use a button below to send it, or drop it.'
+const MAYBE_LATE = 'A restart cut off the delivery of this, and it is more than 10 minutes old. It may have arrived. Use a button below to send it, or drop it.'
+const NOT_STARTED = 'The session that was starting for this did not connect after the restart. Use a button below to retry, or drop it.'
+const NOT_BACK = 'The session this was going to did not come back after the restart. It may have arrived there. Use a button below to send it, or drop it.'
 
-const NOT_ASKED = 'A restart dropped this while it waited. Nothing was sent. Send it again if it is still needed.'
-const GAP = 'Another version of stolik ran in between. Nothing was sent by itself. Send it again if it is still needed.'
+const NOT_ASKED = 'A restart dropped this while it waited. Nothing was sent. Use a button below to send it, or drop it.'
+const GAP = 'Another version of stolik ran in between. Nothing was sent by itself. Use a button below to send it, or drop it.'
+const GAP_MAYBE = 'Another version of stolik ran in between. This may have arrived already. Use a button below to send it, or drop it.'
 const GAP_SUMMARY = 'Another version of stolik ran in between and did not write its messages. The ones listed below were not sent by themselves.'
 
 // A trace has its row within this long before it (same message id, any chat). An older row with the same number is another message.
@@ -59,7 +66,10 @@ export function gapDetected(messages: MessagesStore, traces: TraceSink | null, n
 
 // What the owner is told about a message that does not go on by itself.
 function whyOf(row: InboxRow, gap: boolean): string {
-  if (row.reason === 'stale') return gap ? GAP : row.isRepeat ? MAYBE_LATE : STALE
+  if (row.reason === 'stale') {
+    if (gap) return row.isRepeat ? GAP_MAYBE : GAP
+    return row.isRepeat ? MAYBE_LATE : STALE
+  }
   if (row.reason === 'starting' || row.reason === 'start-failed') return NOT_STARTED
   if (row.reason === 'not-connected') return NOT_BACK
   return row.reason === 'interrupted' || row.kind === 'press' ? INTERRUPTED : NOT_ASKED
@@ -73,6 +83,11 @@ export function replayAtStart(router: Router): void {
   const gap = gapDetected(intake.messages, router.traces, router.clock.now())
   const state: State = { jobs: new Map(), starting: new Map(), startedAt: router.clock.now() }
   states.set(router, state)
+  // A late button taken before the restart is over: its message is handled by the rows below or left to the owner.
+  const now = router.clock.now()
+  for (const b of intake.messages.claimedButtons()) {
+    if (b.kind === 'late') intake.messages.finishButton(b.id, 'interrupted', now)
+  }
   const tell: InboxRow[] = []
   const again: InboxRow[] = []
   const queue: Array<{ id: number; m: Inbound; job: Job }> = []
@@ -107,8 +122,41 @@ export async function handleOrReplay(router: Router, m: Inbound): Promise<void> 
   if (!state || !job) return onInbound(router, m)
   state.jobs.delete(m)
   if (job.how === 'repeat') return giveAgain(router, m, job.row)
+  if (job.how === 'late') {
+    // The owner has pressed the button already: the wait for the sessions is not needed.
+    return goLate(router, m, job.row).catch((e: unknown) => router.logger.log(`late message not sent: ${errMsg(e)}`))
+  }
   await until(router, () => router.clock.now() - state.startedAt >= SESSIONS_BACK_MS)
   return onInbound(router, m, { replay: true })
+}
+
+// Called when the owner pressed Send now or Run again on the notice of a message: the message goes on through the chat's queue.
+export function goOnLate(router: Router, row: InboxRow): void {
+  let state = states.get(router)
+  if (!state) {
+    state = { jobs: new Map(), starting: new Map(), startedAt: router.clock.now() }
+    states.set(router, state)
+  }
+  const m = inboundOf(row)
+  state.jobs.set(m, { how: 'late', row })
+  router.chat.requeue?.(m)
+}
+
+// A message the owner sent on from a button. It goes to the session it was being given to, else to a start of its own.
+// An error is logged and the message stays open in the store.
+async function goLate(router: Router, m: Inbound, row: InboxRow): Promise<void> {
+  const fresh = router.intake?.messages.get(row.id) ?? row
+  const target = fresh.target
+  if (fresh.reason === 'interrupted' || !target) return onInbound(router, m, { replay: true })
+  const s = sessionOf(router, target)
+  if (s) return give(router, s, m, fresh, fresh.isRepeat)
+  openInbound(m)
+  if (await refusedNow(router, m)) return
+  const p = fresh.prepared ?? (await prepare(router, m, m.text))
+  if (!p) return settleNotDelivered(router, m)
+  // Asked again: the download and the transcription take time, and the router may have been locked meanwhile.
+  if (await refusedNow(router, m)) return
+  await spawnFor(router, basename(target.cwd), target.cwd, m, p.body, p)
 }
 
 async function giveAgain(router: Router, m: Inbound, row: InboxRow): Promise<void> {
@@ -180,8 +228,7 @@ async function tellOwner(router: Router, row: InboxRow, text: string): Promise<v
     await say(router, 'A restart cut off a button you tapped. Tap it again if nothing happened.')
     return
   }
-  const m = inboundOf(row)
-  if (await sayChecked(router, text, m.messageId, inboundTarget(router, m))) router.intake?.noteAsked(row.id)
+  await askOwner(router, row, inboundOf(row), text)
 }
 
 function inboundOf(row: InboxRow): Inbound {
