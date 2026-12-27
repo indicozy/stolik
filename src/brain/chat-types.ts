@@ -137,7 +137,7 @@ export type Inbound = {
 // A button tap. `message` is null when the platform left the message out. `pressId` is what `ackButton` answers.
 export type ButtonPress = { pressId: string; data: string; message: MessageId | null; from: UserId; chat: ChatRef }
 
-export type PermKeyboard = { requestId: string; withMore: boolean; redacted: boolean }
+export type PermKeyboard = { requestId: string; withMore: boolean; redacted: boolean; full: boolean }
 
 // Service events from the chat platform. The adapter classifies them (member status, the bot's rights, group
 // migration); the brain decides what they mean (src/brain/inbound.ts decideChatEvent).

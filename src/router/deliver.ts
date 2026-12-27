@@ -333,11 +333,11 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
 }
 
 // Asks the gate providers about a message (the gate point, cost-guard). Forwarded messages and an addon's own prompts (a
-// spawned session's first message, sent from the addon's name) are never gated. True when an addon held the message: it
-// is kept in router.holds for that addon to release or drop. A failing gate lets the message pass. A session mid-turn
+// spawned session's first message, origin 'addon') are never gated. Origin is set by the router, never by the chat.
+// True when an addon held the message: it is kept in router.holds for that addon to release or drop. A failing gate lets the message pass. A session mid-turn
 // is never gated: its cache is in use, and the message is queued into the running turn.
 async function holdForGate(router: Router, s: Session, m: Inbound, p: Prepared): Promise<boolean> {
-  if (!router.addons?.gate || m.forwarded || isAddonSender(router, m.from)) return false
+  if (!router.addons?.gate || m.forwarded || m.origin === 'addon') return false
   if (turnBusy(s, router.clock.now())) return false
   let hit: { addon: string } | null
   try {
@@ -356,11 +356,6 @@ async function holdForGate(router: Router, s: Session, m: Inbound, p: Prepared):
   track(router, s, m.messageId, 'held')
   router.audit.event({ event: 'held', session: s.name, addon: hit.addon, kind: m.kind, length: p.body.length })
   return true
-}
-
-// Whether `from` is the name of an installed addon (its own prompts are sent under that name, see addon-bridge spawn).
-function isAddonSender(router: Router, from: string): boolean {
-  return router.addons?.isAddon?.(from) ?? false
 }
 
 export async function deliver(router: Router, s: Session, m: Inbound, routed: string, prepared?: Prepared): Promise<void> {

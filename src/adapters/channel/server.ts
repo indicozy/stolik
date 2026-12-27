@@ -4,7 +4,7 @@ import { dirname } from 'node:path'
 import { SOCKET_PATH } from '../../config.ts'
 import { LineConn } from './ipc.ts'
 import { AlreadyRunningError, socketAnswers } from '../instance-lock.ts'
-import { gateMessage, peerPidOf } from './peer.ts'
+import { claimHolds, gateMessage, peerLookupSupported, peerPidOf, sessionOf, type GateChecks } from './peer.ts'
 
 const trackedSockets = new WeakMap<Server, Set<Socket>>()
 // A connection that sends nothing for this long is closed. One-shot clients (hooks, tg-notify, ctl) send at once.
@@ -22,17 +22,21 @@ export function closeSocketServer(server: Server): Promise<void> {
 // Refuses to start if the socket's directory is not owned by the current user, or if another router answers on the
 // socket (AlreadyRunningError; the socket file is left alone). A socket file with no listener is stale and replaced.
 //
-// Peer checks (finding 14): on Linux each connection's pid is read with `ss` (peer.ts). A message whose claudePid is not
-// the caller or one of its parents, or whose claudePid is not a positive integer, is dropped. `ctl unlock` from inside a
-// Claude session is refused. Where the peer pid cannot be read (macOS, or a failed lookup) these checks are skipped and
-// the socket file's mode (0600, below) is the only guard.
+// Peer checks (finding 14): on Linux each connection's pid is read with `ss` (peer.ts). A message whose claudePid or
+// agentPid is not the caller or one of its parents, or is not a positive integer, is dropped. `ctl unlock`, `pair` and
+// `pair_confirm` are refused when the caller runs inside a session: below a claude, opencode or pi process, or below a
+// pid the router registered or started (`opts.knownPids`: the session and agent pids and the tmux pane pids of the
+// sessions it spawned; a tmux server pid is not one of them, so the owner's own tmux is not a session). On Linux those
+// three are also refused when the caller pid is unknown or the ancestry cannot be read to the top. Where the peer pid
+// cannot be named (macOS) these checks are skipped and the socket file's mode (0600, below) is the only guard.
+// The caller checks guard against a session's own mistakes; a process that detaches from its session is not recognised.
 //
 // Messages of one connection are dispatched in order, after the peer is known. The close callback waits for them.
 export function startSocketServer(
   onMessage: (conn: LineConn, msg: any) => void,
   onClose: (conn: LineConn) => void,
   socketPath: string = SOCKET_PATH,
-  opts: { onDrop?: (reason: string) => void } = {},
+  opts: { onDrop?: (reason: string) => void; knownPids?: () => Iterable<number> } = {},
 ): Promise<Server> {
   const dir = dirname(socketPath)
   const st = statSync(dir)
@@ -48,6 +52,12 @@ export function startSocketServer(
     }
     if (existsSync(socketPath)) unlinkSync(socketPath)
     const drop = opts.onDrop ?? ((reason: string) => process.stderr.write(`stolik socket: dropped: ${reason}\n`))
+    const knownPids = opts.knownPids ?? (() => [])
+    const checks: GateChecks = {
+      peerLookup: peerLookupSupported(),
+      claimHolds,
+      sessionOf: (pid) => sessionOf(pid, new Set(knownPids())),
+    }
     const sockets = new Set<Socket>()
     const server = createServer((socket) => {
       sockets.add(socket)
@@ -60,7 +70,7 @@ export function startSocketServer(
         clearTimeout(idle)
         chain = chain
           .then(async () => {
-            const gate = gateMessage(msg, await peer)
+            const gate = gateMessage(msg, await peer, checks)
             if (!gate.ok) {
               drop(gate.reason)
               if (gate.reply) conn.send(gate.reply)

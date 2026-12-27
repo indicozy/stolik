@@ -10,7 +10,7 @@ import { parseAddonCallback, parseAddonShow } from '../../addons-host/menu.ts'
 import { onBuiltinsCallback, parseBuiltinsCallback } from './builtins.ts'
 import { onRouteCallback } from './route.ts'
 import { onBridgeCallback, parseBridgeCallback } from '../addon-bridge.ts'
-import { textLimit, permissionExpired, expandedPermissionText, parseCallbackData, permissionRefusal, parseRouteCallback, isOwnerUser, verdictLabel, APPROVAL_EXPIRED_TEXT } from '../state.ts'
+import { textLimit, permissionExpired, expandedPermissionText, parseCallbackData, permissionRefusal, expandedViewComplete, parseRouteCallback, isOwnerUser, verdictLabel, APPROVAL_EXPIRED_TEXT } from '../state.ts'
 import type { Router } from '../core.ts'
 import { decideInbound } from '../../brain/inbound.ts'
 import { logSessionOut, syncPendingMarker } from '../approvals.ts'
@@ -64,17 +64,20 @@ export async function onCallback(router: Router, cb: ButtonPress): Promise<void>
     if (!p || p.messageId === null) return router.chat.ackButton(cb.pressId, 'Expired or already answered.').catch(() => {})
     // Answered first: the edit may wait in the queue.
     void router.chat.ackButton(cb.pressId).catch(() => {})
+    p.expanded = true
+    p.shown = p.shown || expandedViewComplete(p.details, router.secrets, textLimit(router.chat))
     await router.chat
       .editText(p.messageId, expandedPermissionText(p.details, router.secrets, p.redacted, textLimit(router.chat)), {
         requestId: parsed.requestId,
         withMore: false,
         redacted: p.redacted,
+        full: p.shown,
       }, 'urgent')
       .catch(() => {})
     return
   }
   const pending = router.pending.get(parsed.requestId)
-  const refusal = pending ? permissionRefusal(parsed.behavior, pending.redacted) : null
+  const refusal = pending ? permissionRefusal(parsed.behavior, pending) : null
   if (refusal) return router.chat.ackButton(cb.pressId, refusal).catch(() => {})
   await resolvePermission(router, parsed.requestId, parsed.behavior, cb.pressId)
 }

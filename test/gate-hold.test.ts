@@ -170,10 +170,20 @@ test('a forwarded message is never gated', async () => {
   assert.equal(h.agent.sent.length, 1)
 })
 
-test("a message sent from an addon's name (a spawned session's first prompt) is never gated", async () => {
+test("a router-made prompt for an addon (origin 'addon', a spawned session's first prompt) is never gated", async () => {
   const { h, addons, s } = await setup('hold')
-  await send(h.router, s, textFrom('prompt', { messageId: tgMsg(61), from: 'cost-guard' }), { body: 'prompt', meta: {} })
+  await send(h.router, s, textFrom('prompt', { messageId: tgMsg(61), from: 'cost-guard', origin: 'addon' }), { body: 'prompt', meta: {} })
   assert.equal(addons.gateCalls.length, 0)
+  assert.equal(h.agent.sent.length, 1)
+})
+
+test("a chat message whose sender name matches an addon is gated; only the router's addon origin skips the gate", async () => {
+  const { h, addons, s } = await setup('hold')
+  await send(h.router, s, textFrom('typed by a person', { messageId: tgMsg(62), from: 'cost-guard' }), { body: 'typed by a person', meta: {} })
+  assert.equal(addons.gateCalls.length, 1, 'a display name is not an addon origin')
+  assert.equal(h.agent.sent.length, 0)
+  await send(h.router, s, textFrom('prompt', { messageId: tgMsg(63), from: 'cost-guard', origin: 'addon' }), { body: 'prompt', meta: {} })
+  assert.equal(addons.gateCalls.length, 1, 'an addon-origin message is never gated')
   assert.equal(h.agent.sent.length, 1)
 })
 

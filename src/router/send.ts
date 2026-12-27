@@ -1,6 +1,7 @@
 // Router outbound: sends to Telegram through each session's outbound ledger, file rules, the message map and its save.
 import { labelOf } from '../brain/sessions.ts'
 import { isAbsolute } from 'node:path'
+import { envFilePath, legacyEnvFile } from '../config.ts'
 import type { Kind } from '../adapters/channel/protocol.ts'
 import { errMsg } from './log.ts'
 import { outboundKeys, type OutboundSource, type Part } from './outbound.ts'
@@ -16,6 +17,17 @@ import { ChunkSendError } from '../brain/outbound-queue.ts'
 import { DEFAULT_LEVEL, type NotifyLevel } from '../brain/notify-level.ts'
 import { inTopic, outKindFor, sendTarget } from './topics.ts'
 import { contextStamp } from '../brain/msgmap.ts'
+
+// Realpaths of the secrets files the router reads (the resolved secrets file and the legacy one). A file that does not
+// exist has no realpath, so its path is used as given.
+export function secretFilesOf(router: Router): string[] {
+  const paths = [legacyEnvFile(router.home)]
+  // An invalid STOLIK_ENV_FILE is reported at start; here it only means there is no secrets path to add.
+  try {
+    paths.unshift(envFilePath(process.env, router.home))
+  } catch {}
+  return paths.map((p) => router.platform.realpath(p) ?? p)
+}
 
 // Resolves paths to realpaths and applies the outbound file rules. The realpath is what gets sent.
 export function resolveOutboundFiles(router: Router, files: string[]): { paths: string[] } | { error: string } {
@@ -34,7 +46,7 @@ export function resolveOutboundFiles(router: Router, files: string[]): { paths: 
       const app = router.chat.capabilities.displayName
       return { error: `refused: larger than ${mb} MB${app === 'Telegram' ? '' : ` (the ${app} upload limit)`}` }
     }
-    const verdict = fileAllowed(real, router.home)
+    const verdict = fileAllowed(real, router.home, secretFilesOf(router))
     if (!verdict.ok) {
       router.audit.event({ event: 'refused_file', reason: verdict.reason })
       return { error: verdict.reason }
@@ -184,7 +196,7 @@ export function mentionedImages(router: Router, text: string, explicit: readonly
       const st = router.platform.fileInfo(real)
       if (!st?.isFile) { router.logger.debug(`image skipped (not a regular file): ${real}`); continue }
       if (st.size > AUTO_IMAGE_MAX_BYTES) { router.logger.debug(`image skipped (over 10 MB): ${real}`); continue }
-      const verdict = fileAllowed(real, home)
+      const verdict = fileAllowed(real, home, secretFilesOf(router))
       if (!verdict.ok) { router.logger.debug(`image skipped (${verdict.reason}): ${real}`); continue }
       have.add(real)
       out.push(real)

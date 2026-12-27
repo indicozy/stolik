@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 const DAY = 24 * 60 * 60 * 1000
 import { FakeConn, HOME, OWNER, flush, harness, textFrom } from './helpers/fakes.ts'
 import { tgChat, tgMsg, tgThread } from '../src/adapters/chat/tg-ids.ts'
-import { parseCallbackData, permissionButtons } from '../src/router/state.ts'
+import { parseCallbackData, permissionButtons, PERMISSION_MORE_REFUSAL } from '../src/router/state.ts'
 
 const PROJ = `${HOME}/proj`
 const GROUP = -1001234567890
@@ -224,4 +224,37 @@ test('/bind: an approval still waiting in the DM is closed, since its answer bel
   await flush()
   assert.equal(h.router.pending.size, 0)
   assert.ok(h.chat.edits.some((e) => e.messageId === prompt?.id && /expired/i.test(e.text)))
+})
+
+test('an Allow tap or typed yes on a prompt whose full text was never shown is refused; Deny still works', async () => {
+  const { chat, platform, agent, conn, router } = await groupWithSession()
+  platform.away = true
+  const input = JSON.stringify({ content: 'z'.repeat(1000) })
+  agent.receive(conn, { t: 'permission_request', request_id: 'abcde', tool_name: 'Write', description: 'write', input_preview: input })
+  await flush()
+  const prompt = chat.sent.find((s) => s.opts?.perm?.requestId === 'abcde')
+  assert.ok(prompt)
+  const press = (id: string, data: string) =>
+    chat.callback({ pressId: id, data, message: prompt.id, from: OWNER, chat: { kind: 'home', id: GROUP_ID, thread: tgThread(100) } })
+  await press('cbA', 'perm:allow:abcde')
+  await flush()
+  assert.equal(chat.answers.find((a) => a.id === 'cbA')?.text, PERMISSION_MORE_REFUSAL)
+  assert.ok(router.pending.has('abcde'), 'a refused allow leaves the prompt open')
+  await press('cbB', 'perm:more:abcde')
+  await flush()
+  await press('cbC', 'perm:allow:abcde')
+  await flush()
+  assert.equal(router.pending.has('abcde'), false, 'once See more shows everything, Allow applies')
+})
+
+test('a typed yes on a prompt whose full text was never shown is refused with the See more hint', async () => {
+  const { chat, platform, agent, conn, router } = await groupWithSession()
+  platform.away = true
+  const input = JSON.stringify({ content: 'z'.repeat(1000) })
+  agent.receive(conn, { t: 'permission_request', request_id: 'abcde', tool_name: 'Write', description: 'write', input_preview: input })
+  await flush()
+  await chat.inbound(textFrom('yes abcde', { chat: GROUP_CHAT }))
+  await flush()
+  assert.ok(chat.sent.some((s) => s.text === PERMISSION_MORE_REFUSAL), 'the typed yes is answered with the See more hint')
+  assert.ok(router.pending.has('abcde'))
 })

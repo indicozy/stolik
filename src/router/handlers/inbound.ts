@@ -136,7 +136,7 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
     const pending = v ? router.pending.get(v.requestId) : undefined
     if (v && pending) {
       if (!isOwnerUser(m.fromId, router.ownerId)) return
-      const refusal = permissionRefusal(v.behavior, pending.redacted)
+      const refusal = permissionRefusal(v.behavior, pending)
       if (refusal) return say(router, refusal, m.messageId, inboundTarget(router, m))
       return resolvePermission(router, v.requestId, v.behavior)
     }
