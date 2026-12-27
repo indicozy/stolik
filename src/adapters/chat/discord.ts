@@ -44,6 +44,7 @@ import {
   isFolderChannel,
   isOwnerMessage,
   messageBody,
+  rowsToComponents,
   toChatError,
   type ChannelInfo,
   type HomeBinding,
@@ -822,6 +823,14 @@ export class Discord implements ChatPort {
     const { channelId, messageId: msg } = parseDcMessage(messageId)
     await boundary(this.client.rest.patch(`/channels/${channelId}/messages/${msg}`, { body: { components: [] } }), this.isThread(channelId))
     this.trackKeyboard(messageId, this.sentDm.get(messageId) ?? target?.dm ?? false, false)
+  }
+
+  // Sets a message's buttons and keeps its text (see clearButtons). An empty row list removes them.
+  async editKeyboard(messageId: MessageId, rows: Rows, target?: SendTarget): Promise<void> {
+    if (rows.length === 0) return this.clearButtons(messageId, target)
+    const { channelId, messageId: msg } = parseDcMessage(messageId)
+    await boundary(this.client.rest.patch(`/channels/${channelId}/messages/${msg}`, { body: { components: rowsToComponents(rows) } }), this.isThread(channelId))
+    this.trackKeyboard(messageId, this.sentDm.get(messageId) ?? target?.dm ?? false, true)
   }
 
   // Sets the reaction for a message's kind. Discord's PUT only adds, so the kind set before is removed first (the bot's own

@@ -6,7 +6,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync } from 
 import { dirname, join } from 'node:path'
 import { STATE_DIR } from '../config.ts'
 import { fileSize, redact } from '../brain/common.ts'
-import { atLeast, currentTrace, parseLogLine, type Level, type LogEntry } from '../brain/observe.ts'
+import { atLeast, currentMessageId, currentTrace, parseLogLine, type Level, type LogEntry } from '../brain/observe.ts'
 
 // Size-based rotation: a file reaches LOG_MAX_BYTES, becomes <file>.1 (older ones move up), and at most LOG_KEEP
 // rotated files are kept.
@@ -147,7 +147,8 @@ export function emit(level: Level, component: string, msg: string, fields: Recor
     if (state.file) {
       const safeFields: Record<string, unknown> = {}
       for (const [k, v] of Object.entries(fields)) if (!RESERVED.has(k) && v !== undefined) safeFields[k] = v
-      const rec = { ts, level, component, ...(trace ? { trace } : {}), msg: text, ...safeFields }
+      const mid = currentMessageId()
+      const rec = { ts, level, component, ...(trace ? { trace } : {}), msg: text, ...(mid !== undefined ? { message_id: mid } : {}), ...safeFields }
       try {
         routerFile().append(redact(JSON.stringify(rec), state.secrets) + '\n')
       } catch (e) {
@@ -208,8 +209,9 @@ function auditFile(): JsonlFile {
 // the flow is added when there is one.
 export function audit(event: Record<string, string | number | boolean>): void {
   const trace = currentTrace()
+  const mid = currentMessageId()
   try {
-    auditFile().append(JSON.stringify({ ts: new Date().toISOString(), ...(trace ? { trace } : {}), ...event }) + '\n')
+    auditFile().append(JSON.stringify({ ts: new Date().toISOString(), ...(trace ? { trace } : {}), ...(mid !== undefined ? { message_id: mid } : {}), ...event }) + '\n')
   } catch (e) {
     emit('error', 'audit', `audit write failed: ${errMsg(e)}`)
   }

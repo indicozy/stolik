@@ -13,6 +13,7 @@ import type { Router } from './core.ts'
 import { dropTopicNext, IDLE_WARN_MS, type IdleWarning } from './shared.ts'
 import type { Session } from './state.ts'
 import { inTopic, sendTarget } from './topics.ts'
+import { clearCloseButton } from './handlers/close-button.ts'
 import { advance } from './reactions.ts'
 import { sayStatus } from './send.ts'
 
@@ -39,6 +40,7 @@ export async function closeSession(router: Router, s: Session, reason: 'idle' | 
   router.closing.add(s.key)
   dropTopicNext(router, (n) => n.q.token === s.backendKey)
   clearWarning(router, s)
+  void clearCloseButton(router, s.key)
   // A closed session says so in its own notice; the "terminated before it finished answering" notice would repeat it.
   s.pendingTg = null
   s.phoneTurn = false

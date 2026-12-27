@@ -44,16 +44,23 @@ export function traceFromPayload(v: unknown): string | undefined {
   return isTraceId(v) ? v : undefined
 }
 
-// The trace of the flow running now. Set by runTraced; timers and awaits inside a flow keep it.
-const traceContext = new AsyncLocalStorage<string>()
+// The flow running now: its trace id and, for a flow about one inbound chat message, that message's id. Set by runTraced;
+// timers and awaits inside a flow keep it.
+type Flow = { trace: string; messageId?: string }
+const flowContext = new AsyncLocalStorage<Flow>()
 
 export function currentTrace(): string | undefined {
-  return traceContext.getStore()
+  return flowContext.getStore()?.trace
 }
 
-// Runs fn with `trace` as the current trace id (returns what fn returns).
-export function runTraced<T>(trace: string, fn: () => T): T {
-  return traceContext.run(trace, fn)
+// The chat message id of the flow running now, when it is about one message (undefined otherwise).
+export function currentMessageId(): string | undefined {
+  return flowContext.getStore()?.messageId
+}
+
+// Runs fn with `trace` as the current trace id, and `messageId` as the message it is about (returns what fn returns).
+export function runTraced<T>(trace: string, fn: () => T, messageId?: string): T {
+  return flowContext.run({ trace, messageId }, fn)
 }
 
 // ---------- log entries ----------

@@ -203,6 +203,8 @@ export interface ChatPort {
   // Removes a message's keyboard and leaves its text alone.
   // `target` names the chat when the adapter has no record of the message (for stored messages after a restart).
   clearButtons?(messageId: MessageId, target?: SendTarget): Promise<void>
+  // Sets a sent message's buttons and keeps its text. An empty row list removes them.
+  editKeyboard?(messageId: MessageId, rows: Rows, target?: SendTarget): Promise<void>
   // Whether a message was sent to the owner's DM (undefined when the adapter has no record of it).
   isDm?(messageId: MessageId): boolean | undefined
   // Answers a button tap (clears the spinner; `text` is the toast shown to the user).

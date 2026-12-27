@@ -2,6 +2,7 @@
 // to the home chat, the startable folders, starting a full session, recording a run's cost, and the quota gate. Buttons
 // it sends are laid out for the chat app (buttons capability), their data kept in the host's token table (tokens.ts),
 // and come back as `ax:<token>`, routed to the addon. The request handler is wired in app.ts.
+import { settle } from './outcome.ts'
 import { basename, join } from 'node:path'
 import type { ButtonPress, Inbound, ReactKind } from '../brain/chat-types.ts'
 import type { Capabilities, ChatId, MessageId, UserId } from '../brain/chat-types.ts'
@@ -340,6 +341,7 @@ export class AddonBridge implements UsagePort {
     const own = this.ownHold(addon, payload)
     if ('error' in own) return { ok: false, error: own.error }
     this.r.holds.take(own.id)
+    settle(this.r, own.hold.m, 'addon', { reason: `not sent on by ${addon}` })
     const s = this.r.registry.get(own.hold.sessionKey)
     if (s) track(this.r, s, own.id, 'done')
     else this.r.chat.react(own.id, 'done').catch(() => {})

@@ -44,11 +44,17 @@ export interface SocketConn {
   readonly destroyed: boolean
 }
 
+// A message the socket gate dropped: its reason, its type, the hook event name for a hook, and the names of the caller's
+// process chain (no arguments).
+export type GateDrop = { reason: string; type: string; hook?: string; chain: string[] }
+
 // What the backend hands the brain for each raw socket message and each closed connection. These are the protocol
 // messages of src/adapters/channel/protocol.ts (see the comment block at the top of claude-code.ts).
 export interface SocketHandler {
   message(conn: SocketConn, msg: any): void
   close(conn: SocketConn): void
+  // A message the socket gate dropped (optional: backends that do not log drops leave it out).
+  drop?(d: GateDrop): void
 }
 
 // One thing an agent session reports to the brain. The Claude Code backend maps its hooks and channel messages to

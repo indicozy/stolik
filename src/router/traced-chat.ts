@@ -119,6 +119,15 @@ export class TracedChat implements ChatPort {
     })
   }
 
+  // Keyboard-only edits: the caller reports a failure.
+  clearButtons(messageId: MessageId, target?: SendTarget): Promise<void> {
+    return this.inner.clearButtons?.(messageId, target) ?? Promise.resolve()
+  }
+
+  editKeyboard(messageId: MessageId, rows: Rows, target?: SendTarget): Promise<void> {
+    return this.inner.editKeyboard?.(messageId, rows, target) ?? Promise.resolve()
+  }
+
   // Topic management is not a message send: its failures are the caller's to report (the Logs topic must not feed back).
   createThread(name: string): Promise<ThreadId> {
     return this.inner.createThread(name)

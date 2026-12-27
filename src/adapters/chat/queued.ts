@@ -263,6 +263,11 @@ export class QueuedChat implements ChatPort {
     return this.run(this.editTarget(messageId), () => this.inner.editRows(messageId, body, laid.rows, priority), { priority, message: messageId })
   }
 
+  editKeyboard(messageId: MessageId, rows: Rows, target?: SendTarget): Promise<void> {
+    const laid = this.layoutRows(rows)
+    return this.run(this.editTarget(messageId, target), () => this.inner.editKeyboard?.(messageId, laid.rows, target) ?? Promise.resolve(), { message: messageId })
+  }
+
   clearButtons(messageId: MessageId, target?: SendTarget): Promise<void> {
     return this.run(this.editTarget(messageId, target), () => this.inner.clearButtons?.(messageId, target) ?? Promise.resolve(), { message: messageId })
   }

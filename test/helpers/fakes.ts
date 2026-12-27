@@ -246,6 +246,16 @@ export class FakeChat implements ChatPort {
     this.clearedKeyboards.push({ messageId, target })
   }
 
+  // Keyboard-only edits (editKeyboard), in call order. keyboardFails: every such edit throws.
+  readonly keyboards: Array<{ messageId: MessageId; rows: Rows; target?: SendTarget }> = []
+  keyboardFails = false
+
+  async editKeyboard(messageId: MessageId, rows: Rows, target?: SendTarget): Promise<void> {
+    this.refuse()
+    if (this.keyboardFails) throw new Error('keyboard edit refused')
+    this.keyboards.push({ messageId, rows, target })
+  }
+
   // Whether a message was sent to the DM (undefined when it was not sent here).
   isDm(messageId: MessageId): boolean | undefined {
     const m = this.sent.find((x) => x.id === messageId) ?? this.files.find((x) => x.id === messageId)
@@ -822,7 +832,7 @@ export function harness(opts: {
   profiles?: ResolvedProfiles
   // The backend registry (RouterDeps.backends). Absent: a profile with a backend is refused as not available here.
   backends?: Backends
-  idleCloseMinutes?: number; maxSpawnedSessions?: number; home?: string
+  idleCloseMinutes?: number; closeButton?: boolean; maxSpawnedSessions?: number; home?: string
   // The router's state and attachments folders (RouterDeps.stateDir, inboxDir) and the outbound file mode (outboundFiles).
   stateDir?: string; inboxDir?: string; outboundFiles?: 'denylist' | 'strict'
   // A second agent backend, registered as the 'opencode' kind (the Claude backend is always FakeAgent `agent`).
@@ -862,6 +872,7 @@ export function harness(opts: {
     inboxDir: opts.inboxDir,
     outboundFiles: opts.outboundFiles,
     idleCloseMinutes: opts.idleCloseMinutes,
+    closeButton: opts.closeButton,
     maxSpawnedSessions: opts.maxSpawnedSessions,
     socketPath: '/fake/router.sock',
     chat,

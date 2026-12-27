@@ -719,6 +719,15 @@ export class Telegram implements ChatPort {
     this.trackKeyboard(messageId, dm, false)
   }
 
+  // Sets a message's keyboard, keeping its text. An empty row list removes it.
+  async editKeyboard(messageId: MessageId, rows: Rows, target?: SendTarget): Promise<void> {
+    if (rows.length === 0) return this.clearButtons(messageId, target)
+    if (isE2eId(messageId)) return
+    const dm = this.sentDm.get(messageId) ?? target?.dm ?? false
+    await boundary(this.bot.api.editMessageReplyMarkup(this.chatOfMessage(messageId, target ?? {}), tgNum(messageId), { reply_markup: rowsKeyboard(rows) }))
+    this.trackKeyboard(messageId, dm, true)
+  }
+
   async react(messageId: MessageId, kind: ReactKind): Promise<void> {
     if (isE2eId(messageId)) return
     await boundary(this.bot.api.setMessageReaction(this.chatOfMessage(messageId), tgNum(messageId), [

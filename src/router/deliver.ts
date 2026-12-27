@@ -1,4 +1,5 @@
 // Router inbound-to-session delivery: media download and transcription, the send to a live session, the startable folders.
+import { clearCloseButton } from './handlers/close-button.ts'
 import { lstatSync, readdirSync, rmSync, rmdirSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -10,7 +11,8 @@ import { hasDbNumber, idFileStem } from '../adapters/store-ids.ts'
 import { inboxDir, voiceInboxPath } from './handlers/notes.ts'
 import type { VoiceEcho } from './voice-echo.ts'
 import { sendVoiceEcho, transcribeVoice } from './voice.ts'
-import { errMsg } from './log.ts'
+import { emit, errMsg } from './log.ts'
+import { noteProblem, settle, settleNotDelivered } from './outcome.ts'
 import { SESSION_BACKEND, say, traceInbound } from './send.ts'
 import { inboundTarget, sendTarget } from './topics.ts'
 import { MAX_INBOUND_BYTES, notConnected, metaSafe, type Prepared } from './shared.ts'
@@ -132,6 +134,13 @@ async function download(router: Router, m: Inbound, dest: string): Promise<void>
   }
 }
 
+// A download that failed: a warning line, and the message ends as failed when it is not delivered.
+async function failedDownload(router: Router, m: Inbound, e: unknown): Promise<void> {
+  emit('warn', 'download', `download failed: ${errMsg(e)}`)
+  noteProblem(m, 'download failed')
+  await say(router, `download failed: ${errMsg(e)}`, m.messageId, inboundTarget(router, m))
+}
+
 // An album (several files sent as one message): every file is downloaded; the body names them all.
 async function albumBody(router: Router, m: Inbound, routed: string, meta: Record<string, string>): Promise<string | null> {
   const paths: string[] = []
@@ -147,7 +156,7 @@ async function albumBody(router: Router, m: Inbound, routed: string, meta: Recor
       traceInbound(router, m.messageId, { attachments: f.rel ? [f.rel] : [] })
       paths.push(f.dest)
     } catch (e) {
-      await say(router, `download failed: ${errMsg(e)}`, m.messageId, inboundTarget(router, m))
+      await failedDownload(router, m, e)
     }
   }
   if (paths.length === 0) return null
@@ -174,6 +183,8 @@ export async function mediaBody(router: Router, m: Inbound, routed: string, meta
       try {
         echo = await transcribeVoice(router, m, dest)
       } catch (e) {
+        emit('warn', 'voice', `transcription failed: ${errMsg(e)}`)
+        noteProblem(m, 'transcription failed')
         await say(router, `transcription failed: ${errMsg(e)}`, m.messageId, inboundTarget(router, m))
         return null
       } finally {
@@ -203,7 +214,7 @@ export async function mediaBody(router: Router, m: Inbound, routed: string, meta
     meta.file_name = name
     return routed || `(${m.kind}: ${name})`
   } catch (e) {
-    await say(router, `download failed: ${errMsg(e)}`, m.messageId, inboundTarget(router, m))
+    await failedDownload(router, m, e)
     return null
   }
 }
@@ -297,6 +308,7 @@ function rememberDelivery(router: Router, messageId: MessageId, s: Session): voi
 
 export async function send(router: Router, s: Session, m: Inbound, p: Prepared, opts: { bypassGate?: boolean } = {}): Promise<boolean> {
   if (!router.agentFor(s.key).isConnected(s.key)) {
+    settle(router, m, 'failed', { session: s.name, reason: 'not connected' })
     await say(router, notConnected(s), m.messageId, inboundTarget(router, m))
     return false
   }
@@ -310,6 +322,7 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
   const content = (m.forwarded ? FORWARD_PREFIX : '') + withReplyQuote(m, p.body, linkedFor(router, m.text), isOwnReply(router, s, m) ? s : null)
   // The agent may hold no delivery for a session that is still starting: then the user is told, as for a lost connection.
   if (!router.agentFor(s.key).sendToSession(s.key, content, meta)) {
+    settle(router, m, 'failed', { session: s.name, reason: 'not connected' })
     await say(router, notConnected(s), m.messageId, inboundTarget(router, m))
     return false
   }
@@ -326,9 +339,11 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
     backend: SESSION_BACKEND,
   })
   markInbound(s, now)
+  void clearCloseButton(router, s.key)
   pushHistory(s, 'user', p.body, router.secrets)
   router.audit.event({ event: 'inbound', session: s.name, kind: m.kind, length: p.body.length, forwarded: m.forwarded, busy })
   track(router, s, m.messageId, busy ? 'queued' : 'seen')
+  settle(router, m, 'delivered', { session: s.name })
   return true
 }
 
@@ -354,12 +369,17 @@ async function holdForGate(router: Router, s: Session, m: Inbound, p: Prepared):
   if (!hit) return false
   router.holds.put({ sessionKey: s.key, m, p, addon: hit.addon, heldAt: router.clock.now() })
   track(router, s, m.messageId, 'held')
+  settle(router, m, 'queued', { session: s.name, reason: 'held by gate' })
   router.audit.event({ event: 'held', session: s.name, addon: hit.addon, kind: m.kind, length: p.body.length })
   return true
 }
 
 export async function deliver(router: Router, s: Session, m: Inbound, routed: string, prepared?: Prepared): Promise<void> {
-  if (!router.agentFor(s.key).isConnected(s.key)) return say(router, notConnected(s), m.messageId, inboundTarget(router, m))
+  if (!router.agentFor(s.key).isConnected(s.key)) {
+    settle(router, m, 'failed', { session: s.name, reason: 'not connected' })
+    return say(router, notConnected(s), m.messageId, inboundTarget(router, m))
+  }
   const p = prepared ?? (await prepare(router, m, routed))
   if (p) await send(router, s, m, p)
+  else settleNotDelivered(router, m)
 }
