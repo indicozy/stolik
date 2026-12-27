@@ -2,6 +2,7 @@
 // handler modules: src/router/handlers/* (events), send.ts, deliver.ts and spawn.ts (flows), shared.ts (types and
 // constants). The decisions live in those modules. The adapters are built by src/app.ts and arrive through
 // RouterDeps; this file imports no adapter module at run time.
+import { clearAllCloseButtons } from './handlers/close-button.ts'
 import type { PairingControl } from './pairing-control.ts'
 import { defaultStateDir, inboxDirOf, type OutboundFiles } from '../config.ts'
 import type { AddonsPort, AgentBackend, AgentKind, Audit, ChatLogPort, Clock, Logger, MlPort, PlatformPort, SocketConn, SocketHandler, StorePort } from '../ports.ts'
@@ -132,6 +133,8 @@ export type RouterDeps = {
   stopSession?: (name: string) => Promise<boolean>
   // Minutes a session may sit idle before it is closed (config idleCloseMinutes). 0: never. Default 60.
   idleCloseMinutes?: number
+  // The [Done, close] button under a session's last answer (config closeButton). Default on.
+  closeButton?: boolean
   // How many router-started sessions may run at once (config maxSpawnedSessions). Default 12.
   maxSpawnedSessions?: number
   // The resolved profiles (config, see brain/profiles.ts). Absent: the built-in claude and opencode profiles from claudeModel.
@@ -196,6 +199,11 @@ export class Router {
   stopSession: (name: string) => Promise<boolean> = async () => false
   // The idle close limit in minutes (see RouterDeps.idleCloseMinutes). 0 turns the idle sweep off.
   readonly idleCloseMinutes: number
+  // Whether answers get the [Done, close] button, the message that carries it per session, and the last answer message of
+  // the running turn per session (see handlers/close-button.ts).
+  readonly closeButton: boolean
+  readonly closeButtons = new Map<SessionKey, MessageId>()
+  readonly turnAnswers = new Map<SessionKey, MessageId>()
   // The cap on router-started sessions running at once (see RouterDeps.maxSpawnedSessions).
   readonly maxSpawnedSessions: number
   // Sessions being closed (closeSession). Kept until the session leaves the registry, so a second close or a new idle
@@ -351,6 +359,7 @@ export class Router {
     if (deps.quotaRefusal) this.quotaRefusal = deps.quotaRefusal
     if (deps.stopSession) this.stopSession = deps.stopSession
     this.idleCloseMinutes = deps.idleCloseMinutes ?? 60
+    this.closeButton = deps.closeButton ?? true
     this.maxSpawnedSessions = deps.maxSpawnedSessions ?? 12
   }
 
@@ -511,7 +520,7 @@ export class Router {
     this.addons?.beginStop?.()
     // Open approval prompts say the answer is at the desk (their buttons would otherwise outlive the router). The edits
     // are urgent, so they go out ahead of the normal queue; the wait is bounded by the drain deadline.
-    await this.withinDeadline(closeOpenApprovals(this), deadline)
+    await this.withinDeadline(Promise.all([closeOpenApprovals(this), clearAllCloseButtons(this)]).then(() => {}), deadline)
     // Stop polling first: aborting the long poll leaves unconfirmed updates on Telegram's side, so the
     // next router instance receives them instead of them being lost during the restart.
     await this.chat.stop().catch((e: unknown) => this.logger.log(`telegram stop: ${errMsg(e)}`))

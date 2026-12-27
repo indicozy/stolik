@@ -371,6 +371,7 @@ export async function buildRouter(cfg: Config): Promise<Router> {
     outboundFiles: tg.outboundFiles,
     startWhenNoSession: tg.startWhenNoSession,
     idleCloseMinutes: tg.idleCloseMinutes,
+    closeButton: tg.closeButton,
     maxSpawnedSessions: tg.maxSpawnedSessions,
     askDelay: tg.askDelay,
     claudeModel: tg.claudeModel,

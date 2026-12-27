@@ -17,6 +17,7 @@ import { logSessionOut, syncPendingMarker } from '../approvals.ts'
 import { sendTarget } from '../topics.ts'
 import { parseVoiceCallback } from '../voice-echo.ts'
 import { onVoiceCallback } from '../voice.ts'
+import { onCloseButton, parseCloseButton } from './close-button.ts'
 import { onIdleKeepOpen, parseIdleKeepCallback } from '../close.ts'
 
 export async function onCallback(router: Router, cb: ButtonPress): Promise<void> {
@@ -56,6 +57,8 @@ export async function onCallback(router: Router, cb: ButtonPress): Promise<void>
   // Before parseCallbackData: the idle warning's [Keep open] (close.ts).
   const idleKeep = parseIdleKeepCallback(cb.data)
   if (idleKeep !== null) return onIdleKeepOpen(router, cb, idleKeep)
+  const done = parseCloseButton(cb.data)
+  if (done !== null) return onCloseButton(router, cb, done)
   const parsed = parseCallbackData(cb.data)
   if (!parsed) return router.chat.ackButton(cb.pressId).catch(() => {})
   if (parsed.behavior === 'more') {

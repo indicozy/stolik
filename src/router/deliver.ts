@@ -1,4 +1,5 @@
 // Router inbound-to-session delivery: media download and transcription, the send to a live session, the startable folders.
+import { clearCloseButton } from './handlers/close-button.ts'
 import { lstatSync, readdirSync, rmSync, rmdirSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -326,6 +327,7 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
     backend: SESSION_BACKEND,
   })
   markInbound(s, now)
+  void clearCloseButton(router, s.key)
   pushHistory(s, 'user', p.body, router.secrets)
   router.audit.event({ event: 'inbound', session: s.name, kind: m.kind, length: p.body.length, forwarded: m.forwarded, busy })
   track(router, s, m.messageId, busy ? 'queued' : 'seen')

@@ -19,6 +19,8 @@ stolik runs as a router on your machine, next to your sessions. It does not run 
 
 See the [install guide](https://stolik.indicozy.dev/docs/install/).
 
+When a session you started from the chat finishes its answer, the answer gets a **Done, close** button. Tap it to close the session, the same as `/close`. Set `closeButton` to `false` in the config to turn it off.
+
 ## opencode
 
 stolik can also run opencode sessions. To start one, send `oc <project>: <message>` in the chat. `oc`, `opencode` and `new oc` work the same way. The new-session buttons then include `opencode` (full access) and `opencode plan` (read-only), next to the Claude Code buttons. Each opencode session runs its own `opencode serve` in tmux. The owner's chat messages go to that server as prompts.
