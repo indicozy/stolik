@@ -9,8 +9,8 @@ import type { ButtonPress, ChatId } from '../src/brain/chat-types.ts'
 import { ASK_EXPIRE_MS, next } from '../src/brain/inbox.ts'
 import type { MessagesStore } from '../src/brain/messages-types.ts'
 import { makeIntake, type IntakeMode } from '../src/router/intake.ts'
-import { SESSIONS_BACK_MS } from '../src/router/replay.ts'
-import { FakeAgent, FakeConn, FakeStore, flush, harness, textFrom } from './helpers/fakes.ts'
+import { SAME_SESSION_MS, SESSIONS_BACK_MS } from '../src/router/replay.ts'
+import { FakeAgent, FakeConn, FakeStore, flush, harness, textFrom, writeDownload } from './helpers/fakes.ts'
 
 const PROJ = `${process.env.HOME ?? '/home'}/proj-late`
 const GROUP = tgChat(-1001234567890)
@@ -550,4 +550,78 @@ test('a message for a start queued with the same rights joins it, both arrive on
   assert.equal(got(h).filter((c) => c.includes('old')).length, 1, 'the old message arrives once')
   assert.equal(got(h).filter((c) => c.includes('fix it')).length, 1, 'the new message arrives once')
   assert.equal(rec.specs.length, 1, 'still one start')
+})
+
+test('a file held in its download for a read-only session is refused when a start with other rights is queued in its folder, and reaches no session', async () => {
+  const s = newStore()
+  const first = await run(s)
+  first.chat.onInbound(() => never)
+  void first.chat.inbound(textFrom('', { messageId: tgMsg(10), kind: 'file', fileRef: 'f1', fileName: 'doc.txt', fileSize: 10 }))
+  await flush()
+  meantFor(s, 10, { profile: 'claude', readOnly: true }, first.clock.now())
+  // The download of the file is held until the test lets it go.
+  let release: () => void = () => {}
+  const held = new Promise<void>((done) => { release = done })
+  const rec = recording()
+  const h = await run(s, {
+    late: 11 * MIN,
+    before: (hh) => {
+      rec.before(hh)
+      const chat = hh.chat as unknown as { download: (ref: string, dest: string) => Promise<void> }
+      chat.download = async (ref: string, dest: string) => {
+        await held
+        await writeDownload(ref, dest)
+      }
+    },
+  })
+  await pass(h, SESSIONS_BACK_MS)
+  const notice = askedNotice(h, 'more than 10 minutes old')
+  assert.ok(notice, 'the owner is asked')
+  await tap(h, notice.opts?.rows?.[0]?.[0]?.data ?? '', notice.id, 'pq3')
+  await flush()
+  await h.chat.inbound(textFrom('new proj-late @claude: fix it', { messageId: tgMsg(60) }))
+  await flush()
+  assert.equal(rec.specs.length, 1, 'the full-rights start is queued while the download is held')
+  release()
+  await pass(h, 2000)
+  assert.ok(h.chat.sent.some((m) => m.text === OTHER_STARTING_TEXT), 'the owner is told')
+  assert.equal(row(s, 10)?.state, 'refused', 'the file is refused')
+  assert.equal(rec.specs.length, 1, 'still one start')
+  await connect(h, { claudePid: 4343 })
+  await pass(h, SESSIONS_BACK_MS)
+  assert.equal(got(h).filter((c) => c.includes('doc')).length, 0, 'the file is in no session')
+})
+
+test('a hand-over cut off in the delivery is not given to the same conversation under another process with unknown rights, and the owner is asked once', async () => {
+  const s = newStore()
+  const first = await run(s)
+  await connect(first)
+  // The hand-over is cut off in the delivery: the router stops there, and the row stays in that step.
+  first.agent.sendToSession = () => { throw new Error('stopped here') }
+  const noted = first.intake.noteOutcome
+  first.intake.noteOutcome = () => {}
+  first.intake.settle = () => {}
+  await first.chat.inbound(textFrom('do it', { messageId: tgMsg(10) })).catch(() => {})
+  assert.ok(noted)
+  assert.deepEqual([row(s, 10)?.state, row(s, 10)?.step], ['routed', 'deliver'])
+  // The row knows the conversation it was going to.
+  const r = row(s, 10)
+  assert.ok(r?.target, 'the row has its target')
+  s.patch(r.id, { target: { ...r.target, backendSessionId: 'conv-1' } }, first.clock.now())
+
+  // After the restart the same conversation connects under another process, and its rights are not known.
+  const h = await run(s)
+  await connect(h, { claudePid: 4343 })
+  const other = h.router.registry.list()[0]
+  assert.ok(other, 'the other process is registered')
+  other.backendSessionId = 'conv-1'
+  await pass(h, SAME_SESSION_MS - 5000)
+  assert.deepEqual(got(h), [], 'not given to the other process while it may still be the one back')
+  await pass(h, 10000)
+  assert.deepEqual(got(h), [], 'not given to it after the wait either')
+  assert.equal(h.chat.sent.filter((m) => m.text.includes('did not come back')).length, 1, 'the owner is asked once')
+
+  const again = await run(s)
+  await pass(again, SAME_SESSION_MS + 1000)
+  assert.equal(again.chat.sent.filter((m) => m.text.includes('did not come back')).length, 0, 'the owner is not asked twice')
 })

@@ -453,3 +453,16 @@ test('a store opened and closed next to a messages.db leaves messages.db and its
     box.cleanup()
   }
 })
+
+test('a row cut off in the delivery, and a trace with no row of another version: nothing is delivered by itself, and the owner is told it may have arrived already', async () => {
+  const s = newStore()
+  await cutDelivery(s)
+  // Another version handled a message in between, and wrote no row for it.
+  tracesOf(s).recordTrace({ messageId: tgMsg(11), dir: 'in', trace: 'other-build', at: (row(s, 10)?.receivedAt ?? 0) + 1000 })
+  const h = await run(s)
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS)
+  assert.deepEqual(got(h), [], 'nothing is delivered by itself')
+  assert.equal(h.chat.sent.filter((m) => m.text.includes('ran in between. This may have arrived already')).length, 1, 'the open message gets its own line, with the gap text')
+  assert.equal(row(s, 10)?.state, 'waiting', 'the row stays open for the owner')
+})
