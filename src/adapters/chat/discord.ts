@@ -20,7 +20,8 @@ import {
   type GatewayGuildDeleteDispatchData,
   type GatewayMessageCreateDispatchData,
 } from 'discord-api-types/v10'
-import { ChatError, type Capabilities, type ChatEvent, type ChatId, type ButtonPress, type ChatPort, type ChatRef, type Inbound, type MessageId, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type ThreadId } from '../../brain/chat-types.ts'
+import { ChatError, type Capabilities, type ChatEvent, type ChatId, type ButtonPress, type ChatPort, type ChatRef, type Inbound, type IntakeFn, type MessageId, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type ThreadId } from '../../brain/chat-types.ts'
+import type { IntakeItem } from '../../brain/messages-types.ts'
 import type { Check } from '../../brain/observe.ts'
 import { ChunkSendError } from '../../brain/outbound-queue.ts'
 import type { Verdict } from '../../brain/pairing.ts'
@@ -207,6 +208,8 @@ export class Discord implements ChatPort {
   private readonly now: () => number
   private inboundCb: ((m: Inbound) => Promise<void>) | null = null
   private callbackCb: ((c: ButtonPress) => Promise<void>) | null = null
+  // Asked about every update the owner gate lets through, before anything else happens to it (see admitted).
+  private intakeFn: IntakeFn | null = null
   private chatEventCb: ((e: ChatEvent) => Promise<void>) | null = null
   private startedCb: (() => void) | null = null
   private keyboardsCb: ((list: Array<{ messageId: MessageId; dm: boolean }>) => void) | null = null
@@ -259,6 +262,10 @@ export class Discord implements ChatPort {
 
   onInbound(fn: (m: Inbound) => Promise<void>): void {
     this.inboundCb = fn
+  }
+
+  setIntake(fn: IntakeFn): void {
+    this.intakeFn = fn
   }
 
   onButton(fn: (c: ButtonPress) => Promise<void>): void {
@@ -339,8 +346,23 @@ export class Discord implements ChatPort {
     }
     const inbound = inboundOf(msg, chat, owner)
     if (!inbound) return
+    const key = `dc:m:${msg.channel_id}:${msg.id}`
+    if (!this.admitted({ kind: 'message', intakeKey: key, inbound, albumKey: null })) return
+    if (this.intakeFn) inbound.intakeKeys = [key]
     this.rememberChat(inbound.messageId, chat.kind === 'dm')
     this.receive(chat, inbound)
+  }
+
+  // The intake's verdict on one update, asked before anything else happens to it. 'handle' lets it go on; 'drop' and a
+  // throw (logged) end its handling. With no intake set every update goes on.
+  private admitted(item: IntakeItem): boolean {
+    if (!this.intakeFn) return true
+    try {
+      return this.intakeFn(item) === 'handle'
+    } catch (e) {
+      log(`intake error: ${errMsg(e)}`)
+      return false
+    }
   }
 
   // A DM from someone other than the owner while pairing is on: the text may be the pairing code (decision 10).
@@ -380,16 +402,20 @@ export class Discord implements ChatPort {
     if (!user || this.ownerId === null || user.id !== this.ownerId) return
     if (press.guild_id) await this.channelInfo(press.channel_id)
     const chat = chatRefOf({ channel_id: press.channel_id, guild_id: press.guild_id }, this.binding, (id) => this.index.get(id))
+    const tap: ButtonPress = {
+      pressId: i.id,
+      data: data.custom_id,
+      message: press.message ? dcMsg(press.channel_id, press.message.id) : null,
+      from: dcUser(user.id),
+      chat,
+    }
+    const key = `dc:c:${i.id}`
+    if (!this.admitted({ kind: 'press', intakeKey: key, press: tap })) return
+    if (this.intakeFn) tap.intakeKeys = [key]
     this.prunePresses()
     this.presses.set(i.id, { token: i.token, appId: i.application_id, at: this.now() })
     if (this.callbackCb) {
-      this.callbackCb({
-        pressId: i.id,
-        data: data.custom_id,
-        message: press.message ? dcMsg(press.channel_id, press.message.id) : null,
-        from: dcUser(user.id),
-        chat,
-      }).catch((e: unknown) => log(`button error: ${errMsg(e)}`))
+      this.callbackCb(tap).catch((e: unknown) => log(`button error: ${errMsg(e)}`))
     }
   }
 
