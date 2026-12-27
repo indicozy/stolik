@@ -20,6 +20,7 @@ import type { ChatPort } from '../../src/brain/chat-types.ts'
 import { tgGroupLink, tgMsg, tgNum, tgThread } from '../../src/adapters/chat/tg-ids.ts'
 import type { ChatId, ThreadId } from '../../src/brain/chat-types.ts'
 import { Router, type DeskPort } from '../../src/router/core.ts'
+import type { TraceSink } from '../../src/router/traced-chat.ts'
 import type { E2e } from '../../src/router/e2e.ts'
 import type { ResolvedProfiles } from '../../src/brain/profiles.ts'
 import type { Backends } from '../../src/router/backends.ts'
@@ -905,6 +906,8 @@ export function harness(opts: {
   discord?: boolean
   // The opencode desk port for /oc and /close (a stub in the test). Absent: the desk is off.
   desk?: DeskPort
+  // The message store the router uses in place of the fake, with the same object as its trace sink. Absent: FakeStore.
+  store?: StorePort & TraceSink
 } = {}): {
   router: Router
   chat: FakeChat
@@ -939,7 +942,8 @@ export function harness(opts: {
     maxSpawnedSessions: opts.maxSpawnedSessions,
     socketPath: '/fake/router.sock',
     chat,
-    store,
+    store: opts.store ?? store,
+    traces: opts.store,
     platform,
     agent,
     ml,

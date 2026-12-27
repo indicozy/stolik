@@ -9,6 +9,7 @@ import type {
 } from '../brain/messages-types.ts'
 import type { Outcome } from './outcome.ts'
 import type { Inbound, IntakeFn } from '../brain/chat-types.ts'
+import { crashPoint } from './crashpoint.ts'
 
 // shadow: what happens to each update is only written down. on: a start also goes on with what the last run left open.
 export type IntakeMode = 'off' | 'shadow' | 'on'
@@ -148,7 +149,9 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
     const key = item.intakeKey
     let v: IntakeVerdict
     try {
+      crashPoint('intake:before-insert')
       v = store.intake(item, deps.now())
+      crashPoint('intake:after-insert')
     } catch (e) {
       return isDiskError(e) ? diskFailure(key, e) : badItem(item, e)
     }

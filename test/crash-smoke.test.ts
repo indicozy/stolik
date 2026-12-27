@@ -1,5 +1,5 @@
-// The crash harness, smoke level: a real SIGKILL at a named point, a restart on the same folder, and the checks on what
-// is left. Each child is a separate process; the parent keeps the fake chat and the fake agent.
+// The mechanism of the crash harness: a child is killed at a named point, restarted, and the journal and the message
+// store show one row per message. The five scenarios are in test/crash-inbox.test.ts.
 import './helpers/isolate.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -9,55 +9,36 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { ISOLATED_ROOT } from './helpers/isolate.ts'
 import { launchChild, runScenario } from './crash/run.ts'
-import { World } from './crash/world.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
 test('death after the insert: one row after the restart, and the update is given again', async () => {
-  const r = await runScenario({
-    name: 'intake:after-insert',
-    script: [{ t: 'update', key: 'u1', text: 'hello' }],
-    crashAt: 'intake:after-insert',
-    expect: {},
-  })
+  const r = await runScenario({ name: 'intake:after-insert', texts: ['hello'], crashAt: 'intake:after-insert' })
   assert.equal(r.signal, 'SIGKILL')
-  assert.deepEqual(r.rows.map(row => row.key), ['u1'])
-  assert.deepEqual(r.given, ['u1', 'u1'], 'the first run never confirmed u1, so it is given again')
-  assert.deepEqual(r.confirmedUpTo, 1)
+  assert.equal(r.rows.length, 1, 'one row for one message')
+  assert.deepEqual(r.given, [1, 1], 'the first start never confirmed the update, so it is given again')
+  assert.equal(r.confirmedUpTo, 1)
 })
 
 test('death before the insert: the update is given again and ends as one row', async () => {
-  const r = await runScenario({
-    name: 'intake:before-insert',
-    script: [{ t: 'update', key: 'u1', text: 'hello' }],
-    crashAt: 'intake:before-insert',
-    expect: {},
-  })
+  const r = await runScenario({ name: 'intake:before-insert', texts: ['hello'], crashAt: 'intake:before-insert' })
   assert.equal(r.signal, 'SIGKILL')
-  assert.deepEqual(r.rows.map(row => row.key), ['u1'])
-  assert.deepEqual(r.given, ['u1', 'u1'])
+  assert.equal(r.rows.length, 1)
+  assert.deepEqual(r.given, [1, 1])
 })
 
 test('the n-th pass is the one that kills: the confirmed update stays, the next one is given again', async () => {
-  const r = await runScenario({
-    name: 'intake:after-insert:2',
-    script: [
-      { t: 'update', key: 'u1', text: 'first' },
-      { t: 'update', key: 'u2', text: 'second' },
-    ],
-    crashAt: 'intake:after-insert:2',
-    expect: {},
-  })
+  const r = await runScenario({ name: 'intake:after-insert:2', texts: ['first', 'second'], crashAt: 'intake:after-insert:2' })
   assert.equal(r.signal, 'SIGKILL')
-  assert.deepEqual(r.rows.map(row => row.key), ['u1', 'u2'])
-  assert.deepEqual(r.given, ['u1', 'u2', 'u2'])
+  assert.equal(r.rows.length, 2)
+  assert.deepEqual(r.given, [1, 2, 2])
   assert.equal(r.confirmedUpTo, 2)
 })
 
 test('a state folder outside the temp folder: the child refuses, and nothing is created', async () => {
   const outside = [join(dirname(ISOLATED_ROOT), `crash-outside-${process.pid}`), `${ISOLATED_ROOT}-sibling`]
   for (const dir of outside) {
-    const r = await launchChild(dir, new World())
+    const r = await launchChild(dir, [{ id: 1, text: 'hello' }])
     assert.equal(r.code, 2, 'the child exits with an error')
     assert.equal(r.signal, null)
     assert.match(r.stderr, /refused/)
