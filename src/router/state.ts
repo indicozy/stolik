@@ -689,16 +689,23 @@ export function isInsideDir(real: string, base: string): boolean {
 }
 
 const DENY_DIRS = ['.ssh', '.gnupg', '.aws', '.kube', '.docker', '.config/gcloud', '.password-store']
-const DENY_EXACT = ['.claude.json', '.claude/.credentials.json']
+const DENY_EXACT = ['.claude.json', '.claude/.credentials.json', '.config/gh/hosts.yml']
+// Matched on the file name alone, so a copy in another folder is refused too.
 const DENY_BASENAME: RegExp[] = [
   /^\.env/i,
   /\.(pem|key|p12|pfx|kdbx)$/i,
   /^id_(rsa|ed25519|ecdsa|dsa)/i,
-  /stolik\.env|telegram-notify\.env/i,
+  /stolik\.env|telegram-notify\.env|tg-bridge\.env/i,
+  /^\.(netrc|git-credentials|npmrc)$/i,
+  /^\.?(bash|zsh|sh|python|node_repl|psql|mysql|sqlite3?)_history$/i,
+  /^\.histfile$/i,
+  // The router's database (stolik.db, the legacy tg-bridge.db) with its -wal, -shm and .bak-v<n> copies.
+  /^(stolik|tg-bridge)\.db([-.].*)?$/i,
 ]
 
-// Outbound file denylist. `real` is the realpath of the file, `home` the user's home dir.
-export function fileAllowed(real: string, home: string): { ok: true } | { ok: false; reason: string } {
+// Outbound file denylist. `real` is the realpath of the file, `home` the user's home dir. `secretFiles` are the realpaths
+// of the secrets files the router reads (the resolved secrets file and the legacy one): a file is refused when it is one.
+export function fileAllowed(real: string, home: string, secretFiles: readonly string[] = []): { ok: true } | { ok: false; reason: string } {
   const h = home.endsWith('/') ? home.slice(0, -1) : home
   for (const d of DENY_DIRS) {
     if (isInsideDir(real, `${h}/${d}`)) return { ok: false, reason: `refused: inside ~/${d}` }
@@ -706,6 +713,7 @@ export function fileAllowed(real: string, home: string): { ok: true } | { ok: fa
   for (const e of DENY_EXACT) {
     if (real === `${h}/${e}`) return { ok: false, reason: `refused: ~/${e} holds credentials` }
   }
+  if (secretFiles.includes(real)) return { ok: false, reason: 'refused: the router secrets file' }
   const base = basename(real)
   for (const re of DENY_BASENAME) {
     if (re.test(base)) return { ok: false, reason: 'refused: file looks like a secret or credential file' }

@@ -173,6 +173,14 @@ test('a file sent by a session goes into its topic', async () => {
   assert.equal(file.chat, 'group')
 })
 
+test('a session reply never attaches the legacy secrets file', async () => {
+  const { chat, agent, conn, platform } = await groupWithSession()
+  platform.files.set(`${HOME}/.config/tg-bridge.env`, { isFile: true, size: 10 })
+  agent.receive(conn, { t: 'reply', reqId: 'r3', text: '', files: [`${HOME}/.config/tg-bridge.env`], kind: 'response' })
+  await flush()
+  assert.equal(chat.files.find((f) => f.path.endsWith('tg-bridge.env')), undefined)
+})
+
 test('a permission prompt goes into the session topic', async () => {
   const { chat, platform, agent, conn } = await groupWithSession()
   platform.away = true

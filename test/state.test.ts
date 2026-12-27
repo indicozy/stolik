@@ -649,6 +649,29 @@ test('fileAllowed refuses credential dirs, exact credential files and secret-loo
   assert.equal(fileAllowed(`${HOME}/.sshx/file.txt`, HOME).ok, true)
 })
 
+test('fileAllowed refuses the router secrets file, the legacy one, credential files, history and the state databases', () => {
+  const deny = (p: string, secrets: string[] = []) => fileAllowed(p, HOME, secrets).ok
+  assert.equal(deny(`${HOME}/Documents/x.png`), true)
+  assert.equal(deny(`${HOME}/vault/keys.txt`, [`${HOME}/vault/keys.txt`]), false, 'the resolved secrets file, wherever it is')
+  assert.equal(deny(`${HOME}/vault/keys.txt`), true, 'the same file is allowed when it is not the secrets file')
+  assert.equal(deny(`${HOME}/.config/tg-bridge.env`), false, 'the legacy secrets file')
+  assert.equal(deny(`${HOME}/copy/tg-bridge.env`), false, 'a copy of the legacy secrets file elsewhere')
+  assert.equal(deny(`${HOME}/.netrc`), false)
+  assert.equal(deny(`${HOME}/proj/.netrc`), false, 'a copy elsewhere')
+  assert.equal(deny(`${HOME}/.git-credentials`), false)
+  assert.equal(deny(`${HOME}/.npmrc`), false)
+  assert.equal(deny(`${HOME}/proj/.npmrc`), false, 'a copy elsewhere')
+  assert.equal(deny(`${HOME}/.config/gh/hosts.yml`), false)
+  assert.equal(deny(`${HOME}/.config/gh/config.yml`), true)
+  assert.equal(deny(`${HOME}/.bash_history`), false)
+  assert.equal(deny(`${HOME}/.zsh_history`), false)
+  assert.equal(deny(`${HOME}/.local/state/stolik/stolik.db`), false)
+  assert.equal(deny(`${HOME}/.local/state/stolik/stolik.db-wal`), false)
+  assert.equal(deny(`${HOME}/.local/state/stolik/stolik.db-shm`), false)
+  assert.equal(deny(`${HOME}/.local/state/stolik/stolik.db.bak-v3`), false)
+  assert.equal(deny(`${HOME}/proj/tg-bridge.db`), false, 'the legacy database name, a copy elsewhere')
+})
+
 test('isInsideDir requires a path boundary', () => {
   assert.equal(isInsideDir('/p/a/b', '/p/a'), true)
   assert.equal(isInsideDir('/p/a', '/p/a'), true)
