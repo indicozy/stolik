@@ -1,5 +1,6 @@
 // Remind item store: a JSON file written atomically, and the due logic. An item fires once when it is due; a once item is
-// then dropped, a repeating item gets its next future run. A missed run is never replayed: it fires once, marked late.
+// then dropped, a repeating item gets its next future run. A reminder missed for a while fires once, marked late. A task
+// missed for longer than its catch-up window is not fired: it is asked about (an open question, `missed`), see takeDue.
 import { randomBytes } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -13,6 +14,8 @@ export type Item = {
   nextRun: number
   createdAt: number
   dir?: string
+  // The due time of a missed task run that is still open as a question. Set means the item is asked about, not fired.
+  missed?: number
 }
 
 // A fire more than this past its due time is marked late in the message.
@@ -38,7 +41,8 @@ function isItem(v: unknown): v is Item {
     isSchedule(i.schedule) &&
     typeof i.nextRun === 'number' &&
     typeof i.createdAt === 'number' &&
-    (i.dir === undefined || typeof i.dir === 'string')
+    (i.dir === undefined || typeof i.dir === 'string') &&
+    (i.missed === undefined || typeof i.missed === 'number')
   )
 }
 
@@ -84,21 +88,67 @@ export function saveItems(path: string, items: Item[]): void {
   renameSync(tmp, path)
 }
 
-// Items due at `now`. Each due item fires once (`late` when more than LATE_MS past due). A once item is dropped after it
-// fires; a cron item is kept with its next run after `now` (dropped if there is none). Not-due items are kept unchanged.
-export function takeDue(items: Item[], now: number): { fire: Array<{ item: Item; late: boolean }>; keep: Item[] } {
+const CATCH_UP_MIN_MS = 120_000
+const CATCH_UP_MAX_MS = 2 * 3_600_000
+
+// How late a task may run and still fire: half its interval, from two minutes to two hours. A once task has no interval,
+// so two hours.
+export function catchUpMs(item: Item): number {
+  if (item.schedule.kind === 'once') return CATCH_UP_MAX_MS
+  const next = nextRun(item.schedule, item.nextRun)
+  if (next === null) return CATCH_UP_MAX_MS
+  return Math.min(CATCH_UP_MAX_MS, Math.max(CATCH_UP_MIN_MS, (next - item.nextRun) / 2))
+}
+
+// Items due at `now`. Each due reminder fires once (`late` when more than LATE_MS past due). A due task fires once, unless
+// it is more than catchUpMs late: then it is asked about instead (`ask`), and kept with `missed` set to its due time. A
+// repeating task moves to its next future run at once, so the question never blocks it; a once task keeps its time.
+// A once item with an open question is kept as it is, never fired by itself. A repeating item with an open question fires
+// on its next run, which clears the marker. A once item is dropped after it fires; a cron item is kept with its next run
+// after `now` (dropped if there is none). Not-due items are kept unchanged.
+export function takeDue(
+  items: Item[],
+  now: number,
+): { fire: Array<{ item: Item; late: boolean }>; ask: Item[]; keep: Item[] } {
   const fire: Array<{ item: Item; late: boolean }> = []
+  const ask: Item[] = []
   const keep: Item[] = []
   for (const item of items) {
-    if (item.nextRun > now) {
+    if (item.nextRun > now || (item.missed !== undefined && item.schedule.kind === 'once')) {
       keep.push(item)
       continue
     }
-    fire.push({ item, late: now - item.nextRun > LATE_MS })
     const next = nextRun(item.schedule, now)
-    if (next !== null) keep.push({ ...item, nextRun: next })
+    if (item.kind === 'task' && now - item.nextRun > catchUpMs(item)) {
+      const marked: Item = { ...item, nextRun: next ?? item.nextRun, missed: item.nextRun }
+      ask.push(marked)
+      keep.push(marked)
+      continue
+    }
+    fire.push({ item, late: now - item.nextRun > LATE_MS })
+    if (next !== null) {
+      const again: Item = { ...item, nextRun: next }
+      delete again.missed
+      keep.push(again)
+    }
   }
-  return { fire, keep }
+  return { fire, ask, keep }
+}
+
+// The owner's answer to an open question. `due` is the missed run to start on Run now (the marker removed). `keep` is the
+// store after the answer: a once item is dropped, a repeating item stays with its next run (already moved when it was
+// asked). Null when no question is open for the id, so a press on an old button does nothing.
+export function answerMissed(items: Item[], id: string): { due: Item; keep: Item[] } | null {
+  const item = items.find((i) => i.id === id && i.missed !== undefined)
+  if (!item) return null
+  const due: Item = { ...item }
+  delete due.missed
+  const keep: Item[] = []
+  for (const i of items) {
+    if (i !== item) keep.push(i)
+    else if (item.schedule.kind !== 'once') keep.push(due)
+  }
+  return { due, keep }
 }
 
 // A short random id for an item (also used in button data, so it stays 8 characters).

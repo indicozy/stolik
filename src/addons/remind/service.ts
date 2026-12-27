@@ -6,7 +6,7 @@ import { BUTTON_DATA_MAX } from '../../addons-host/tokens.ts'
 import type { AddonPeer, Handler } from '../sdk.ts'
 import { buildParsePrompt, checkParse } from './parse.ts'
 import { describeSchedule, fmtWhen, nextRun as nextRunOf, type Schedule } from './cron.ts'
-import { newId, loadItems, saveItems, takeDue, type Item } from './store.ts'
+import { answerMissed, newId, loadItems, saveItems, takeDue, type Item } from './store.ts'
 
 export const PARSE_FAILED = "Couldn't read a time from that. Try e.g. /remind tomorrow 9:00 call mom"
 const PENDING_MS = 15 * 60_000
@@ -207,12 +207,26 @@ export function remindHandlers(peer: AddonPeer, deps: RemindDeps): Record<string
     if (!spawn?.ok) await send(`Task failed to start: ${item.text} (${spawn?.error ?? 'no answer'})`)
   }
 
-  // Saves the rest of the store before anything is sent, so a crash never fires an item twice. Each fire has its own
-  // try, so one failed send does not stop the others.
+  // The question for a missed task run: Run now starts it, Skip drops the question.
+  const askMissed = (item: Item): Promise<unknown> =>
+    send(`Task missed: ${item.text} (was due ${fmtWhen(item.missed ?? item.nextRun)})`, [
+      [btn('Run now', `r:${item.id}`), btn('Skip', `x:${item.id}`)],
+    ])
+
+  // Puts an item back as it was loaded, when its question did not go out, so the next tick asks again.
+  function restore(loaded: Item[], id: string): void {
+    const original = loaded.find((i) => i.id === id)
+    if (!original) return
+    saveItems(deps.path, loadItems(deps.path).map((i) => (i.id === id ? original : i)))
+  }
+
+  // Saves the rest of the store before anything is sent, so a crash never fires an item twice. Each fire and each question
+  // has its own try, so one failed send does not stop the others.
   async function fireDue(): Promise<void> {
     const now = deps.now()
-    const { fire, keep } = takeDue(loadItems(deps.path), now)
-    if (fire.length === 0) return
+    const loaded = loadItems(deps.path)
+    const { fire, ask, keep } = takeDue(loaded, now)
+    if (fire.length === 0 && ask.length === 0) return
     saveItems(deps.path, keep)
     for (const { item, late } of fire) {
       try {
@@ -221,6 +235,31 @@ export function remindHandlers(peer: AddonPeer, deps: RemindDeps): Record<string
         log(`firing "${item.text}" failed: ${errText(e)}`)
       }
     }
+    for (const item of ask) {
+      try {
+        await askMissed(item)
+      } catch (e) {
+        restore(loaded, item.id)
+        log(`asking about "${item.text}" failed: ${errText(e)}`)
+      }
+    }
+  }
+
+  // Run now: the question is answered and the missed run starts. A repeating task keeps the next run it already has.
+  function runMissed(id: string): string {
+    const answer = answerMissed(loadItems(deps.path), id)
+    if (!answer) return 'Already answered'
+    saveItems(deps.path, answer.keep)
+    fireOne(answer.due, false, deps.now()).catch((e: unknown) => log(`running "${answer.due.text}" failed: ${errText(e)}`))
+    return 'Running now'
+  }
+
+  // Skip: the question is answered and nothing runs. A repeating task keeps its next run; a once task is dropped.
+  function skipMissed(id: string): string {
+    const answer = answerMissed(loadItems(deps.path), id)
+    if (!answer) return 'Already answered'
+    saveItems(deps.path, answer.keep)
+    return 'Skipped'
   }
 
   async function tickPass(): Promise<void> {
@@ -272,6 +311,10 @@ export function remindHandlers(peer: AddonPeer, deps: RemindDeps): Record<string
           return { toast: 'Done' }
         case 'z':
           return { toast: snooze(id) }
+        case 'r':
+          return { toast: runMissed(id) }
+        case 'x':
+          return { toast: skipMissed(id) }
         default:
           return { toast: 'Not available.' }
       }
