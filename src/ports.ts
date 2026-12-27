@@ -78,7 +78,8 @@ export interface AgentBackend {
   // still arrives as a raw socket message through `start`, see claude-code.ts.)
   onEvent(fn: (e: AgentEvent) => void): void
   // Opens the local socket and routes its messages to `handler`. Stops it (and closes its connections) on `stop`.
-  start(handler: SocketHandler): Promise<void>
+  // `knownPids` gives the pids the router registered or started (the socket's caller check, see server.ts).
+  start(handler: SocketHandler, knownPids?: () => Iterable<number>): Promise<void>
   stop(): Promise<void>
   // Whether a pid is an interactive claude session (not `claude -p`). A null pid counts as interactive.
   isInteractive(pid: number | null): boolean

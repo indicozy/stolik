@@ -4,7 +4,7 @@ import './helpers/isolate.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { ancestry, claimHolds, gateMessage, parseSsRows, peerPidFromSs, peerPidOf, validPid } from '../src/adapters/channel/peer.ts'
+import { ancestry, claimHolds, gateMessage, parseSsRows, peerLookupSupported, peerPidFromSs, peerPidOf, sessionStateFrom, validPid, walkProcs, type GateChecks } from '../src/adapters/channel/peer.ts'
 import { startSocketServer, closeSocketServer } from '../src/adapters/channel/server.ts'
 import { SOCKET_PATH } from '../src/config.ts'
 import type { LineConn } from '../src/adapters/channel/ipc.ts'
@@ -52,50 +52,110 @@ test('validPid: positive safe integers only', () => {
   for (const bad of [0, -1, 1.5, NaN, Infinity, '4242', null, undefined, 2 ** 60]) assert.equal(validPid(bad), null, String(bad))
 })
 
+// ---- the session check: inside / outside / unknown ---------------------------
+
+test('walkProcs (Linux): the chain starts at the pid and is complete up to init', { skip: !peerLookupSupported() }, () => {
+  const w = walkProcs(process.pid)
+  assert.equal(w.chain[0].pid, process.pid)
+  assert.equal(w.complete, true)
+})
+
+test('sessionStateFrom: a claude, opencode or pi host in the chain is inside', () => {
+  for (const comm of ['claude', 'opencode', 'pi']) {
+    assert.equal(sessionStateFrom({ chain: [{ pid: 10, comm: 'bash' }, { pid: 9, comm }], complete: true }, new Set()), 'inside', comm)
+  }
+})
+
+test('sessionStateFrom: a router-known pid in the chain is inside, whatever it is called', () => {
+  const walk = { chain: [{ pid: 10, comm: 'bash' }, { pid: 7, comm: 'bash' }, { pid: 5, comm: 'tmux: server' }], complete: true }
+  assert.equal(sessionStateFrom(walk, new Set([7])), 'inside', 'the pane pid of a router-started session')
+  assert.equal(sessionStateFrom(walk, new Set([5])), 'inside', 'a registered pid is matched wherever it sits')
+  assert.equal(sessionStateFrom(walk, new Set([99])), 'outside', 'an unrelated known pid does not match')
+})
+
+test('sessionStateFrom: a normal shell, or one in a tmux server the router did not start, is outside', () => {
+  const owner = { chain: [{ pid: 10, comm: 'zsh' }, { pid: 8, comm: 'tmux: server' }, { pid: 1, comm: 'systemd' }], complete: true }
+  assert.equal(sessionStateFrom(owner, new Set([7])), 'outside')
+})
+
+test('sessionStateFrom: an incomplete walk with no match is unknown; a match still wins', () => {
+  assert.equal(sessionStateFrom({ chain: [{ pid: 10, comm: 'bash' }], complete: false }, new Set()), 'unknown', 'a /proc read failed')
+  assert.equal(sessionStateFrom({ chain: [{ pid: 10, comm: 'claude' }], complete: false }, new Set()), 'inside')
+})
+
+test('peerLookupSupported: true exactly on Linux', () => {
+  assert.equal(peerLookupSupported(), process.platform === 'linux')
+})
+
+// ---- the message gate -------------------------------------------------------
+
 const never = () => false
 const always = () => true
+const outside = () => 'outside' as const
+const inside = () => 'inside' as const
+const unknown = () => 'unknown' as const
+const checks = (over: Partial<GateChecks> = {}): GateChecks => ({ peerLookup: true, claimHolds: never, sessionOf: outside, ...over })
 
 test('gateMessage: a claim that is not a positive integer is refused', () => {
   for (const bad of [0, -5, 2.5, 'x']) {
-    const g = gateMessage({ t: 'hook', claudePid: bad }, 100, { claimHolds: always, isClaudeSession: never })
+    const g = gateMessage({ t: 'hook', claudePid: bad }, 100, checks({ claimHolds: always }))
     assert.equal(g.ok, false, String(bad))
   }
 })
 
 test('gateMessage: a claim that is not the peer or its parent is refused; the right claim passes', () => {
-  const claimed = gateMessage({ t: 'register', claudePid: 777 }, 100, { claimHolds: (c, p) => c === 777 && p === 100, isClaudeSession: never })
-  assert.equal(claimed.ok, true)
-  const wrong = gateMessage({ t: 'register', claudePid: 888 }, 100, { claimHolds: (c, p) => c === 777 && p === 100, isClaudeSession: never })
-  assert.equal(wrong.ok, false)
+  const claim = (c: number, p: number) => c === 777 && p === 100
+  assert.equal(gateMessage({ t: 'register', claudePid: 777 }, 100, checks({ claimHolds: claim })).ok, true)
+  assert.equal(gateMessage({ t: 'register', claudePid: 888 }, 100, checks({ claimHolds: claim })).ok, false)
 })
 
-test('gateMessage: an unknown peer (macOS, failed lookup) skips the claim check', () => {
-  const g = gateMessage({ t: 'hook', claudePid: 888 }, null, { claimHolds: never, isClaudeSession: never })
-  assert.equal(g.ok, true)
+test('gateMessage: an unknown peer skips the claim check for other messages (as before)', () => {
+  assert.equal(gateMessage({ t: 'hook', claudePid: 888 }, null, checks({ claimHolds: never })).ok, true)
+  assert.equal(gateMessage({ t: 'reply', text: 'hi' }, null, checks()).ok, true)
+  assert.equal(gateMessage({ t: 'ctl', cmd: 'status' }, null, checks()).ok, true)
+  assert.equal(gateMessage({ t: 'ctl', cmd: 'lock' }, null, checks({ sessionOf: inside })).ok, true, 'lock is never gated')
 })
 
-test('gateMessage: no claim at all (reply, ctl status) is not checked against the peer', () => {
-  assert.equal(gateMessage({ t: 'reply', text: 'hi' }, 100, { claimHolds: never, isClaudeSession: never }).ok, true)
-  assert.equal(gateMessage({ t: 'ctl', cmd: 'status' }, 100, { claimHolds: never, isClaudeSession: never }).ok, true)
-})
-
-test('gateMessage: ctl unlock from inside a Claude session is refused with a reply; lock is still allowed', () => {
-  const unlock = gateMessage({ t: 'ctl', cmd: 'unlock' }, 100, { claimHolds: always, isClaudeSession: always })
-  assert.equal(unlock.ok, false)
-  assert.equal(unlock.ok === false && unlock.reply && (unlock.reply as any).ok, false)
-  assert.equal(gateMessage({ t: 'ctl', cmd: 'lock' }, 100, { claimHolds: always, isClaudeSession: always }).ok, true)
-  assert.equal(gateMessage({ t: 'ctl', cmd: 'unlock' }, 100, { claimHolds: always, isClaudeSession: never }).ok, true, 'a shell outside Claude may unlock')
-  assert.equal(gateMessage({ t: 'ctl', cmd: 'unlock' }, null, { claimHolds: always, isClaudeSession: always }).ok, true, 'unknown peer: as before')
-})
-
-test('gateMessage: pair and pair_confirm from inside a Claude session are refused with a reply; a shell outside Claude may pair', () => {
-  for (const cmd of ['pair', 'pair_confirm']) {
-    const inside = gateMessage({ t: 'ctl', cmd }, 100, { claimHolds: always, isClaudeSession: always })
-    assert.equal(inside.ok, false, `${cmd} from a session`)
-    assert.equal(inside.ok === false && inside.reply && (inside.reply as any).ok, false, `${cmd} reply is a failure`)
-    assert.equal(gateMessage({ t: 'ctl', cmd }, 100, { claimHolds: always, isClaudeSession: never }).ok, true, `${cmd} from a shell`)
-    assert.equal(gateMessage({ t: 'ctl', cmd }, null, { claimHolds: always, isClaudeSession: always }).ok, true, `${cmd}, unknown peer: as before`)
+test('gateMessage: ctl unlock, pair and pair_confirm from inside a session are refused with a reply', () => {
+  for (const cmd of ['unlock', 'pair', 'pair_confirm']) {
+    const g = gateMessage({ t: 'ctl', cmd }, 100, checks({ sessionOf: inside }))
+    assert.equal(g.ok, false, cmd)
+    assert.equal((g as any).reply?.ok, false, `${cmd} reply is a failure`)
+    assert.equal((g as any).reply?.error, `${cmd} refused from inside a Claude session`, cmd)
   }
+})
+
+test('gateMessage: a shell outside a session may unlock and pair; lock is still allowed inside', () => {
+  for (const cmd of ['unlock', 'pair', 'pair_confirm']) {
+    assert.equal(gateMessage({ t: 'ctl', cmd }, 100, checks({ sessionOf: outside })).ok, true, cmd)
+  }
+  assert.equal(gateMessage({ t: 'ctl', cmd: 'lock' }, 100, checks({ sessionOf: inside })).ok, true)
+})
+
+test('gateMessage (Linux): an unknown caller pid refuses unlock, pair and pair_confirm with a reply', () => {
+  for (const cmd of ['unlock', 'pair', 'pair_confirm']) {
+    const g = gateMessage({ t: 'ctl', cmd }, null, checks())
+    assert.equal(g.ok, false, cmd)
+    assert.equal((g as any).reply?.ok, false, cmd)
+    assert.equal((g as any).reply?.error, `${cmd} refused: could not check the caller`, cmd)
+  }
+})
+
+test('gateMessage (Linux): a session check that could not tell refuses the gated commands', () => {
+  for (const cmd of ['unlock', 'pair', 'pair_confirm']) {
+    const g = gateMessage({ t: 'ctl', cmd }, 100, checks({ sessionOf: unknown }))
+    assert.equal(g.ok, false, cmd)
+    assert.equal((g as any).reply?.error, `${cmd} refused: could not check the caller`, cmd)
+  }
+})
+
+test('gateMessage (platform without peer lookup): gated commands pass as before, the session check is not run', () => {
+  let asked = false
+  const c = checks({ peerLookup: false, sessionOf: () => ((asked = true), 'inside') })
+  for (const cmd of ['unlock', 'pair', 'pair_confirm']) {
+    assert.equal(gateMessage({ t: 'ctl', cmd }, null, c).ok, true, cmd)
+  }
+  assert.equal(asked, false)
 })
 
 // ---- a real connection (Linux) ---------------------------------------------
@@ -124,10 +184,40 @@ test('peerPidOf: a connection from a child process reports the child pid (Linux)
   }
 })
 
+test('startSocketServer: a child the router knows (a pane or session pid) cannot pair', { skip: !onLinux }, async () => {
+  const drops: string[] = []
+  const got: Array<{ conn: LineConn; msg: any }> = []
+  let childPid = 0
+  const server: Server = await startSocketServer(
+    (conn, msg) => got.push({ conn, msg }),
+    () => {},
+    SOCKET_PATH,
+    { onDrop: (r) => drops.push(r), knownPids: () => (childPid ? [childPid] : []) },
+  )
+  try {
+    const child = spawn(process.execPath, ['-e', PAIR_CLIENT, SOCKET_PATH], { stdio: 'ignore' })
+    childPid = child.pid ?? 0
+    const deadline = Date.now() + 8000
+    while (drops.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25))
+    assert.equal(got.length, 0, 'the pair message is not dispatched')
+    assert.ok(drops.some((r) => r.includes('pair refused')), `dropped with a refusal (drops: ${drops.join('; ')})`)
+    child.kill()
+  } finally {
+    await closeSocketServer(server)
+  }
+})
+
 // The client claims its own pid, which is its own peer: the claim holds, and the message is dispatched.
 const CLIENT = `
 const net = require('net')
 const s = net.createConnection(process.argv[1])
 s.on('connect', () => s.write(JSON.stringify({ t: 'ctl', cmd: 'status', claudePid: process.pid }) + '\\n'))
+setTimeout(() => process.exit(0), 4000)
+`
+
+const PAIR_CLIENT = `
+const net = require('net')
+const s = net.createConnection(process.argv[1])
+s.on('connect', () => s.write(JSON.stringify({ t: 'ctl', cmd: 'pair' }) + '\\n'))
 setTimeout(() => process.exit(0), 4000)
 `
