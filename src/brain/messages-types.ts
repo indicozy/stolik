@@ -208,6 +208,30 @@ export interface MessagesStore {
   waits(id: number): WaitRecord[]
   // Waiting rows, not asked yet and without the owner's send now, received at least olderThanMs before now.
   due(now: number, olderThanMs: number): InboxRow[]
+  // The outbox. enqueue writes the row and its parts in one transaction; `joined` means an open or recently sent row of
+  // the same session, idem key and turn was found, and nothing new was written.
+  enqueue(msg: NewOutbox, now: number): { id: number; joined: boolean }
+  partStart(outboxId: number, seq: number, now: number): void
+  partDone(outboxId: number, seq: number, messageId: MessageId, now: number): void
+  // unknown: the send started and no result is known. Otherwise the part is pending again and the error is kept.
+  partFail(outboxId: number, seq: number, error: string, unknown: boolean, now: number): void
+  // Only for an optional part.
+  partSkip(outboxId: number, seq: number, now: number): void
+  outboxRetry(id: number, nextTryAt: number, error: string, now: number): void
+  outboxSettle(id: number, state: 'sent' | 'failed' | 'dropped', now: number): void
+  // Open rows that are due (no next try, or next try reached), oldest first, with their parts.
+  outboxOpen(now: number): OutboxRow[]
+  outboxGet(id: number): OutboxRow | null
+  // Parts in 'sending' become 'unknown' and their rows 'pending'. Returns the number of parts changed.
+  markUnknownAfterCrash(now: number): number
+  button(b: NewButton, now: number): number
+  buttonBy(kind: string, ref: string): ButtonRow | null
+  // Wins only for a live button that has not expired. `effect` runs in the same transaction; a throw undoes the claim.
+  claim(id: number, action: string, pressKey: string, now: number, effect?: (tx: MessagesStore) => void): boolean
+  finishButton(id: number, result: string, now: number): void
+  updateButton(id: number, payload: unknown, now: number): void
+  // Ends the live buttons past their expiry. Returns the buttons that ended.
+  expireButtons(now: number): ButtonRow[]
   heartbeat(now: number): void
   lastAlive(): number
   markStop(clean: boolean, now: number): void

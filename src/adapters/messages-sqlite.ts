@@ -6,10 +6,12 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync, renameSync, stat
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
-import type { ChatId, MessageId, ThreadId } from '../brain/chat-types.ts'
+import type { ChatId, MessageId, SendTarget, ThreadId } from '../brain/chat-types.ts'
+import type { NotifyLevel } from '../brain/notify-level.ts'
 import type {
-  InboxChange, InboxEvent, InboxKind, InboxNext, InboxPatch, InboxRow, InboxState, InboxStep, IntakeItem, IntakeVerdict,
-  MessagesStore, WaitEnd, WaitReason, WaitRecord,
+  ButtonKind, ButtonRow, ButtonState, InboxChange, InboxEvent, InboxKind, InboxNext, InboxPatch, InboxRow, InboxState, InboxStep,
+  IntakeItem, IntakeVerdict, MessagesStore, NewButton, NewOutbox, OutboxPart, OutboxRow, OutboxSource, OutboxState, PartState,
+  SessionRef, WaitEnd, WaitReason, WaitRecord,
 } from '../brain/messages-types.ts'
 
 export const MESSAGES_FILE = 'messages.db'
@@ -20,6 +22,9 @@ const SCHEMA_VERSION = 1
 // SQLite primary result codes: corrupt, and not a database.
 const SQLITE_CORRUPT = 11
 const SQLITE_NOTADB = 26
+
+// A send of the same answer within this many ms after it ended is joined, not sent again.
+const JOIN_WINDOW_MS = 120_000
 
 export class StateError extends Error {
   constructor(message: string) {
@@ -232,6 +237,66 @@ function toRow(r: Rec): InboxRow {
   }
 }
 
+function toOutboxPart(r: Rec): OutboxPart {
+  return {
+    seq: Number(r.seq),
+    kind: String(r.kind) as OutboxPart['kind'],
+    body: nullable(r.body),
+    path: nullable(r.path),
+    optional: Number(r.optional) === 1,
+    state: String(r.state) as PartState,
+    messageId: nullable(r.message_id) as MessageId | null,
+    startedAt: nullableNum(r.started_at),
+    sentAt: nullableNum(r.sent_at),
+    error: nullable(r.error),
+  }
+}
+
+function toOutbox(r: Rec, parts: OutboxPart[]): OutboxRow {
+  return {
+    id: Number(r.id),
+    idemKey: String(r.idem_key),
+    bodyKey: String(r.body_key),
+    source: String(r.source) as OutboxSource,
+    klass: String(r.klass) as OutboxRow['klass'],
+    session: json<SessionRef>(r.session),
+    turn: nullableNum(r.turn),
+    inboxId: nullableNum(r.inbox_id),
+    target: json<SendTarget>(r.target) ?? {},
+    replyTo: nullable(r.reply_to) as MessageId | null,
+    format: nullable(r.format) as 'markdown' | null,
+    level: (nullable(r.level) ?? 'default') as NotifyLevel,
+    buttons: nullableNum(r.buttons),
+    state: String(r.state) as OutboxState,
+    attempts: Number(r.attempts),
+    nextTryAt: nullableNum(r.next_try_at),
+    lastError: nullable(r.last_error),
+    createdAt: Number(r.created_at),
+    settledAt: nullableNum(r.settled_at),
+    parts,
+  }
+}
+
+function toButton(r: Rec): ButtonRow {
+  return {
+    id: Number(r.id),
+    kind: String(r.kind) as ButtonKind,
+    ref: String(r.ref),
+    messageId: nullable(r.message_id) as MessageId | null,
+    dm: Number(r.dm) === 1,
+    inboxId: nullableNum(r.inbox_id),
+    outboxId: nullableNum(r.outbox_id),
+    payload: json<unknown>(r.payload),
+    expiresAt: Number(r.expires_at),
+    state: String(r.state) as ButtonState,
+    claimedBy: nullable(r.claimed_by),
+    pressKey: nullable(r.press_key),
+    result: nullable(r.result),
+    createdAt: Number(r.created_at),
+    settledAt: nullableNum(r.settled_at),
+  }
+}
+
 function toWait(r: Rec): WaitRecord {
   return {
     id: Number(r.id),
@@ -281,6 +346,8 @@ class Messages implements MessagesStore {
   private readonly now: () => number
   private readonly readOnly: boolean
   private readonly file: string | null
+  // Open write transactions on this connection. A write inside another one joins it and does not begin its own.
+  private depth = 0
 
   constructor(stateDir: string, opts: MessagesOptions) {
     this.next = opts.next
@@ -347,10 +414,13 @@ class Messages implements MessagesStore {
     return db
   }
 
-  // One transaction. The meta row takes the time of the write, so the heartbeat follows every write.
+  // One transaction. The meta row takes the time of the write, so the heartbeat follows every write. A write made inside
+  // another one (an effect of claim) runs in the outer transaction: the outer write commits or rolls back all of it.
   private write<T>(at: number, body: () => T): T {
     if (this.readOnly) throw new Error(`${MESSAGES_FILE} is open read-only`)
+    if (this.depth > 0) return body()
     this.db.exec('BEGIN IMMEDIATE')
+    this.depth = 1
     try {
       const out = body()
       this.db.prepare('UPDATE meta SET last_alive_at = ?').run(at)
@@ -363,11 +433,19 @@ class Messages implements MessagesStore {
         // No transaction is open (SQLite rolled it back on its own).
       }
       throw e
+    } finally {
+      this.depth = 0
     }
   }
 
   private toJson(v: unknown): string {
     return JSON.stringify(mapStrings(v, this.redact))
+  }
+
+  // The session as the outbox keeps it: the six fields that identify it, in a fixed order, so two equal sessions match.
+  private sessionJson(s: SessionRef | null): string | null {
+    if (s === null) return null
+    return this.toJson({ agent: s.agent, name: s.name, cwd: s.cwd, backendSessionId: s.backendSessionId, spawnToken: s.spawnToken, key: s.key })
   }
 
   private one(sql: string, ...args: (string | number | null)[]): InboxRow | null {
@@ -530,6 +608,196 @@ class Messages implements MessagesStore {
     return this.many(`SELECT * FROM inbox
         WHERE state = 'waiting' AND settled_at IS NULL AND asked_at IS NULL AND late_ok = 0 AND received_at <= ?
         ORDER BY id`, now - olderThanMs)
+  }
+
+  enqueue(msg: NewOutbox, now: number): { id: number; joined: boolean } {
+    const session = this.sessionJson(msg.session)
+    return this.write(now, () => {
+      const joinable = this.db.prepare(`SELECT id FROM outbox
+          WHERE idem_key = ? AND session IS ? AND turn IS ?
+            AND (settled_at IS NULL OR (state = 'sent' AND settled_at > ?))
+          ORDER BY id DESC LIMIT 1`).get(msg.idemKey, session, msg.turn, now - JOIN_WINDOW_MS)
+      if (joinable) return { id: Number(joinable.id), joined: true }
+      const res = this.db.prepare(`INSERT INTO outbox
+          (idem_key, body_key, source, klass, session, turn, inbox_id, target, reply_to, format, level, buttons, state, attempts, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)`).run(
+        msg.idemKey, msg.bodyKey, msg.source, msg.klass, session, msg.turn, msg.inboxId, this.toJson(msg.target), msg.replyTo,
+        msg.format, msg.level, msg.buttons ?? null, now,
+      )
+      const id = Number(res.lastInsertRowid)
+      const part = this.db.prepare(`INSERT INTO outbox_parts (outbox_id, seq, kind, body, path, optional, state)
+          VALUES (?, ?, ?, ?, ?, ?, 'pending')`)
+      msg.parts.forEach((p, seq) => {
+        part.run(id, seq, p.kind, p.body === undefined ? null : this.redact(p.body), p.path === undefined ? null : this.redact(p.path), p.optional ? 1 : 0)
+      })
+      return { id, joined: false }
+    })
+  }
+
+  partStart(outboxId: number, seq: number, now: number): void {
+    this.write(now, () => {
+      this.openOutbox(outboxId)
+      const state = this.partState(outboxId, seq)
+      if (state !== 'pending') throw new StateError(`part ${seq} of outbox ${outboxId} is ${state}`)
+      this.db.prepare("UPDATE outbox_parts SET state = 'sending', started_at = ? WHERE outbox_id = ? AND seq = ?").run(now, outboxId, seq)
+      this.db.prepare("UPDATE outbox SET state = 'sending' WHERE id = ?").run(outboxId)
+    })
+  }
+
+  partDone(outboxId: number, seq: number, messageId: MessageId, now: number): void {
+    this.write(now, () => {
+      this.openOutbox(outboxId)
+      const state = this.partState(outboxId, seq)
+      if (state !== 'sending') throw new StateError(`part ${seq} of outbox ${outboxId} is ${state}`)
+      this.db.prepare("UPDATE outbox_parts SET state = 'sent', message_id = ?, sent_at = ? WHERE outbox_id = ? AND seq = ?")
+        .run(messageId, now, outboxId, seq)
+      this.settleIfDone(outboxId, now)
+    })
+  }
+
+  // A send that is certainly not out is pending again with its error. A send with no result is unknown.
+  partFail(outboxId: number, seq: number, error: string, unknown: boolean, now: number): void {
+    this.write(now, () => {
+      this.openOutbox(outboxId)
+      const state = this.partState(outboxId, seq)
+      if (state !== 'sending') throw new StateError(`part ${seq} of outbox ${outboxId} is ${state}`)
+      const text = this.redact(error)
+      this.db.prepare('UPDATE outbox_parts SET state = ?, error = ? WHERE outbox_id = ? AND seq = ?')
+        .run(unknown ? 'unknown' : 'pending', text, outboxId, seq)
+      this.db.prepare("UPDATE outbox SET state = 'pending', last_error = ? WHERE id = ?").run(text, outboxId)
+    })
+  }
+
+  partSkip(outboxId: number, seq: number, now: number): void {
+    this.write(now, () => {
+      this.openOutbox(outboxId)
+      const state = this.partState(outboxId, seq)
+      if (!this.partOptional(outboxId, seq)) throw new StateError(`part ${seq} of outbox ${outboxId} is not optional`)
+      if (state !== 'pending' && state !== 'sending') throw new StateError(`part ${seq} of outbox ${outboxId} is ${state}`)
+      this.db.prepare("UPDATE outbox_parts SET state = 'skipped' WHERE outbox_id = ? AND seq = ?").run(outboxId, seq)
+      this.settleIfDone(outboxId, now)
+    })
+  }
+
+  outboxRetry(id: number, nextTryAt: number, error: string, now: number): void {
+    this.write(now, () => {
+      this.openOutbox(id)
+      this.db.prepare("UPDATE outbox SET state = 'pending', attempts = attempts + 1, next_try_at = ?, last_error = ? WHERE id = ?")
+        .run(nextTryAt, this.redact(error), id)
+    })
+  }
+
+  outboxSettle(id: number, state: 'sent' | 'failed' | 'dropped', now: number): void {
+    this.write(now, () => {
+      this.openOutbox(id)
+      this.db.prepare('UPDATE outbox SET state = ?, settled_at = ?, next_try_at = NULL WHERE id = ?').run(state, now, id)
+    })
+  }
+
+  outboxOpen(now: number): OutboxRow[] {
+    const rows = this.db.prepare(`SELECT * FROM outbox
+        WHERE settled_at IS NULL AND (next_try_at IS NULL OR next_try_at <= ?)
+        ORDER BY created_at, id`).all(now)
+    return rows.map((r) => this.withParts(r))
+  }
+
+  outboxGet(id: number): OutboxRow | null {
+    const r = this.db.prepare('SELECT * FROM outbox WHERE id = ?').get(id)
+    return r ? this.withParts(r) : null
+  }
+
+  markUnknownAfterCrash(now: number): number {
+    return this.write(now, () => {
+      const parts = Number(this.db.prepare("UPDATE outbox_parts SET state = 'unknown' WHERE state = 'sending'").run().changes)
+      this.db.prepare("UPDATE outbox SET state = 'pending' WHERE state = 'sending'").run()
+      return parts
+    })
+  }
+
+  button(b: NewButton, now: number): number {
+    return this.write(now, () => {
+      const res = this.db.prepare(`INSERT INTO buttons
+          (kind, ref, message_id, dm, inbox_id, outbox_id, payload, state, created_at, expires_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, 'live', ?, ?)`).run(
+        b.kind, b.ref, b.messageId, b.dm ? 1 : 0, b.inboxId, b.outboxId, this.toJson(b.payload), now, b.expiresAt,
+      )
+      return Number(res.lastInsertRowid)
+    })
+  }
+
+  buttonBy(kind: string, ref: string): ButtonRow | null {
+    const r = this.db.prepare('SELECT * FROM buttons WHERE kind = ? AND ref = ?').get(kind, ref)
+    return r ? toButton(r) : null
+  }
+
+  claim(id: number, action: string, pressKey: string, now: number, effect?: (tx: MessagesStore) => void): boolean {
+    return this.write(now, () => {
+      const res = this.db.prepare(`UPDATE buttons SET state = 'claimed', claimed_by = ?, press_key = ?
+          WHERE id = ? AND state = 'live' AND expires_at > ?`).run(action, pressKey, id, now)
+      if (Number(res.changes) !== 1) return false
+      effect?.(this)
+      return true
+    })
+  }
+
+  finishButton(id: number, result: string, now: number): void {
+    this.write(now, () => {
+      const res = this.db.prepare("UPDATE buttons SET state = 'done', result = ?, settled_at = ? WHERE id = ? AND state = 'claimed'")
+        .run(result, now, id)
+      if (Number(res.changes) !== 1) throw new StateError(`button ${id} is not claimed`)
+    })
+  }
+
+  updateButton(id: number, payload: unknown, now: number): void {
+    this.write(now, () => {
+      const res = this.db.prepare('UPDATE buttons SET payload = ? WHERE id = ?').run(this.toJson(payload), id)
+      if (Number(res.changes) !== 1) throw new Error(`no button ${id}`)
+    })
+  }
+
+  expireButtons(now: number): ButtonRow[] {
+    return this.write(now, () => {
+      const rows = this.db.prepare("SELECT * FROM buttons WHERE state = 'live' AND expires_at <= ? ORDER BY id").all(now)
+      const end = this.db.prepare("UPDATE buttons SET state = 'expired', settled_at = ? WHERE id = ?")
+      return rows.map((r) => {
+        end.run(now, Number(r.id))
+        return { ...toButton(r), state: 'expired' as const, settledAt: now }
+      })
+    })
+  }
+
+  // The outbox helpers, inside a transaction the caller holds.
+  private openOutbox(id: number): void {
+    const r = this.db.prepare('SELECT settled_at FROM outbox WHERE id = ?').get(id)
+    if (!r) throw new Error(`no outbox row ${id}`)
+    if (r.settled_at !== null) throw new StateError(`outbox row ${id} is settled`)
+  }
+
+  private partRow(outboxId: number, seq: number): Rec {
+    const r = this.db.prepare('SELECT * FROM outbox_parts WHERE outbox_id = ? AND seq = ?').get(outboxId, seq)
+    if (!r) throw new Error(`no part ${seq} of outbox ${outboxId}`)
+    return r
+  }
+
+  private partState(outboxId: number, seq: number): string {
+    return String(this.partRow(outboxId, seq).state)
+  }
+
+  private partOptional(outboxId: number, seq: number): boolean {
+    return Number(this.partRow(outboxId, seq).optional) === 1
+  }
+
+  // When no part is left to send, the row is sent: the last part sent or skipped settles it.
+  private settleIfDone(id: number, now: number): void {
+    const left = this.db.prepare("SELECT COUNT(*) AS n FROM outbox_parts WHERE outbox_id = ? AND state NOT IN ('sent', 'skipped')").get(id)
+    if (Number(left?.n) === 0) {
+      this.db.prepare("UPDATE outbox SET state = 'sent', settled_at = ?, next_try_at = NULL WHERE id = ?").run(now, id)
+    }
+  }
+
+  private withParts(r: Rec): OutboxRow {
+    const parts = this.db.prepare('SELECT * FROM outbox_parts WHERE outbox_id = ? ORDER BY seq').all(Number(r.id)).map(toOutboxPart)
+    return toOutbox(r, parts)
   }
 
   heartbeat(now: number): void {
