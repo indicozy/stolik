@@ -169,7 +169,7 @@ function describe(run: ChildRun): string {
 // Makes the folder a child starts on: the state folder and its XDG folders, all private.
 export function makeStateDir(): string {
   const stateDir = mkdtempSync(join(ISOLATED_ROOT, 'crash-'))
-  for (const dir of Object.values(xdgEnv(stateDir))) mkdirSync(dir, { recursive: true, mode: 0o700 })
+  for (const dir of Object.values(xdgEnv(stateDir))) if (dir) mkdirSync(dir, { recursive: true, mode: 0o700 })
   return stateDir
 }
 

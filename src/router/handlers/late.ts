@@ -30,23 +30,34 @@ export function goLabel(row: InboxRow): string {
 // A step that means something at start is kept: a command or an addon runs again from where it was, the rest starts over.
 const KEEP_STEP = /^(command:|prefix:|addon:)/
 
+// A step of a command that answers a question or a permission: a restart cut it off, and whether the answer arrived is not known.
+const ANSWER_STEPS = new Set(['command:answer', 'command:/allow', 'command:/deny'])
+const CUT_OFF_TEXT = 'A restart cut off your answer to a question. It may or may not have arrived. Look at the session.'
+
 // Tells the owner about a message that does not go on by itself, with its buttons. The button is recorded only after the
 // notice went out: a notice that failed is asked again at the next start.
+// A cut-off answer is not offered again: the owner is told, with no buttons, and the row ends as dropped.
 export async function askOwner(router: Router, row: InboxRow, m: Inbound, text: string): Promise<void> {
   const messages = router.intake?.messages
   if (!messages) return
+  const cut = row.step !== null && ANSWER_STEPS.has(row.step)
   const ref = randomBytes(6).toString('hex')
   const label = goLabel(messages.get(row.id) ?? row)
   const to = inboundTarget(router, m)
   const rows: Rows = [[{ text: label, data: `lt:${ref}:s` }, { text: 'Drop', data: `lt:${ref}:d` }]]
+  const shown = cut ? CUT_OFF_TEXT : text
   let messageId: MessageId
   try {
-    messageId = await router.chat.sendText(text, { replyTo: m.messageId, ...to, rows })
+    messageId = await router.chat.sendText(shown, { replyTo: m.messageId, ...to, ...(cut ? {} : { rows }) })
   } catch (e) {
     router.logger.log(`send failed: ${errMsg(e)}`)
     return
   }
-  logOutgoing(router, { kind: 'notice', text, tg_message_id: messageId })
+  logOutgoing(router, { kind: 'notice', text: shown, tg_message_id: messageId })
+  if (cut) {
+    messages.apply(row.id, { event: { t: 'drop' }, set: { outcome: 'cut off by a restart' } }, router.clock.now())
+    return
+  }
   const now = router.clock.now()
   messages.button({
     kind: 'late',

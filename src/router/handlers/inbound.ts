@@ -47,7 +47,7 @@ export async function onInbound(router: Router, m: Inbound, opts: { replay?: boo
   if (!isOwnerUser(m.fromId, router.ownerId)) return settle(router, m, 'dropped', { reason: 'not_owner' })
   // The message's trace id (the flow started for it) is kept against its Telegram id, for /trace and `stolik trace`.
   const trace = currentTrace()
-  if (trace) router.traces?.recordTrace({ messageId: m.messageId, dir: 'in', trace, at: router.clock.now() })
+  if (trace && !opts.replay) router.traces?.recordTrace({ messageId: m.messageId, dir: 'in', trace, at: router.clock.now() })
   const where = m.chat.kind === 'home' ? (m.chat.thread !== null ? `topic ${m.chat.thread}` : 'group') : 'DM'
   log(`inbound ${m.kind} in ${where}`)
   // Every message the owner sends gets one chat-log line, written when it is done: by then its target and files are known.
@@ -90,9 +90,10 @@ function logIncoming(router: Router, m: Inbound): void {
 
 async function handleInbound(router: Router, m: Inbound, replay: boolean): Promise<void> {
   if (router.locked) {
-    if (!router.lockNotified) {
-      router.lockNotified = true
-      await say(router, LOCK_TEXT, m.messageId)
+    // A replay always says it under the message it is for; a new message says it once.
+    if (replay || !router.lockNotified) {
+      if (!replay) router.lockNotified = true
+      await say(router, LOCK_TEXT, m.messageId, replay ? inboundTarget(router, m) : {})
     }
     return settle(router, m, 'refused', { reason: 'locked' })
   }

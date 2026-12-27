@@ -299,11 +299,12 @@ test('a lock set while the message is being prepared still stops it', async () =
   first.intake.noteOutcome(['k'], 'queued', { reason: 'session starting', target: { agent: 'claude', name: 'p', cwd: PROJ, backendSessionId: null, spawnToken: 'tok', key: null } })
   const h = await run(s)
   let downloads = 0
-  h.chat.download = async (ref: string, dest: string) => {
+  // The fake's download takes no arguments in its type; this one takes the file reference and destination.
+  h.chat.download = (async (ref: string, dest: string) => {
     downloads++
     await writeDownload(ref, dest)
     h.router.locked = true
-  }
+  }) as () => Promise<void>
   await connect(h, { spawnToken: 'tok' })
   await pass(h, 3000)
   for (let i = 0; i < 50 && s.open().length > 0; i++) await new Promise((r) => setTimeout(r, 10))
@@ -466,3 +467,140 @@ test('a row cut off in the delivery, and a trace with no row of another version:
   assert.equal(h.chat.sent.filter((m) => m.text.includes('ran in between. This may have arrived already')).length, 1, 'the open message gets its own line, with the gap text')
   assert.equal(row(s, 10)?.state, 'waiting', 'the row stays open for the owner')
 })
+
+const pressOn = (h: H, data: string, message: ReturnType<typeof tgMsg>, pressId: string) =>
+  h.chat.callback({ pressId, data, message, from: h.router.ownerId })
+function addonsOf(general: () => Promise<unknown>, reply: () => Promise<boolean>) {
+  return { start: async () => {}, stop: async () => {}, list: () => [], general, reply }
+}
+const buttonData = (text: string, rows: Array<Array<{ text: string; data: string }>> | undefined): string =>
+  rows?.flat().find((b) => b.text === text)?.data ?? ''
+
+// The notice that asks the owner, and its keyboard rows.
+function askedNotice(h: H, words: string) {
+  return h.chat.sent.find((m) => m.text.includes(words))
+}
+
+test('a choice that ends in a read-only start stays a read-only start: after a crash during it, Retry gives the one read-only start', async () => {
+  const s = newStore()
+  const first = await run(s)
+  await first.chat.inbound(textFrom('hello', { messageId: tgMsg(10) }))
+  await flush()
+  assert.equal(row(s, 10)?.reason, 'needs-choice')
+  const ask = first.chat.sent.at(-1)
+  assert.ok(ask)
+  await pressOn(first, buttonData('New…', ask.opts?.rows), ask.id, 'c1')
+  await flush()
+  // New… edits the same message, so the picker is the last edit of it.
+  const picker = first.chat.rowEdits.at(-1)
+  assert.ok(picker)
+  await pressOn(first, buttonData('👁', picker.rows), ask.id, 'c2')
+  await flush()
+  assert.equal(row(s, 10)?.reason, 'starting', 'the read-only start is kept as the start')
+  // The start is cut off: the session never registers.
+  const h = await run(s)
+  await pass(h, 95_000)
+  assert.equal(row(s, 10)?.reason, 'start-failed')
+  assert.equal(row(s, 10)?.target?.start?.readOnly, true, 'the start is still read-only')
+  const notice = askedNotice(h, 'did not connect after the restart')
+  assert.ok(notice)
+  await pressOn(h, buttonData('Retry', notice.opts?.rows), notice.id, 'c3')
+  await flush()
+  await connect(h, { claudePid: 777, spawnToken: row(s, 10)?.spawnToken })
+  await pass(h, 3000)
+  const starts = [...first.agent.startedSessions, ...h.agent.startedSessions]
+  assert.ok(starts.length > 0)
+  assert.ok(starts.every((x) => x.extra.includes('plan')), 'every start is read-only')
+  assert.equal(got(h).filter((c) => c.includes('hello')).length, 1, 'the message goes to one session, once')
+})
+
+test('a plain message an addon was asked about is asked again after a restart: it declines, and the message reaches the session once', async () => {
+  const s = newStore()
+  let asked = 0
+  // The router is stopped while the addon is still asked (its answer never comes).
+  const first = await run(s, { before: (h) => { Object.assign(h.router, { addons: addonsOf(async () => { asked++; return never }, async () => false) }) } })
+  void first.chat.inbound(textFrom('hello there', { messageId: tgMsg(10) }))
+  await flush()
+  assert.equal(asked, 1)
+  const h = await run(s, { before: (h) => { Object.assign(h.router, { addons: addonsOf(async () => { asked++; return null }, async () => false) }) } })
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS)
+  assert.equal(asked, 2, 'the addon is asked again')
+  assert.equal(got(h).filter((c) => c.includes('hello there')).length, 1, 'the message reaches the session once')
+  // The only button is the undo of the routed message ("wrong one?"); the owner is asked nothing.
+  const asks = h.chat.sent.filter((m) => m.opts?.rows !== undefined)
+  assert.ok(asks.every((m) => (m.opts?.rows ?? []).flat().every((b) => b.text === '↩ wrong one?')), 'the owner is asked nothing')
+})
+
+test('a replay of a row older than an hour records no new trace: a restart with a young open message has no gap', async () => {
+  const s = newStore()
+  const first = await run(s)
+  first.chat.onInbound(() => never)
+  void first.chat.inbound(textFrom('old', { messageId: tgMsg(10) }))
+  await flush()
+  const h = await run(s, { late: 61 * MIN })
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS)
+  const notice = askedNotice(h, 'more than 10 minutes old')
+  assert.ok(notice)
+  await pressOn(h, notice.opts?.rows?.[0]?.[0]?.data ?? '', notice.id, 'r1')
+  await flush()
+  assert.equal(got(h).filter((c) => c.includes('old')).length, 1)
+  h.chat.onInbound(() => never)
+  void h.chat.inbound(textFrom('young', { messageId: tgMsg(11) }))
+  await flush()
+  const again = await run(s)
+  await connect(again)
+  await pass(again, SESSIONS_BACK_MS)
+  assert.equal(gapLines(again).length, 0, 'no gap is told')
+})
+
+test('a locked router says the lock to a replayed message every time', async () => {
+  const s = newStore()
+  await cutDelivery(s)
+  const h = await run(s)
+  // The lock is set after start, which loads it from the store.
+  h.router.locked = true
+  h.router.lockNotified = true
+  await connect(h)
+  await pass(h, 3000)
+  assert.equal(h.chat.sent.filter((m) => m.text.includes('locked')).length, 1, 'the lock is said under the message')
+  assert.equal(s.open().length, 0)
+})
+
+test('a received message replayed while the router is locked gets the lock text once, as a reply to it, and its row ends', async () => {
+  const s = newStore()
+  const first = await run(s)
+  first.chat.onInbound(() => never)
+  void first.chat.inbound(textFrom('hello', { messageId: tgMsg(10) }))
+  assert.equal(row(s, 10)?.state, 'received')
+
+  const h = await run(s)
+  h.router.locked = true
+  h.router.lockNotified = true
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS)
+  const said = h.chat.sent.filter((m) => m.text.includes('locked'))
+  assert.equal(said.length, 1, 'the lock is said once')
+  assert.equal(said[0]?.opts?.replyTo, tgMsg(10), 'it is a reply to the message')
+  assert.deepEqual(got(h), [], 'nothing goes to a session')
+  assert.equal(row(s, 10)?.state, 'refused')
+  assert.equal(s.open().length, 0)
+})
+
+for (const step of ['command:answer', 'command:/allow', 'command:/deny']) {
+  test(`a cut-off answer to a question (${step}) is not sent again: the owner is told to look at the session`, async () => {
+    const s = newStore()
+    const first = await run(s)
+    const m = textFrom('yes', { messageId: tgMsg(10) })
+    first.intake.intake({ kind: 'message', intakeKey: 'k', inbound: m, albumKey: null })
+    first.intake.noteStep(['k'], step)
+    const h = await run(s)
+    await pass(h, SESSIONS_BACK_MS)
+    const said = h.chat.sent.find((x) => x.text.includes('A restart cut off your answer to a question'))
+    assert.ok(said, 'the owner is told')
+    assert.equal(said.opts?.rows?.flat().length ?? 0, 0, 'no buttons')
+    assert.deepEqual(got(h), [], 'nothing goes to a session')
+    assert.equal(s.open().length, 0, 'the row ends after the notice')
+  })
+}

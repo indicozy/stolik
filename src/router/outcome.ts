@@ -20,13 +20,13 @@ export function sessionRef(s: Session): SessionRef {
   return { agent: s.agent, name: s.name, cwd: s.cwd, backendSessionId: s.backendSessionId, spawnToken: s.backendKey ?? null, key: String(s.key), ...(s.startedWith ? { start: s.startedWith } : {}) }
 }
 
-type Slot = { trace: string; any: boolean; final: boolean; queued: boolean; problem: string | null }
+type Slot = { trace: string; any: boolean; final: boolean; queued: boolean; queuedReason: string | undefined; problem: string | null }
 const slots = new WeakMap<Inbound, Slot>()
 
 // Opens the slot of an inbound message (once, when it arrives). Its trace is the flow running now, or a new one.
 export function openInbound(m: Inbound): void {
   if (slots.has(m)) return
-  slots.set(m, { trace: currentTrace() ?? newTraceId(), any: false, final: false, queued: false, problem: null })
+  slots.set(m, { trace: currentTrace() ?? newTraceId(), any: false, final: false, queued: false, queuedReason: undefined, problem: null })
 }
 
 // The trace and message id of an inbound message's flow, for work that runs outside it (undefined without a slot).
@@ -50,14 +50,20 @@ export function problemOf(m: Inbound): string | null {
 export function settle(router: Router, m: Inbound, outcome: Outcome, fields: OutcomeFields = {}): void {
   const s = slots.get(m)
   if (!s || s.final) return
+  // A second `queued` for the same wait is nothing new. A different wait (the owner's choice that starts a session) is
+  // passed on to the row, but its log line and audit event stay written once, for the first.
+  let again = false
   if (outcome === 'queued') {
-    if (s.queued) return
+    if (s.queued && s.queuedReason === fields.reason) return
+    again = s.queued
     s.queued = true
+    s.queuedReason = fields.reason
   } else {
     s.final = true
   }
   s.any = true
   router.intake?.noteOutcome(m.intakeKeys ?? [], outcome, fields)
+  if (again) return
   const extra: Record<string, string> = {}
   if (fields.session !== undefined) extra.session = fields.session
   if (fields.reason !== undefined) extra.reason = fields.reason
