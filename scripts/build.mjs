@@ -3,7 +3,7 @@
 // build-id is one line: the git short hash ("nogit" outside git), "-dirty" when tracked files differ from HEAD, and
 // the build time (ISO). The router reads it from its own folder when it starts (`stolik update` compares it).
 import { execFileSync, spawnSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -38,5 +38,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     copyFileSync(join(ROOT, 'src', 'addons', a, 'stolik-addon.json'), join(out, 'addons', a, 'stolik-addon.json'))
   }
   copyFileSync(join(ROOT, 'src', 'addons', 'usage-watch', 'check.py'), join(out, 'addons', 'usage-watch', 'check.py'))
+  // The stolik command is a link to this file (package.json bin), so it must be executable in every new folder.
+  chmodSync(join(out, 'cli', 'stolik.js'), 0o755)
   writeFileSync(join(out, 'build-id'), buildId() + '\n')
 }
