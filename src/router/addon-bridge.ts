@@ -2,6 +2,7 @@
 // to the home chat, the startable folders, starting a full session, recording a run's cost, and the quota gate. Buttons
 // it sends are laid out for the chat app (buttons capability), their data kept in the host's token table (tokens.ts),
 // and come back as `ax:<token>`, routed to the addon. The request handler is wired in app.ts.
+import { randomUUID } from 'node:crypto'
 import { settle } from './outcome.ts'
 import { basename, join } from 'node:path'
 import type { ButtonPress, Inbound, ReactKind } from '../brain/chat-types.ts'
@@ -237,7 +238,14 @@ export class AddonBridge implements UsagePort {
     if (runningSpawns(this.r) >= this.r.maxSpawnedSessions) return { ok: false, error: `${this.r.maxSpawnedSessions} router-started sessions are already running` }
     // A router-started session is written from the owner's DM; the DM's id is never read (only home chats are compared).
     const m: Inbound = { kind: 'text', messageId, text: prompt, replyToId: null, replyToText: null, replyQuoted: false, forwarded: false, from: addon, fromId: this.r.ownerId as UserId, origin: 'addon', chat: { kind: 'dm', id: '' as ChatId, thread: null } }
-    await spawnFor(this.r, basename(real), real, m, prompt)
+    // Stored like a message from the chat, under a key of its own: an addon may start two sessions for one message.
+    const intakeKey = `int:${addon}:${messageId}:${randomUUID()}`
+    if (this.r.intake?.intake({ kind: 'message', intakeKey, inbound: m, albumKey: null }) === 'drop') return { ok: false, error: 'the message could not be stored' }
+    try {
+      await spawnFor(this.r, basename(real), real, m, prompt)
+    } finally {
+      this.r.intake?.settle([intakeKey])
+    }
     return { ok: true }
   }
 

@@ -14,13 +14,13 @@ export type IntakeDeps = {
   log: (msg: string) => void
   // Tells the owner in the chat: one notice for a bad item.
   notice: (text: string) => void
-  // Tells the owner about a disk problem.
+  // Says that there is a disk problem (the router stops right after it, so this must not need the network).
   alert: (text: string) => void
-  // Stops the router. Called once, at the first disk problem.
+  // Stops the router at once: an update that could not be stored must not be confirmed to the chat app. Called once.
   fatal: (reason: string) => void
 }
 
-export type Intake = { intake: IntakeFn; settle: (keys: string[]) => void }
+export type Intake = { intake: IntakeFn; settle: (keys: string[]) => void; close: () => void }
 
 export const BAD_ITEM_NOTICE = 'I could not store this message; send it again.'
 
@@ -151,5 +151,5 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps): Intake {
     }
   }
 
-  return { intake, settle }
+  return { intake, settle, close: () => store.close() }
 }

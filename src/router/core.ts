@@ -25,6 +25,7 @@ import { onSocket, onSocketClose } from './handlers/socket.ts'
 import { onCallback } from './handlers/callbacks.ts'
 import { onInbound } from './handlers/inbound.ts'
 import { logSocketDrop } from './outcome.ts'
+import type { Intake } from './intake.ts'
 import { onChatEvent } from './handlers/group.ts'
 import { announceBoot, stripStaleKeyboards, sweep } from './handlers/timers.ts'
 import { onAccessLost } from './handlers/group.ts'
@@ -136,6 +137,8 @@ export type RouterDeps = {
   idleCloseMinutes?: number
   // The [Done, close] button under a session's last answer (config closeButton). Default on.
   closeButton?: boolean
+  // The message store's intake (config inbox). Undefined: messages are not stored.
+  intake?: Intake
   // How many router-started sessions may run at once (config maxSpawnedSessions). Default 12.
   maxSpawnedSessions?: number
   // The resolved profiles (config, see brain/profiles.ts). Absent: the built-in claude and opencode profiles from claudeModel.
@@ -203,6 +206,7 @@ export class Router {
   // Whether answers get the [Done, close] button, the message that carries it per session, and the last answer message of
   // the running turn per session (see handlers/close-button.ts).
   readonly closeButton: boolean
+  readonly intake: Intake | undefined
   readonly closeButtons = new Map<SessionKey, MessageId>()
   readonly turnAnswers = new Map<SessionKey, MessageId>()
   // The cap on router-started sessions running at once (see RouterDeps.maxSpawnedSessions).
@@ -361,6 +365,7 @@ export class Router {
     if (deps.stopSession) this.stopSession = deps.stopSession
     this.idleCloseMinutes = deps.idleCloseMinutes ?? 60
     this.closeButton = deps.closeButton ?? true
+    this.intake = deps.intake
     this.maxSpawnedSessions = deps.maxSpawnedSessions ?? 12
   }
 
@@ -408,8 +413,8 @@ export class Router {
     this.chat.setHome(this.groupId)
     // Every entry point starts a flow with its own trace id (design §Observability): the logs and audit lines written
     // while it runs carry that id.
-    this.chat.onInbound((m) => runTraced(newTraceId(), () => onInbound(this, m), m.messageId))
-    this.chat.onButton((c) => runTraced(newTraceId(), () => onCallback(this, c)))
+    this.chat.onInbound((m) => runTraced(newTraceId(), () => onInbound(this, m).finally(() => this.intake?.settle(m.intakeKeys ?? [])), m.messageId))
+    this.chat.onButton((c) => runTraced(newTraceId(), () => onCallback(this, c).finally(() => this.intake?.settle(c.intakeKeys ?? []))))
     this.chat.onChatEvent((e) => runTraced(newTraceId(), () => onChatEvent(this, e)))
     this.chat.onStarted(() => {
       this.ready = true
@@ -557,6 +562,11 @@ export class Router {
       closable.close?.()
     } catch (e) {
       this.logger.log(`store close: ${errMsg(e)}`)
+    }
+    try {
+      this.intake?.close()
+    } catch (e) {
+      this.logger.log(`message store close: ${errMsg(e)}`)
     }
   }
   // Resolves when `p` does or at the deadline (clock time), whichever comes first. Past the deadline the stop goes on; the

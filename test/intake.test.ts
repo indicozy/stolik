@@ -8,8 +8,11 @@ import { join } from 'node:path'
 import { MESSAGES_FILE, openMessages } from '../src/adapters/messages-sqlite.ts'
 import type { ChatId, MessageId } from '../src/brain/chat-types.ts'
 import { next } from '../src/brain/inbox.ts'
-import type { IntakeItem, MessagesStore } from '../src/brain/messages-types.ts'
+import type { InboxRow, IntakeItem, MessagesStore } from '../src/brain/messages-types.ts'
 import { makeIntake, openIntake } from '../src/router/intake.ts'
+import { parseTgConfig } from '../src/config.ts'
+import { tgChat, tgMsg, tgThread } from '../src/adapters/chat/tg-ids.ts'
+import { FakeConn, flush, harness, textFrom } from './helpers/fakes.ts'
 import { SESSION, edit, message, press } from './helpers/messages-contract.ts'
 
 const T0 = 1_800_000_000_000
@@ -152,4 +155,128 @@ test('off makes no file; shadow opens the store in the state folder', () => {
   assert.notEqual(store, null)
   assert.equal(existsSync(join(shadow, MESSAGES_FILE)), true)
   store?.close()
+})
+
+// Every row of a fresh store, in id order (ids start at 1).
+function rowsOf(s: MessagesStore): InboxRow[] {
+  const out: InboxRow[] = []
+  for (let id = 1; ; id++) {
+    const r = s.get(id)
+    if (r === null) break
+    out.push(r)
+  }
+  return out
+}
+
+// A router with the intake, started. The store and the intake's notices and logs are the test's.
+async function routerWith(s: MessagesStore = openMessages(':memory:', { next, now: () => T0 }), group: number | null = null) {
+  const made = setup(s)
+  const h = harness({ intake: made.intake, groupId: group === null ? null : tgChat(group) })
+  await h.router.start()
+  return { ...made, ...h }
+}
+
+test('through the router: a message is stored, handled, and its row settles as shadow', async () => {
+  const { s, chat } = await routerWith()
+  await chat.inbound(textFrom('hello', { messageId: tgMsg(10) }))
+  const rows = rowsOf(s)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0]?.state, 'done')
+  assert.equal(rows[0]?.outcome, 'shadow')
+  assert.notEqual(rows[0]?.settledAt, null)
+})
+
+test('through the router: the same update twice is handled once', async () => {
+  const { s, calls, chat } = await routerWith()
+  await chat.inbound(textFrom('hello', { messageId: tgMsg(10) }))
+  await chat.inbound(textFrom('hello', { messageId: tgMsg(10) }))
+  assert.equal(rowsOf(s).length, 1)
+  assert.ok(calls.logs.some((l) => l.startsWith('intake: duplicate')), 'the second delivery is dropped as a duplicate')
+})
+
+test('through the router: a handler that throws still settles its row, and the error goes on', async () => {
+  const { s, chat, router } = await routerWith()
+  // The first thing the owner's message does is record its trace: failing there fails the handler.
+  ;(router.chatTrace as unknown as { set: () => void }).set = () => {
+    throw new Error('handler failed')
+  }
+  await assert.rejects(chat.inbound(textFrom('hello', { messageId: tgMsg(10) })), /handler failed/)
+  const rows = rowsOf(s)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0]?.outcome, 'shadow')
+  assert.notEqual(rows[0]?.settledAt, null)
+})
+
+test('through the router: an album of three settles three rows', async () => {
+  const { s, chat } = await routerWith()
+  const album = [10, 11, 12].map((n) => ({ messageId: tgMsg(n), kind: 'photo' as const }))
+  await chat.inbound({ ...textFrom('three', { messageId: tgMsg(10) }), kind: 'photo', album })
+  const rows = rowsOf(s)
+  assert.equal(rows.length, 3)
+  for (const row of rows) {
+    assert.equal(row.outcome, 'shadow')
+    assert.notEqual(row.settledAt, null)
+  }
+})
+
+const HOME_GROUP = -1001234567890
+test('through the router: a message for a session that is starting settles', async () => {
+  const { s, chat, router, agent, platform } = await routerWith(undefined, HOME_GROUP)
+  const PROJ = `${process.env.HOME ?? '/home'}/proj`
+  platform.dirs.add(PROJ)
+  agent.trusted.add(PROJ)
+  agent.receive(new FakeConn(), { t: 'register', claudePid: 4242, cwd: PROJ })
+  await flush()
+  const topic = { kind: 'home' as const, id: tgChat(HOME_GROUP), thread: tgThread(100) }
+  await chat.inbound(textFrom('/new', { messageId: tgMsg(60), chat: topic }))
+  await flush()
+  await chat.inbound(textFrom('next step', { messageId: tgMsg(70), chat: topic }))
+  await flush()
+  assert.ok(router.spawns.get(PROJ), 'the message is queued for the starting session')
+  const row = rowsOf(s).find((r) => r.messageId === tgMsg(70))
+  assert.equal(row?.outcome, 'shadow')
+  assert.notEqual(row?.settledAt, null)
+})
+
+test('through the router: a bad item gives one notice, and the next message is handled', async () => {
+  const real = openMessages(':memory:', { next, now: () => T0 })
+  let failed = false
+  // A proxy: the store's methods run on the real store, and only intake fails once.
+  const s = new Proxy(real, {
+    get(target, prop) {
+      if (prop === 'intake') {
+        return (item: IntakeItem, now: number) => {
+          if (!failed) {
+            failed = true
+            throw new TypeError('bad payload')
+          }
+          return target.intake(item, now)
+        }
+      }
+      const v: unknown = Reflect.get(target, prop, target)
+      return typeof v === 'function' ? v.bind(target) : v
+    },
+  }) as MessagesStore
+  const { chat, calls } = await routerWith(s)
+  await chat.inbound(textFrom('bad', { messageId: tgMsg(10) }))
+  await chat.inbound(textFrom('good', { messageId: tgMsg(11) }))
+  assert.equal(calls.notices.length, 1)
+  const rows = rowsOf(real)
+  assert.equal(rows[0]?.state, 'refused')
+  assert.equal(rows[1]?.state, 'done')
+  assert.equal(rows[1]?.outcome, 'shadow')
+})
+
+test('through the router: a tap is stored and settled, and stopping the router closes the store', async () => {
+  const { s, chat, router } = await routerWith()
+  await chat.callback({ pressId: 'p1', data: 'x', message: tgMsg(1), from: 'tg:1' as never })
+  assert.deepEqual(rowsOf(s).map((r) => [r.kind, r.outcome]), [['press', 'shadow']])
+  await router.stop()
+  assert.throws(() => s.get(1), /not open/)
+})
+
+test('config: inbox is "off" by default, "shadow" is accepted, and any other value is refused', () => {
+  assert.equal(parseTgConfig({}).inbox, 'off')
+  assert.equal(parseTgConfig({ inbox: 'shadow' }).inbox, 'shadow')
+  assert.throws(() => parseTgConfig({ inbox: 'on' }))
 })

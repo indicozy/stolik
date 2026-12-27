@@ -1,5 +1,6 @@
 // Router side of the addon requests (plan 2.8, 2.11): sends with buttons, the quota gate and the once-a-day alert, the
 // usage log, /usage, and the button route. Uses the router's fakes (test/helpers/fakes.ts).
+import type { Intake } from '../src/router/intake.ts'
 import './helpers/isolate.ts'
 import { tgMsg, tgThread } from '../src/adapters/chat/tg-ids.ts'
 import { test } from 'node:test'
@@ -16,8 +17,8 @@ import type { ChatLogPort } from '../src/ports.ts'
 import { HOME, harness } from './helpers/fakes.ts'
 
 // A bridge over a fresh database (usage rows and the alert day), with a fixed clock (2026-11-14 15:00 local) and a settable quota.
-function bridgeFor(over: { quota?: QuotaStatus | null; weeklyLimitPct?: number; chatLog?: ChatLogPort; readChat?: (from: string, days: number) => ChatLine[] } = {}) {
-  const h = harness({ chatLog: over.chatLog })
+function bridgeFor(over: { quota?: QuotaStatus | null; weeklyLimitPct?: number; chatLog?: ChatLogPort; intake?: Intake; readChat?: (from: string, days: number) => ChatLine[] } = {}) {
+  const h = harness({ chatLog: over.chatLog, intake: over.intake })
   const dir = mkdtempSync(join(tmpdir(), 'bridge-'))
   let quota: QuotaStatus | null = 'quota' in over ? (over.quota as QuotaStatus | null) : { weeklyUsedPct: 37, aheadBy: -48 }
   const now = new Date(2026, 10, 14, 15, 0).getTime()
@@ -255,6 +256,30 @@ test('a tap on an unknown or expired button answers "This button has expired." a
     await onBridgeCallback(b.router, cb, 'Ab3dE5fG7h')
     assert.deepEqual(b.chat.answers.at(-1), { id: 'q1', text: 'This button has expired.' })
     assert.deepEqual(calls, [])
+  } finally {
+    b.cleanup()
+  }
+})
+
+test('spawn: the message is stored under a key of its own and settled; one that cannot be stored starts nothing', async () => {
+  const keys: string[] = []
+  const settled: string[] = []
+  let verdict: 'handle' | 'drop' = 'handle'
+  const intake: Intake = { intake: (i) => { keys.push(i.intakeKey); return verdict }, settle: (k) => { settled.push(...k) }, close: () => {} }
+  const b = bridgeFor({ intake })
+  try {
+    const other = `${HOME}/Documents/projects/other`
+    b.platform.dirs.add(other)
+    b.agent.trusted.add(other)
+    const ask = () => b.bridge.request('notes', 'spawn', { dir: other, prompt: 'p', messageId: 'tg:3' })
+    assert.deepEqual(await ask(), { ok: true })
+    assert.deepEqual(await ask(), { ok: true })
+    assert.match(keys[0] ?? '', /^int:notes:tg:3:/)
+    assert.equal(new Set(keys).size, 2)
+    assert.deepEqual(settled, keys)
+    verdict = 'drop'
+    assert.deepEqual(await ask(), { ok: false, error: 'the message could not be stored' })
+    assert.equal(b.agent.startedSessions.length, 1)
   } finally {
     b.cleanup()
   }

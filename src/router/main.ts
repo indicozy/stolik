@@ -72,7 +72,7 @@ process.on('unhandledRejection', (reason) => {
 
 const { buildRouter } = await import('../app.ts')
 try {
-  router = await buildRouter(cfg)
+  router = await buildRouter(cfg, (reason) => crash('message store', new Error(reason)))
   await router.start()
 } catch (e) {
   stderr(`failed to start: ${errText(e)}`)

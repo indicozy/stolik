@@ -1,5 +1,7 @@
 // In-memory ports for router tests (plan S11). No network, no files, no real timers: every port records what the
 // router asked for, and the test drives inbound messages, socket messages and the clock by hand.
+import type { Intake } from '../../src/router/intake.ts'
+import type { IntakeFn } from '../../src/brain/chat-types.ts'
 import { REACTION_EMOJI, TELEGRAM_CAPABILITIES, toChatError } from '../../src/adapters/chat/telegram.ts'
 import type { TranscriptMeta } from '../../src/brain/resume.ts'
 import { ChunkSendError } from '../../src/brain/outbound-queue.ts'
@@ -306,6 +308,11 @@ export class FakeChat implements ChatPort {
     this.inboundFn = fn
   }
 
+  private intakeFn: IntakeFn | null = null
+  setIntake(fn: IntakeFn): void {
+    this.intakeFn = fn
+  }
+
   onButton(fn: (c: ButtonPress) => Promise<void>): void {
     this.callbackFn = fn
   }
@@ -332,12 +339,29 @@ export class FakeChat implements ChatPort {
   // A message or tap without a chat is the owner's DM (the fakes always had that default; the adapter always sets one).
   async inbound(m: Omit<Inbound, 'chat'> & { chat?: Inbound['chat'] }): Promise<void> {
     if (!this.inboundFn) throw new Error('router has not started')
-    await this.inboundFn({ ...m, chat: m.chat ?? { kind: 'dm', id: '' as ChatId, thread: null } })
+    const full: Inbound = { ...m, chat: m.chat ?? { kind: 'dm', id: '' as ChatId, thread: null } }
+    if (this.intakeFn) {
+      // One item per file of an album, as the adapters do.
+      const albumKey = m.album ? `fake:a:${m.messageId}` : null
+      const files = m.album ?? [{ messageId: m.messageId }]
+      const kind = m.kind === 'edited' ? 'edit' as const : 'message' as const
+      const keys = files.map((f) => `fake:${kind}:${full.chat.id}:${f.messageId}`)
+      const verdicts = files.map((f, i) => this.intakeFn!({ kind, intakeKey: keys[i]!, inbound: { ...full, messageId: f.messageId }, albumKey }))
+      if (verdicts.includes('drop')) return
+      full.intakeKeys = keys
+    }
+    await this.inboundFn(full)
   }
 
   async callback(c: Omit<ButtonPress, 'chat'> & { chat?: ButtonPress['chat'] }): Promise<void> {
     if (!this.callbackFn) throw new Error('router has not started')
-    await this.callbackFn({ ...c, chat: c.chat ?? { kind: 'dm', id: '' as ChatId, thread: null } })
+    const full: ButtonPress = { ...c, chat: c.chat ?? { kind: 'dm', id: '' as ChatId, thread: null } }
+    if (this.intakeFn) {
+      const key = `fake:press:${c.pressId}`
+      if (this.intakeFn({ kind: 'press', intakeKey: key, press: full }) === 'drop') return
+      full.intakeKeys = [key]
+    }
+    await this.callbackFn(full)
   }
 
   async chatEvent(e: ChatEvent): Promise<void> {
@@ -832,7 +856,7 @@ export function harness(opts: {
   profiles?: ResolvedProfiles
   // The backend registry (RouterDeps.backends). Absent: a profile with a backend is refused as not available here.
   backends?: Backends
-  idleCloseMinutes?: number; closeButton?: boolean; maxSpawnedSessions?: number; home?: string
+  idleCloseMinutes?: number; closeButton?: boolean; intake?: Intake; maxSpawnedSessions?: number; home?: string
   // The router's state and attachments folders (RouterDeps.stateDir, inboxDir) and the outbound file mode (outboundFiles).
   stateDir?: string; inboxDir?: string; outboundFiles?: 'denylist' | 'strict'
   // A second agent backend, registered as the 'opencode' kind (the Claude backend is always FakeAgent `agent`).
@@ -863,6 +887,7 @@ export function harness(opts: {
   const audit = new FakeAudit()
   const logger = new FakeLogger()
   const ml: Pick<MlPort, 'transcribe' | 'close'> = { transcribe: async () => '', close: () => {} }
+  if (opts.intake) chat.setIntake(opts.intake.intake)
   const router = new Router({
     ownerId: opts.ownerUserId ?? OWNER,
     groupId: opts.groupId ?? null,
@@ -873,6 +898,7 @@ export function harness(opts: {
     outboundFiles: opts.outboundFiles,
     idleCloseMinutes: opts.idleCloseMinutes,
     closeButton: opts.closeButton,
+    intake: opts.intake,
     maxSpawnedSessions: opts.maxSpawnedSessions,
     socketPath: '/fake/router.sock',
     chat,

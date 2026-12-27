@@ -181,6 +181,8 @@ export const REPO_DIR = join(dirname(fileURLToPath(import.meta.url)), '..')
 //                                  the refuse rules do not block). "strict": only files inside the session's folder, the
 //                                  attachments folder and the system temp folder (links are followed first). With no session
 //                                  folder known, only the attachments and temp folders. The refuse rules apply in both modes.
+//   inbox          "off"|"shadow"  the message store (messages.db in the state folder). "shadow": every message, edit and tap is
+//                                  written there before it is handled; nothing else changes (default "off": no file).
 //   startWhenNoSession boolean     with no live session at all, a plain General message that is not a reply starts a session
 //                                  by itself (a folder named or picked by the route addon, quota permitting), and a message in
 //                                  a folder topic with no live session in that folder starts one there (default true).
@@ -363,6 +365,8 @@ export const TgConfigSchema = z
     routerAutoStart: z.enum(['confirm', 'auto', 'off']).default('confirm'),
     // Which files a reply may send (src/router/state.ts fileAllowed, strictRootAllowed): "denylist" (default) or "strict".
     outboundFiles: z.enum(['denylist', 'strict']).default('denylist'),
+    // The message store (src/router/intake.ts): "off" (default) or "shadow".
+    inbox: z.enum(['off', 'shadow']).default('off'),
     // With no live session, a plain message that is not a reply starts one by itself (route.ts, inbound.ts topics). Default on.
     startWhenNoSession: z.boolean().default(true),
     // Minutes a session may sit idle before the router closes it (idle close, docs/design-v3.md §4.1). 0 turns it off.

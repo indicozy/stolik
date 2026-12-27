@@ -44,6 +44,8 @@ import { fromDbChat } from './adapters/store-ids.ts'
 import { legacyMsgId, storedId } from './adapters/legacy-ids.ts'
 import { LogsTopic, type LogsThreadStore } from './router/logs-topic.ts'
 import { TracedChat } from './router/traced-chat.ts'
+import { makeIntake, openIntake, type Intake } from './router/intake.ts'
+import { redact } from './brain/common.ts'
 import { claudeVersion, writeForensics } from './router/forensics.ts'
 import { buildDoctorDeps, runChecks } from './cli/doctor.ts'
 import type { DebugMl } from './brain/observe.ts'
@@ -135,7 +137,28 @@ function readBuildId(): string | null {
   }
 }
 
-export async function buildRouter(cfg: Config): Promise<Router> {
+// The intake of the message store (config inbox), or undefined when it is off. A store that cannot be opened is said and left
+// out: in "shadow" nothing depends on it yet.
+function openMessageIntake(
+  mode: 'off' | 'shadow',
+  secrets: string[],
+  say: (text: string) => void,
+  fatal: (reason: string) => void,
+): Intake | undefined {
+  try {
+    const store = openIntake(mode, STATE_DIR, { redact: (s) => redact(s, secrets) })
+    if (store === null) return undefined
+    for (const n of store.notices) say(n)
+    return makeIntake(store, { now: () => Date.now(), log, notice: say, alert: logWarn, fatal })
+  } catch (e) {
+    logWarn(`message store not opened: ${errMsg(e)}`)
+    say(`The message store could not be opened (${errMsg(e)}). Messages are handled without it.`)
+    return undefined
+  }
+}
+
+// `fatal` ends the process at once (a disk error of the message store).
+export async function buildRouter(cfg: Config, fatal: (reason: string) => void = (reason) => { throw new Error(reason) }): Promise<Router> {
   const home = homedir()
   const oldTokens = cfg.oldToken ? [cfg.oldToken] : []
   const secrets = [cfg.token, ...oldTokens].filter((s) => s.length > 0)
@@ -308,7 +331,11 @@ export async function buildRouter(cfg: Config): Promise<Router> {
         release: (key) => desk.detach(key),
       }
     : undefined
+  const intake = openMessageIntake(tg.inbox, secrets, (text) => void chat.sendText(text).catch((e: unknown) => log(`send failed: ${errMsg(e)}`)), fatal)
+  // On the port itself: the wrappers only carry what goes out.
+  if (intake) port.setIntake?.(intake.intake)
   const router: Router = new Router({
+    intake,
     build: readBuildId(),
     schema: store.schemaVersion(),
     outboundPending: () => Object.values(queues.depths()).reduce((a, b) => a + b, 0),
