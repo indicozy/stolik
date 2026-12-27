@@ -158,25 +158,36 @@ async function goLate(router: Router, m: Inbound, row: InboxRow): Promise<void> 
   // The reason is read from the row before the tap: the tap's send-now has cleared it in the store.
   if (row.reason === 'interrupted' || !target) return onInbound(router, m, { replay: true })
   const s = sessionOf(router, target)
-  // A message that was meant for a start's rights goes to a session with those rights only.
-  if (s && (!target.start || sameStart(s.startedWith, target.start))) return give(router, s, m, fresh, fresh.isRepeat)
+  // A message that was meant for a session's rights goes to that session only when the rights fit.
+  if (s && rightsFit(s, target)) return give(router, s, m, fresh, fresh.isRepeat)
   openInbound(m)
   if (s) return refuse(router, m, 'other rights', OTHER_RIGHTS)
   if (await refusedNow(router, m)) return
   // The rights are never guessed: a row without them, or for a profile that is gone, starts nothing.
   const start = target.start
   if (!start || !router.profiles.profiles.get(start.profile)) return refuse(router, m, 'start unknown', GONE_START)
-  // A start already queued for the folder joins only when it has the same rights.
-  const queued = router.spawns.get(target.cwd)
-  if (queued && (queued.profile !== start.profile || queued.spec.readOnly !== start.readOnly)) return refuse(router, m, 'other start', OTHER_STARTING)
   const p = fresh.prepared ?? (await prepare(router, m, m.text))
   if (!p) return settleNotDelivered(router, m)
   // Asked again: the download and the transcription take time, and the router may have been locked meanwhile.
   if (await refusedNow(router, m)) return
+  // Checked after the last await, so a start queued while the message was waiting is seen here. A start queued for the
+  // folder joins only when it has the same rights.
+  const queued = router.spawns.get(target.cwd)
+  if (queued && (queued.profile !== start.profile || queued.spec.readOnly !== start.readOnly)) return refuse(router, m, 'other start', OTHER_STARTING)
   await spawnFor(router, basename(target.cwd), target.cwd, m, p.body, p, { profile: start.profile, readOnly: start.readOnly })
 }
 
-// The session a message was meant for has the rights it was started with, or the message is not given to it.
+// Whether a message that was meant for `t` may go to the session `s`, by the rights each one has.
+// A session matched by its process (key and folder, or the start's spawn token) is the same process: it fits unless both
+// rights are known and differ. A session matched only by its backend session may have been resumed with other rights:
+// it fits only when both rights are known and equal.
+function rightsFit(s: Session, t: SessionRef): boolean {
+  const sameProcess = (String(s.key) === t.key && s.cwd === t.cwd) || (t.spawnToken !== null && s.backendKey === t.spawnToken)
+  if (sameProcess) return s.startedWith === undefined || t.start === undefined || sameStart(s.startedWith, t.start)
+  return s.startedWith !== undefined && t.start !== undefined && sameStart(s.startedWith, t.start)
+}
+
+// The session has the rights a start was made with.
 function sameStart(have: Session['startedWith'], want: NonNullable<SessionRef['start']>): boolean {
   return have !== undefined && have.profile === want.profile && have.readOnly === want.readOnly
 }
@@ -191,7 +202,10 @@ async function giveAgain(router: Router, m: Inbound, row: InboxRow): Promise<voi
   const from = router.clock.now()
   let s = row.target ? sessionOf(router, row.target) : null
   await until(router, () => {
-    s = row.target ? sessionOf(router, row.target) : null
+    const t = row.target
+    s = t ? sessionOf(router, t) : null
+    // A session whose rights do not fit is not the one back: the owner is asked.
+    if (s && t && !rightsFit(s, t)) s = null
     return s !== null || router.clock.now() - from >= SAME_SESSION_MS
   })
   if (s === null) {

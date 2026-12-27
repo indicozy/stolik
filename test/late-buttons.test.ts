@@ -372,3 +372,66 @@ test('a tap while the router is locked delivers nothing, and the same tap works 
   await flush()
   assert.equal(got(h).filter((c) => c.includes('old')).length, 1, 'delivered once after the unlock')
 })
+
+test('a read-only session that survived a router restart gets the message once, and nothing is started', async () => {
+  const s = newStore()
+  await askedAbout(s, 10, { profile: 'claude', readOnly: true }, 11 * MIN)
+  const rec = recording()
+  const h = await run(s, { late: 11 * MIN, before: rec.before })
+  await pass(h, SESSIONS_BACK_MS)
+  const notice = askedNotice(h, 'more than 10 minutes old')
+  assert.ok(notice, 'the owner is asked')
+  // The same process registers again after the restart: its start is not known to the new router.
+  await connect(h, { claudePid: 4242 })
+  const sess = h.router.registry.list()[0]
+  assert.ok(sess, 'the session is registered')
+  const r = row(s, 10)
+  assert.ok(r?.target, 'the row has its target')
+  s.patch(r.id, { target: { ...r.target, key: String(sess.key) } }, h.clock.now())
+  await tap(h, notice.opts?.rows?.[0]?.[0]?.data ?? '', notice.id, 'pa7')
+  await flush()
+  assert.equal(got(h).filter((c) => c.includes('old')).length, 1, 'delivered to the session once')
+  assert.equal(rec.specs.length, 0, 'nothing is started')
+  assert.equal(row(s, 10)?.state, 'handed', 'the row is settled')
+})
+
+test('the same conversation resumed with full rights under another key is not given the message', async () => {
+  const s = newStore()
+  await askedAbout(s, 10, { profile: 'claude', readOnly: true }, 11 * MIN)
+  const h = await run(s, { late: 11 * MIN })
+  await pass(h, SESSIONS_BACK_MS)
+  const notice = askedNotice(h, 'more than 10 minutes old')
+  assert.ok(notice, 'the owner is asked')
+  // The conversation was resumed in another process with full rights, so it has other rights than the message was meant for.
+  await connect(h, { claudePid: 4343 })
+  const sess = h.router.registry.list()[0]
+  assert.ok(sess, 'the session is registered')
+  sess.backendSessionId = 'conv-1'
+  const r = row(s, 10)
+  assert.ok(r?.target, 'the row has its target')
+  s.patch(r.id, { target: { ...r.target, key: 'an-old-key', backendSessionId: 'conv-1' } }, h.clock.now())
+  await tap(h, notice.opts?.rows?.[0]?.[0]?.data ?? '', notice.id, 'pa8')
+  await flush()
+  assert.equal(got(h).filter((c) => c.includes('old')).length, 0, 'the message is not delivered')
+  assert.equal(row(s, 10)?.state, 'refused', 'the message is refused')
+})
+
+test('the same conversation under another key is not given the message when neither rights is known', async () => {
+  const s = newStore()
+  await askedAbout(s, 10, undefined, 11 * MIN)
+  const h = await run(s, { late: 11 * MIN })
+  await pass(h, SESSIONS_BACK_MS)
+  const notice = askedNotice(h, 'more than 10 minutes old')
+  assert.ok(notice, 'the owner is asked')
+  await connect(h, { claudePid: 4343 })
+  const sess = h.router.registry.list()[0]
+  assert.ok(sess, 'the session is registered')
+  sess.backendSessionId = 'conv-2'
+  const r = row(s, 10)
+  assert.ok(r?.target, 'the row has its target')
+  s.patch(r.id, { target: { ...r.target, key: 'an-old-key', backendSessionId: 'conv-2' } }, h.clock.now())
+  await tap(h, notice.opts?.rows?.[0]?.[0]?.data ?? '', notice.id, 'pa9')
+  await flush()
+  assert.equal(got(h).filter((c) => c.includes('old')).length, 0, 'the message is not delivered')
+  assert.equal(h.agent.startedSessions.length, 0, 'no start')
+})
