@@ -193,6 +193,8 @@ export interface MessagesStore {
   get(id: number): InboxRow | null
   // The message row (kind 'message') with this chat message id. Edits and presses share the id and are not returned.
   byMessage(chatId: ChatId, messageId: MessageId): InboxRow | null
+  // Whether any row (a message, an edit or a press) has this chat message id and was received in [fromMs, toMs].
+  hasRowIn(messageId: MessageId, fromMs: number, toMs: number): boolean
   open(): InboxRow[]
   openFor(convKey: string): InboxRow[]
   // Open rows whose spawn token is this one.

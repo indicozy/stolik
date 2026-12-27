@@ -260,11 +260,18 @@ export function recordMsg(router: Router, s: Session, messageId: MessageId, thre
 // A plain message. General (or the owner's DM) unless `to` names a topic: replies to a message pass its thread.
 // `level` is the message's notification level (default: it pings).
 export async function say(router: Router, text: string, replyTo?: MessageId, to: SendTarget = {}, rows?: Rows, level: NotifyLevel = DEFAULT_LEVEL): Promise<void> {
+  await sayChecked(router, text, replyTo, to, rows, level)
+}
+
+// Like say, and true when the text went out. A notice that did not go out is not counted as told.
+export async function sayChecked(router: Router, text: string, replyTo?: MessageId, to: SendTarget = {}, rows?: Rows, level: NotifyLevel = DEFAULT_LEVEL): Promise<boolean> {
   try {
     const id = await router.chat.sendText(text, { replyTo, ...to, ...(rows ? { rows } : {}), level })
     logOutgoing(router, { kind: 'notice', text, tg_message_id: id })
+    return true
   } catch (e) {
     router.logger.log(`send failed: ${errMsg(e)}`)
+    return false
   }
 }
 

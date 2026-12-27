@@ -44,7 +44,10 @@ export type Intake = {
   replays: boolean
   // Claims the open rows of the last run (an update sent again is then known) and says what each one needs. A tap is never
   // done again: it ends here.
-  recover: () => Recovered[]
+  // A gap (another version ran in between, see replay.ts) is passed to atRestart: an open row is then not sent by itself.
+  recover: (gap: boolean) => Recovered[]
+  // The message store itself, for the replay check (hasRowIn).
+  messages: MessagesStore
   // The whole album, kept on its first row before the rows of the other files end in it.
   noteAlbum: (keys: readonly string[], m: Inbound) => void
   noteWait: (id: number, reason: WaitReason) => void
@@ -317,7 +320,7 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
     return old.length
   }
 
-  function recover(): Recovered[] {
+  function recover(gap: boolean): Recovered[] {
     const out: Recovered[] = []
     for (const row of store.open()) {
       guarded([row.intakeKey], 'the restart', () => {
@@ -327,9 +330,9 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
           return
         }
         const now = deps.now()
-        const action = atRestart(row, now, false)
+        const action = atRestart(row, now, gap)
         rows.set(row.intakeKey, row.id)
-        out.push({ row: store.apply(row.id, { event: { t: 'restart', now, gap: false } }, now), action })
+        out.push({ row: store.apply(row.id, { event: { t: 'restart', now, gap } }, now), action })
       })
     }
     return out
@@ -350,5 +353,5 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
     guarded([`row ${id}`], 'the notice', () => { store.patch(id, { askedAt: deps.now() }, deps.now()) })
   }
 
-  return { replays: mode === 'on', recover, noteAlbum, noteWait, noteAsked, intake, notePrepared, noteStep, noteFiles, noteOutcome, settle, endOldRows, close: () => store.close() }
+  return { replays: mode === 'on', messages: store, recover, noteAlbum, noteWait, noteAsked, intake, notePrepared, noteStep, noteFiles, noteOutcome, settle, endOldRows, close: () => store.close() }
 }

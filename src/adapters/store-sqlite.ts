@@ -918,6 +918,13 @@ export class SqliteStore implements StorePort, DbStorePort {
     this.db.prepare('DELETE FROM trace_map WHERE at < ?').run(beforeMs)
   }
 
+  inboundTracesSince(atMs: number): TraceRecord[] {
+    return this.db
+      .prepare("SELECT message_id, dir, trace, at FROM trace_map WHERE dir = 'in' AND at >= ? ORDER BY at, rowid")
+      .all(atMs)
+      .map((r) => ({ messageId: String(r.message_id) as MessageId, dir: 'in' as const, trace: String(r.trace), at: Number(r.at) }))
+  }
+
   listRouterDecisions(limit: number): RouterDecisionRecord[] {
     return this.db
       .prepare('SELECT at, chosen, confidence, outcome FROM router_decisions ORDER BY id DESC LIMIT ?')

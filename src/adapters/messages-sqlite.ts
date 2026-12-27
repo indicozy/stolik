@@ -511,6 +511,11 @@ class Messages implements MessagesStore {
     return this.one("SELECT * FROM inbox WHERE kind = 'message' AND chat_id = ? AND message_id = ? ORDER BY id LIMIT 1", chatId, messageId)
   }
 
+  hasRowIn(messageId: MessageId, fromMs: number, toMs: number): boolean {
+    // Only the id is read here, so this is not a full row (toRow would not fit it).
+    return this.db.prepare('SELECT id FROM inbox WHERE message_id = ? AND received_at BETWEEN ? AND ? LIMIT 1').get(messageId, fromMs, toMs) !== undefined
+  }
+
   open(): InboxRow[] {
     return this.many('SELECT * FROM inbox WHERE settled_at IS NULL ORDER BY id')
   }
