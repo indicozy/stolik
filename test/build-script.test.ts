@@ -2,7 +2,7 @@ import './helpers/isolate.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -16,6 +16,7 @@ test('build script: builds into the given folder and writes build-id beside the 
     assert.equal(r.status, 0, r.stderr)
     assert.ok(existsSync(join(out, 'router', 'main.js')))
     assert.ok(existsSync(join(out, 'cli', 'stolik.js')))
+    assert.equal(statSync(join(out, 'cli', 'stolik.js')).mode & 0o111, 0o111, 'the stolik command can be run')
     assert.ok(existsSync(join(out, 'addons', 'modes', 'stolik-addon.json')))
     assert.ok(existsSync(join(out, 'addons', 'usage-watch', 'check.py')))
     const id = readFileSync(join(out, 'build-id'), 'utf8').trim()
