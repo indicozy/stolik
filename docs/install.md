@@ -209,6 +209,25 @@ same timeline, short form. Files are in `~/.local/state/stolik/logs/` (10 MB per
 
 To keep an old unit next to a new one, install the new one under another name, e.g. `--name stolik`.
 
+## Update
+
+`stolik update` takes the router to the current commit of this checkout. It builds first. If the build fails, nothing
+changes. Then it waits for the router to be quiet: no open prompt, ask or message. It waits up to 10 minutes. If the
+router is still busy, it stops, changes nothing and exits 3.
+
+Then it stops the router, copies the database, and starts the new build. The new build must be ready within 45 seconds
+and still run 10 seconds later. If not, it goes back to the old build, prints the journal, and exits 1.
+
+| Command | Does |
+|---|---|
+| `stolik update` | Build, wait for quiet, swap, check. Exit 0 when it worked |
+| `stolik update --now` | Same, without waiting. Open prompts are cut off |
+| `stolik update --wait 3` | Wait up to 3 minutes instead of 10 |
+| `stolik update --rollback` | Put back the build from before the last update. The database is not changed |
+
+The old build stays in `dist.prev` until the next update replaces it. A build that was rolled back is kept in
+`dist.failed` until the next rollback replaces it. Exit 2 means the old build did not start either. Then fix it by hand and start the unit.
+
 ## Coming from tg-bridge
 
 `stolik migrate` copies your old tg-bridge settings and state into the stolik locations. It does not move anything. Your old files stay where they are.

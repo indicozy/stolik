@@ -7,3 +7,6 @@ test/.tmp-*
 ml/.venv
 ml/.smoke
 __pycache__
+dist.next
+dist.prev
+dist.failed
