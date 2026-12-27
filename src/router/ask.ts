@@ -47,28 +47,30 @@ export function parseAskInput(toolName: string, toolInput: unknown): AskInput | 
 
 const PATH_TOOLS = new Set(['Edit', 'Write', 'Read', 'NotebookEdit'])
 
-// A short human summary of a tool call: the command for Bash (its description above it), the path or URL or query for
-// the file and web tools, and the whole input as JSON for anything else (MCP tools included). Not cut here: the message
-// builder redacts first and cuts after.
+// The field that sums up a call of each tool. It comes first, without its name.
+function headField(toolName: string): string | null {
+  if (toolName === 'Bash') return 'command'
+  if (PATH_TOOLS.has(toolName)) return 'file_path'
+  if (toolName === 'WebFetch') return 'url'
+  if (toolName === 'WebSearch') return 'query'
+  return null
+}
+
+// A tool call as text: for the known tools the command (its description above it), path, URL or query, then every other
+// field by name, so nothing the owner allows is left out. The whole input as JSON for anything else (MCP tools included).
+// Not cut here: the message builder redacts first and cuts after.
 export function permissionDetail(toolName: string, input: Record<string, unknown>): string {
-  const field = (key: string): string | null => (typeof input[key] === 'string' ? (input[key] as string) : null)
-  if (toolName === 'Bash') {
-    const command = field('command')
-    if (command !== null) {
-      const description = field('description')
-      return description ? `${description}\n${command}` : command
-    }
-  } else if (PATH_TOOLS.has(toolName)) {
-    const path = field('file_path')
-    if (path !== null) return path
-  } else if (toolName === 'WebFetch') {
-    const url = field('url')
-    if (url !== null) return url
-  } else if (toolName === 'WebSearch') {
-    const query = field('query')
-    if (query !== null) return query
+  const key = headField(toolName)
+  const head = key === null ? undefined : input[key]
+  if (key === null || typeof head !== 'string') return JSON.stringify(input, null, 1)
+  const lines = [head]
+  for (const [name, value] of Object.entries(input)) {
+    if (name === key || value === undefined) continue
+    if (toolName === 'Bash' && name === 'description' && typeof value === 'string') {
+      if (value) lines.unshift(value)
+    } else lines.push(typeof value === 'string' ? `${name}:\n${value}` : `${name}: ${JSON.stringify(value)}`)
   }
-  return JSON.stringify(input, null, 1)
+  return lines.join('\n')
 }
 
 // The tool an ask is about: the real tool name for a permission prompt, else the variant's own name.

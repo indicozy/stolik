@@ -71,7 +71,7 @@ test('parseAskInput: ExitPlanMode needs a non-empty plan string; other tools are
 
 test('parseAskInput: any other tool is a Permission prompt with its name and a detail', () => {
   assert.deepEqual(parseAskInput('Bash', { command: 'ls -la' }), { tool: 'Permission', toolName: 'Bash', detail: 'ls -la' })
-  assert.deepEqual(parseAskInput('Edit', { file_path: '/p/a.ts', old_string: 'x', new_string: 'y' }), { tool: 'Permission', toolName: 'Edit', detail: '/p/a.ts' })
+  assert.deepEqual(parseAskInput('Edit', { file_path: '/p/a.ts', old_string: 'x', new_string: 'y' }), { tool: 'Permission', toolName: 'Edit', detail: '/p/a.ts\nold_string:\nx\nnew_string:\ny' })
   const mcp = parseAskInput('mcp__github__create_issue', { title: 'T', body: 'B' })
   assert.deepEqual(mcp, { tool: 'Permission', toolName: 'mcp__github__create_issue', detail: JSON.stringify({ title: 'T', body: 'B' }, null, 1) })
 })
@@ -87,10 +87,14 @@ test('parseAskInput: malformed permission input (not an object, or no tool name)
 test('permissionDetail: Bash shows the description above the command; file and web tools show their key field', () => {
   assert.equal(permissionDetail('Bash', { command: 'npm test', description: 'Run the tests' }), 'Run the tests\nnpm test')
   assert.equal(permissionDetail('Bash', { command: 'npm test' }), 'npm test')
-  assert.equal(permissionDetail('Write', { file_path: '/x.md', content: 'big' }), '/x.md')
+  assert.equal(permissionDetail('Write', { file_path: '/x.md', content: 'big' }), '/x.md\ncontent:\nbig')
   assert.equal(permissionDetail('Read', { file_path: '/x.md' }), '/x.md')
   assert.equal(permissionDetail('NotebookEdit', { file_path: '/n.ipynb' }), '/n.ipynb')
-  assert.equal(permissionDetail('WebFetch', { url: 'https://example.com', prompt: 'p' }), 'https://example.com')
+  assert.equal(permissionDetail('WebFetch', { url: 'https://example.com', prompt: 'p' }), 'https://example.com\nprompt:\np')
+  // Every other field is shown too: what the owner allows is the whole call.
+  assert.equal(permissionDetail('Bash', { command: 'ls', timeout: 5, dangerouslyDisableSandbox: true }), 'ls\ntimeout: 5\ndangerouslyDisableSandbox: true')
+  assert.equal(permissionDetail('Edit', { file_path: '/x', old_string: 'a', new_string: 'b' }), '/x\nold_string:\na\nnew_string:\nb')
+  assert.equal(permissionAsk('p', 'Write', permissionDetail('Write', { file_path: '/x', content: 'z'.repeat(6000) })).full, false)
   assert.equal(permissionDetail('WebSearch', { query: 'stolik' }), 'stolik')
   // Without the key field the tool falls back to its JSON input.
   assert.equal(permissionDetail('Bash', { timeout: 5 }), JSON.stringify({ timeout: 5 }, null, 1))

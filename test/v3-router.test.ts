@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 const DAY = 24 * 60 * 60 * 1000
 import { FakeConn, HOME, OWNER, flush, harness, textFrom } from './helpers/fakes.ts'
 import { tgChat, tgMsg, tgThread } from '../src/adapters/chat/tg-ids.ts'
-import { parseCallbackData, permissionButtons, PERMISSION_MORE_REFUSAL } from '../src/router/state.ts'
+import { parseCallbackData, permissionButtons, PERMISSION_CUT_NOTE, PERMISSION_CUT_REFUSAL, PERMISSION_MORE_REFUSAL } from '../src/router/state.ts'
 
 const PROJ = `${HOME}/proj`
 const GROUP = -1001234567890
@@ -257,4 +257,47 @@ test('a typed yes on a prompt whose full text was never shown is refused with th
   await flush()
   assert.ok(chat.sent.some((s) => s.text === PERMISSION_MORE_REFUSAL), 'the typed yes is answered with the See more hint')
   assert.ok(router.pending.has('abcde'))
+})
+
+test('See more that does not reach the chat leaves the prompt as not shown: Allow and a typed yes are still refused', async () => {
+  const { chat, platform, agent, conn, router } = await groupWithSession()
+  platform.away = true
+  agent.receive(conn, { t: 'permission_request', request_id: 'abcde', tool_name: 'Write', description: 'write', input_preview: JSON.stringify({ content: 'z'.repeat(1000) }) })
+  await flush()
+  const prompt = chat.sent.find((s) => s.opts?.perm?.requestId === 'abcde')
+  assert.ok(prompt)
+  const press = (id: string, data: string) =>
+    chat.callback({ pressId: id, data, message: prompt.id, from: OWNER, chat: { kind: 'home', id: GROUP_ID, thread: tgThread(100) } })
+  const editText = chat.editText.bind(chat)
+  chat.editText = async () => { throw new Error('edit failed') }
+  await press('m1', 'perm:more:abcde')
+  await flush()
+  chat.editText = editText
+  await press('a1', 'perm:allow:abcde')
+  await flush()
+  assert.equal(chat.answers.find((a) => a.id === 'a1')?.text, PERMISSION_MORE_REFUSAL)
+  assert.ok(router.pending.has('abcde'))
+})
+
+test('hook path: a cut request has only Deny, and an Allow tap is refused; Deny works', async () => {
+  const { chat, platform, agent, router } = await groupWithSession()
+  platform.away = true
+  const hook = new FakeConn()
+  agent.receive(hook, { t: 'ask', claudePid: 5151, cwd: PROJ, tool_name: 'Bash', tool_input: { command: 'z'.repeat(6000) } })
+  await flush()
+  const prompt = chat.sent.find((s) => s.text.includes('wants to run Bash'))
+  assert.ok(prompt)
+  assert.ok(prompt.text.endsWith(PERMISSION_CUT_NOTE))
+  const buttons = (prompt.opts?.rows ?? []).flat()
+  assert.deepEqual(buttons.map((b) => b.text), ['❌ Deny'])
+  const deny = String((buttons[0] as { data?: string }).data)
+  const press = (id: string, data: string) =>
+    chat.callback({ pressId: id, data, message: prompt.id, from: OWNER, chat: { kind: 'home', id: GROUP_ID, thread: tgThread(100) } })
+  await press('a1', deny.replace(/n$/, 'y'))
+  await flush()
+  assert.equal(chat.answers.find((a) => a.id === 'a1')?.text, PERMISSION_CUT_REFUSAL)
+  assert.equal(router.asks.size, 1)
+  await press('d1', deny)
+  await flush()
+  assert.equal(router.asks.size, 0)
 })
