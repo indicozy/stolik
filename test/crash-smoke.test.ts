@@ -13,7 +13,7 @@ import { launchChild, runScenario } from './crash/run.ts'
 const HERE = dirname(fileURLToPath(import.meta.url))
 
 test('death after the insert: one row after the restart, and the update is given again', async () => {
-  const r = await runScenario({ name: 'intake:after-insert', texts: ['hello'], crashAt: 'intake:after-insert' })
+  const r = await runScenario({ name: 'intake:after-insert', updates: ['hello'], crashAt: 'intake:after-insert' })
   assert.equal(r.signal, 'SIGKILL')
   assert.equal(r.rows.length, 1, 'one row for one message')
   assert.deepEqual(r.given, [1, 1], 'the first start never confirmed the update, so it is given again')
@@ -21,14 +21,14 @@ test('death after the insert: one row after the restart, and the update is given
 })
 
 test('death before the insert: the update is given again and ends as one row', async () => {
-  const r = await runScenario({ name: 'intake:before-insert', texts: ['hello'], crashAt: 'intake:before-insert' })
+  const r = await runScenario({ name: 'intake:before-insert', updates: ['hello'], crashAt: 'intake:before-insert' })
   assert.equal(r.signal, 'SIGKILL')
   assert.equal(r.rows.length, 1)
   assert.deepEqual(r.given, [1, 1])
 })
 
 test('the n-th pass is the one that kills: the confirmed update stays, the next one is given again', async () => {
-  const r = await runScenario({ name: 'intake:after-insert:2', texts: ['first', 'second'], crashAt: 'intake:after-insert:2' })
+  const r = await runScenario({ name: 'intake:after-insert:2', updates: ['first', 'second'], crashAt: 'intake:after-insert:2' })
   assert.equal(r.signal, 'SIGKILL')
   assert.equal(r.rows.length, 2)
   assert.deepEqual(r.given, [1, 2, 2])

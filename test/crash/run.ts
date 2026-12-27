@@ -3,7 +3,7 @@
 // is ended before this returns, also when a run fails or times out.
 import '../helpers/isolate.ts'
 import { fork, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
@@ -14,8 +14,30 @@ import { pendingUpdates, readJournal, type ChildMsg, type FakeUpdate, type Folde
 
 export type CrashAt = `${CrashPointName}` | `${CrashPointName}:${number}`
 
-// One scenario: the owner's texts in order (message ids 1, 2, ...), and the point where the first child is killed.
-export type Scenario = { name: string; texts: string[]; crashAt?: CrashAt }
+// One update of a scenario: the owner's text, or a voice note (its words are the fake transcription's).
+export type Upd = string | { voice: true }
+
+// One scenario: the updates in order (message ids 1, 2, ...), and the point where the first child is killed.
+// `downFor`: the ms the child is down before its second start (default RESTART_GAP_MS). `refuseSends`: the chat refuses
+// every send of the second start. `startup: false`: no session of the folder is registered at the first start, so a text
+// such as "new proj-replay: ..." starts one. `register`: in which child a started session registers (default 'first').
+// `thirdStart`: a third normal start after the second. `mayNotReach`: the kill point may not be passed; then it is a
+// normal run.
+export type Scenario = {
+  name: string
+  updates: Upd[]
+  crashAt?: CrashAt
+  downFor?: number
+  refuseSends?: boolean
+  startup?: boolean
+  register?: 'first' | 'second' | 'never'
+  thirdStart?: boolean
+  mayNotReach?: boolean
+}
+
+// What one start of a child does: whether the folder's session registers at the start, whether the chat refuses sends,
+// whether a started session registers in this start, and the ms the child was down before it (from the last journal time).
+export type StartPlan = { startup: boolean; refuseSends: boolean; register: 'now' | 'later' | 'never'; gapMs: number }
 
 export type RowOut = { id: number; message_id: string; state: string; reason: string | null; step: string | null }
 
@@ -26,17 +48,26 @@ export type Report = {
   confirmedUpTo: number
   sent: string[]
   handovers: string[]
+  handMsgs: string[] // the chat message id of each hand-over, as the router gave it to the session (wire form)
+  started: string[] // the spawn token of each session start, in order
+  transcribes: number
   killed: string[]
+  partFiles: string[] // the .part files left in the inbox folder: a download that was cut off
+  crashed: boolean // the first start was killed
   rows: RowOut[] // read after the last child ended
   ms: number
 }
 
 export type ChildRun = { settled: boolean; code: number | null; signal: NodeJS.Signals | null; stderr: string }
 
+
 const CHILD = join(dirname(fileURLToPath(import.meta.url)), 'child.ts')
 const TIMEOUT_MS = 15_000
 // The second start of a child comes this long after the last thing the journal shows the first start did.
-const RESTART_GAP_MS = 60_000
+export const RESTART_GAP_MS = 60_000
+
+// The start plan of a start that is not the first: no crash, a normal run.
+const NORMAL: StartPlan = { startup: true, refuseSends: false, register: 'never', gapMs: RESTART_GAP_MS }
 // Children this harness started and has not seen exit.
 const live = new Set<ChildProcess>()
 
@@ -52,7 +83,7 @@ function xdgEnv(stateDir: string): NodeJS.ProcessEnv {
 
 // Starts one child on the folder and feeds it the updates it has not confirmed yet, until it settles or exits. The
 // environment is built here, from nothing else: no chat token, and the kill point only when asked for.
-export function launchChild(stateDir: string, updates: FakeUpdate[], crashAt?: string): Promise<ChildRun> {
+export function launchChild(stateDir: string, updates: FakeUpdate[], crashAt?: string, plan: StartPlan = NORMAL): Promise<ChildRun> {
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH ?? '',
     HOME: process.env.HOME ?? '',
@@ -96,7 +127,12 @@ export function launchChild(stateDir: string, updates: FakeUpdate[], crashAt?: s
         const msg: ParentMsg = {
           t: 'updates',
           items: pendingUpdates(updates, folded.confirmedUpTo),
-          startAt: folded.lastAt === null ? null : folded.lastAt + RESTART_GAP_MS,
+          startAt: folded.lastAt === null ? null : folded.lastAt + plan.gapMs,
+          startup: plan.startup,
+          refuseSends: plan.refuseSends,
+          registerNow: plan.register === 'now',
+          // A session started by an earlier start registers now, with its token, when this start is the one it waits for.
+          registerToken: plan.register === 'later' && folded.started.length > 0 ? folded.started[folded.started.length - 1] : null,
         }
         child.send(msg)
       } else if (m.t === 'settled') {
@@ -136,32 +172,56 @@ export function makeStateDir(): string {
   return stateDir
 }
 
+// The .part files a download left in the inbox folder, by name.
+function partFiles(stateDir: string): string[] {
+  const dir = join(stateDir, 'inbox')
+  if (!existsSync(dir)) return []
+  return readdirSync(dir, { recursive: true }).map(String).filter(name => name.endsWith('.part'))
+}
+
 export async function runScenario(s: Scenario): Promise<Report> {
   const started = Date.now()
   const stateDir = makeStateDir()
-  const updates: FakeUpdate[] = s.texts.map((text, i) => ({ id: i + 1, text }))
+  const updates: FakeUpdate[] = s.updates.map((u, i) => (typeof u === 'string' ? { id: i + 1, text: u } : { id: i + 1, text: '', voice: true }))
+  const register = s.register ?? 'first'
+  const first: StartPlan = { startup: s.startup ?? true, refuseSends: false, register: register === 'first' ? 'now' : 'never', gapMs: RESTART_GAP_MS }
+  const second: StartPlan = { startup: s.startup ?? true, refuseSends: s.refuseSends === true, register: register === 'second' ? 'later' : 'never', gapMs: s.downFor ?? RESTART_GAP_MS }
   try {
-    const first = await launchChild(stateDir, updates, s.crashAt)
-    if (s.crashAt) {
-      if (first.signal !== 'SIGKILL' || first.settled) {
-        throw new Error(`${s.name}: expected SIGKILL at ${s.crashAt}, got ${describe(first)}`)
+    const one = await launchChild(stateDir, updates, s.crashAt, first)
+    const crashed = one.signal === 'SIGKILL'
+    if (s.crashAt && !crashed && !s.mayNotReach) {
+      throw new Error(`${s.name}: expected SIGKILL at ${s.crashAt}, got ${describe(one)}`)
+    }
+    if (crashed && one.settled) throw new Error(`${s.name}: killed, but reported settled: ${describe(one)}`)
+    if (!crashed && (!one.settled || one.code !== 0)) {
+      throw new Error(`${s.name}: the child did not settle, got ${describe(one)}`)
+    }
+    if (crashed) {
+      const two = await launchChild(stateDir, updates, undefined, second)
+      if (!two.settled || two.signal !== null || two.code !== 0) {
+        throw new Error(`${s.name}: the restarted child did not settle, got ${describe(two)}`)
       }
-      const second = await launchChild(stateDir, updates)
-      if (!second.settled || second.signal !== null || second.code !== 0) {
-        throw new Error(`${s.name}: the restarted child did not settle, got ${describe(second)}`)
+      if (s.thirdStart) {
+        const three = await launchChild(stateDir, updates, undefined, { ...NORMAL, startup: second.startup, gapMs: RESTART_GAP_MS })
+        if (!three.settled || three.signal !== null || three.code !== 0) {
+          throw new Error(`${s.name}: the third child did not settle, got ${describe(three)}`)
+        }
       }
-    } else if (!first.settled || first.code !== 0) {
-      throw new Error(`${s.name}: the child did not settle, got ${describe(first)}`)
     }
     const folded: Folded = readJournal(stateDir)
     return {
       name: s.name,
-      signal: first.signal,
+      signal: one.signal,
       given: folded.given,
       confirmedUpTo: folded.confirmedUpTo,
       sent: folded.sent,
       handovers: folded.handovers,
+      handMsgs: folded.handMsgs,
+      started: folded.started,
+      transcribes: folded.transcribes,
       killed: folded.killed,
+      partFiles: partFiles(stateDir),
+      crashed,
       rows: readRows(stateDir),
       ms: Date.now() - started,
     }

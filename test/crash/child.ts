@@ -8,7 +8,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path'
 import { SqliteStore } from '../../src/adapters/store-sqlite.ts'
 import { tgMsg } from '../../src/adapters/chat/tg-ids.ts'
 import { makeIntake, openIntake, type Intake } from '../../src/router/intake.ts'
-import { FakeConn, flush, harness, textFrom } from '../helpers/fakes.ts'
+import { FakeConn, flush, harness, textFrom, writeDownload } from '../helpers/fakes.ts'
 import { JOURNAL_FILE, type ChildMsg, type FakeUpdate, type JournalRec, type ParentMsg } from './world.ts'
 
 const STATE = process.env.STOLIK_CRASH_STATE ?? ''
@@ -18,6 +18,8 @@ const XDG_NAMES = ['XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_R
 const PROJ = `${process.env.HOME ?? '/home'}/proj-replay`
 // The time the fake session takes to register before the first update.
 const REGISTER_MS = 2_000
+// The time between a session's start and its register, when the start registers in this child.
+const REGISTER_AFTER_START_MS = 1_000
 
 // Whether a path is the temp folder itself, or a path outside it.
 function outside(path: string): boolean {
@@ -71,9 +73,15 @@ async function pass(h: { clock: { advance(ms: number): void } }, ms: number): Pr
   }
 }
 
+// A session of the scenario's folder registers with the spawn token it was started with (none for the folder's own).
+function register(h: { agent: { receive(conn: FakeConn, msg: object): void } }, spawnToken: string | null, pid: number): void {
+  h.agent.receive(new FakeConn(), { t: 'register', claudePid: pid, cwd: PROJ, ...(spawnToken === null ? {} : { spawnToken }) })
+}
+
 // One start of the child: the router runs on the store in the state folder, the updates are fed in order, each one
 // confirmed right after the chat has taken it in, and the fake clock runs for three minutes so that the work settles.
-async function run(items: FakeUpdate[], startAt: number | null): Promise<void> {
+async function run(m: ParentMsg): Promise<void> {
+  const items = m.items
   let now = (): number => 0
   const messages = openIntake('on', dirs.state)
   if (!messages) throw new Error('the intake store is off')
@@ -103,21 +111,41 @@ async function run(items: FakeUpdate[], startAt: number | null): Promise<void> {
     },
   }
   const store = new SqliteStore({ stateDir: dirs.state, inboxDir: dirs.inbox, notesDir: dirs.notes })
-  const h = harness({ intake, store })
+  // The fake transcription: it is journaled, and it gives the same words for every voice note.
+  const ml = {
+    transcribe: async (): Promise<string> => {
+      journal({ t: 'transcribe', at: now() })
+      return 'spoken words'
+    },
+    close: (): void => {},
+  }
+  const h = harness({ intake, store, ml })
   now = () => h.clock.now()
-  if (startAt !== null && startAt > h.clock.now()) h.clock.advance(startAt - h.clock.now())
+  if (m.startAt !== null && m.startAt > h.clock.now()) h.clock.advance(m.startAt - h.clock.now())
 
   // The outside world is recorded before the router can reach it. The real calls still run, so the fakes keep their state.
   const sendText = h.chat.sendText.bind(h.chat)
   h.chat.sendText = (text, opts) => {
+    // A refused send is not journaled: the chat did not take it.
+    if (m.refuseSends) return Promise.reject(new Error('the chat refused the send'))
     journal({ t: 'send', text, at: now() })
     return sendText(text, opts)
   }
+  // A voice note's file is downloaded into the folder the router gives it: a small file, as writeDownload makes.
+  const chat = h.chat as unknown as { download: (ref: string, dest: string) => Promise<void> }
+  chat.download = (ref, dest) => writeDownload(ref, dest)
   const sendToSession = h.agent.sendToSession.bind(h.agent)
   h.agent.sendToSession = (key, content, meta) => {
     const ok = sendToSession(key, content, meta)
-    if (ok) journal({ t: 'handover', content, at: now() })
+    if (ok) journal({ t: 'handover', content, mid: meta.message_id ?? '', at: now() })
     return ok
+  }
+  const startSession = h.agent.startSession.bind(h.agent)
+  h.agent.startSession = async spec => {
+    journal({ t: 'started', token: spec.spawnToken, at: now() })
+    const name = await startSession(spec)
+    if (m.registerNow) h.clock.setTimer(() => register(h, spec.spawnToken, 4343), REGISTER_AFTER_START_MS)
+    return name
   }
   const killSession = h.agent.killSession.bind(h.agent)
   h.agent.killSession = name => {
@@ -129,16 +157,20 @@ async function run(items: FakeUpdate[], startAt: number | null): Promise<void> {
   h.agent.trusted.add(PROJ)
   await h.router.start()
   await flush()
-  h.agent.receive(new FakeConn(), { t: 'register', claudePid: 4242, cwd: PROJ })
+  if (m.startup) register(h, null, 4242)
   await flush()
   await pass(h, REGISTER_MS)
+  if (m.registerToken !== null) register(h, m.registerToken, 4343)
 
   // The updates go one at a time. Each one is journaled as given, then handed to the chat, and the handling is waited
   // for before the next one.
   const chain = (async () => {
     for (const u of items) {
       journal({ t: 'given', id: u.id, at: now() })
-      await h.chat.inbound(textFrom(u.text, { messageId: tgMsg(u.id) }))
+      const inbound = u.voice
+        ? textFrom('', { messageId: tgMsg(u.id), kind: 'voice', fileRef: 'f1' })
+        : textFrom(u.text, { messageId: tgMsg(u.id) })
+      await h.chat.inbound(inbound)
     }
   })()
   chain.catch(e => {
@@ -150,7 +182,7 @@ async function run(items: FakeUpdate[], startAt: number | null): Promise<void> {
 
 process.on('message', (m: ParentMsg) => {
   if (m.t !== 'updates') return
-  run(m.items, m.startAt).then(() => send({ t: 'settled' }), (e: unknown) => {
+  run(m).then(() => send({ t: 'settled' }), (e: unknown) => {
     process.stderr.write(`run failed: ${String(e)}\n`)
     process.exit(5)
   })

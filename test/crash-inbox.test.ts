@@ -22,7 +22,7 @@ function common(r: Report, texts: number): void {
 }
 
 test('intake:after-insert: the message is stored and not yet handled, so it is given again and handed over once', async () => {
-  const r = await runScenario({ name: 'intake:after-insert', texts: ['hello'], crashAt: 'intake:after-insert' })
+  const r = await runScenario({ name: 'intake:after-insert', updates: ['hello'], crashAt: 'intake:after-insert' })
   common(r, 1)
   assert.deepEqual(r.given, [1, 1])
   assert.equal(r.handovers.length, 1)
@@ -30,7 +30,7 @@ test('intake:after-insert: the message is stored and not yet handled, so it is g
 })
 
 test('deliver:after-step: the step was begun and the restart marks the hand-over as a possible repeat', async () => {
-  const r = await runScenario({ name: 'deliver:after-step', texts: ['hello'], crashAt: 'deliver:after-step' })
+  const r = await runScenario({ name: 'deliver:after-step', updates: ['hello'], crashAt: 'deliver:after-step' })
   common(r, 1)
   assert.deepEqual(r.given, [1])
   assert.equal(r.handovers.length, 1)
@@ -38,7 +38,7 @@ test('deliver:after-step: the step was begun and the restart marks the hand-over
 })
 
 test('deliver:after-send: the hand-over was made, so the restart makes it again and marks it as a repeat', async () => {
-  const r = await runScenario({ name: 'deliver:after-send', texts: ['hello'], crashAt: 'deliver:after-send' })
+  const r = await runScenario({ name: 'deliver:after-send', updates: ['hello'], crashAt: 'deliver:after-send' })
   common(r, 1)
   assert.deepEqual(r.given, [1])
   assert.equal(r.handovers.length, 2, 'exactly two hand-overs: the one before the kill and the one after')
@@ -47,7 +47,7 @@ test('deliver:after-send: the hand-over was made, so the restart makes it again 
 })
 
 test('deliver:after-handed: the row was settled before the kill, so the restart does not hand over again', async () => {
-  const r = await runScenario({ name: 'deliver:after-handed', texts: ['hello'], crashAt: 'deliver:after-handed' })
+  const r = await runScenario({ name: 'deliver:after-handed', updates: ['hello'], crashAt: 'deliver:after-handed' })
   common(r, 1)
   assert.deepEqual(r.given, [1])
   assert.equal(r.handovers.length, 1, 'exactly one hand-over')
@@ -55,7 +55,7 @@ test('deliver:after-handed: the row was settled before the kill, so the restart 
 })
 
 test('command:after-step: /close is not run again on the restart, and the owner is told it may or may not have run', async () => {
-  const r = await runScenario({ name: 'command:after-step', texts: ['/close proj-replay'], crashAt: 'command:after-step' })
+  const r = await runScenario({ name: 'command:after-step', updates: ['/close proj-replay'], crashAt: 'command:after-step' })
   common(r, 1)
   assert.deepEqual(r.given, [1])
   assert.deepEqual(r.killed, [], 'no session is killed in the whole journal')

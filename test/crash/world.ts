@@ -1,17 +1,20 @@
 // The world of the crash harness, in the parent process: the updates a scenario sends, and the journal the child writes.
-// The child writes each send, hand-over, confirm and kill to the journal before it returns, so what it did is on disk
-// when it is killed. The parent folds the journal after each child exit and feeds the next child from it.
+// The child writes each send, hand-over, confirm, start and kill to the journal before it returns, so what it did is on
+// disk when it is killed. The parent folds the journal after each child exit and feeds the next child from it.
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-// One chat update the scenario sends: the owner's text, numbered from 1 (the message id is the number).
-export type FakeUpdate = { id: number; text: string }
+// One chat update the scenario sends: the owner's text, numbered from 1 (the message id is the number). A voice note has
+// no text of its own: its file is downloaded and the fake transcription gives it the words 'spoken words'.
+export type FakeUpdate = { id: number; text: string; voice?: true }
 
 export type JournalRec =
   | { t: 'given'; id: number; at: number }
   | { t: 'confirm'; upTo: number; at: number }
   | { t: 'send'; text: string; at: number }
-  | { t: 'handover'; content: string; at: number }
+  | { t: 'handover'; content: string; mid: string; at: number }
+  | { t: 'started'; token: string; at: number }
+  | { t: 'transcribe'; at: number }
   | { t: 'killed'; name: string; at: number }
 
 // What the parent knows of the run: the journal, folded.
@@ -20,17 +23,33 @@ export type Folded = {
   confirmedUpTo: number
   sent: string[]
   handovers: string[]
+  handMsgs: string[] // the chat message id each hand-over carried, in the order of handovers
+  started: string[] // the spawn token of each start of a session, in order
+  transcribes: number
   killed: string[]
   lastAt: number | null
 }
 
-export type ParentMsg = { t: 'updates'; items: FakeUpdate[]; startAt: number | null }
+// The parent's order for one start: what the child does at its start. `startup`: the session of the scenario's folder
+// registers at once. `registerNow`: a session the child starts registers after the start. `registerToken`: a session
+// started by an earlier run registers now, with that spawn token.
+export type ParentMsg = {
+  t: 'updates'
+  items: FakeUpdate[]
+  startAt: number | null
+  startup: boolean
+  refuseSends: boolean
+  registerNow: boolean
+  registerToken: string | null
+}
 export type ChildMsg = { t: 'hello' } | { t: 'settled' }
 
 export const JOURNAL_FILE = 'journal.jsonl'
 
 export function readJournal(stateDir: string): Folded {
-  const out: Folded = { given: [], confirmedUpTo: 0, sent: [], handovers: [], killed: [], lastAt: null }
+  const out: Folded = {
+    given: [], confirmedUpTo: 0, sent: [], handovers: [], handMsgs: [], started: [], transcribes: 0, killed: [], lastAt: null,
+  }
   const file = join(stateDir, JOURNAL_FILE)
   if (!existsSync(file)) return out
   for (const line of readFileSync(file, 'utf8').split('\n')) {
@@ -40,7 +59,11 @@ export function readJournal(stateDir: string): Folded {
     if (r.t === 'given') out.given.push(r.id)
     else if (r.t === 'confirm') out.confirmedUpTo = Math.max(out.confirmedUpTo, r.upTo)
     else if (r.t === 'send') out.sent.push(r.text)
-    else if (r.t === 'handover') out.handovers.push(r.content)
+    else if (r.t === 'handover') {
+      out.handovers.push(r.content)
+      out.handMsgs.push(r.mid)
+    } else if (r.t === 'started') out.started.push(r.token)
+    else if (r.t === 'transcribe') out.transcribes += 1
     else out.killed.push(r.name)
   }
   return out

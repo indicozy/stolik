@@ -915,6 +915,8 @@ export function harness(opts: {
   // The backend registry (RouterDeps.backends). Absent: a profile with a backend is refused as not available here.
   backends?: Backends
   idleCloseMinutes?: number; closeButton?: boolean; intake?: Intake; maxSpawnedSessions?: number; home?: string
+  // The speech-to-text port (RouterDeps.ml). Absent: a transcription that is always empty.
+  ml?: Pick<MlPort, 'transcribe' | 'close'>
   // The router's state and attachments folders (RouterDeps.stateDir, inboxDir) and the outbound file mode (outboundFiles).
   stateDir?: string; inboxDir?: string; outboundFiles?: 'denylist' | 'strict'
   // A second agent backend, registered as the 'opencode' kind (the Claude backend is always FakeAgent `agent`).
@@ -946,7 +948,7 @@ export function harness(opts: {
   const clock = new FakeClock()
   const audit = new FakeAudit()
   const logger = new FakeLogger()
-  const ml: Pick<MlPort, 'transcribe' | 'close'> = { transcribe: async () => '', close: () => {} }
+  const ml: Pick<MlPort, 'transcribe' | 'close'> = opts.ml ?? { transcribe: async () => '', close: () => {} }
   const intake = opts.intake ?? suiteIntake(chat)
   if (intake) chat.setIntake(intake.intake)
   const router = new Router({
