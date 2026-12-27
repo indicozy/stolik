@@ -360,7 +360,6 @@ export function messagesContract(label: string, { openAt, reset, persistent }: B
     s.partFail(a.id, 0, 'connection reset', true, 4)
     row = s.outboxGet(a.id) as OutboxRow
     assert.deepEqual([row.state, row.parts[0]?.state, row.parts[0]?.error], ['pending', 'unknown', 'connection reset'])
-    assert.throws(() => s.partStart(a.id, 0, 5))
     s.close()
   })
 

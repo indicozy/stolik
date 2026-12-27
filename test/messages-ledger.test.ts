@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { openMessages } from '../src/adapters/messages-sqlite.ts'
 import { redact } from '../src/brain/common.ts'
 import { AUTO_DELIVER_MS, next } from '../src/brain/inbox.ts'
-import type { MessagesStore } from '../src/brain/messages-types.ts'
+import type { MessagesStore, NewOutbox } from '../src/brain/messages-types.ts'
 import { SESSION, message } from './helpers/messages-contract.ts'
 
 const T0 = 1_800_000_000_000
@@ -84,6 +84,61 @@ test('an interrupted command keeps its step, so the owner can be asked about it'
   const row = s.apply(id, { event: { t: 'restart', now: T0 + 1, gap: false } }, T0 + 1)
   assert.equal(row.reason, 'interrupted')
   assert.equal(row.step, 'command:/close')
+})
+
+const answer = (over: Partial<NewOutbox> = {}): NewOutbox => ({
+  idemKey: 'i', bodyKey: 'b', source: 'reply', klass: 'answer', session: SESSION, turn: 1, inboxId: null, target: {},
+  replyTo: null, format: null, level: 'default', parts: [{ kind: 'text', body: 'hi' }], ...over,
+})
+
+test('a part that may have arrived is sent again and keeps the repeat mark through a later plain failure', () => {
+  const s = store()
+  const { id } = s.enqueue(answer(), T0)
+  const part = () => s.outboxGet(id)?.parts[0]
+  s.partStart(id, 0, T0)
+  s.partFail(id, 0, 'refused', false, T0)
+  assert.deepEqual([part()?.state, part()?.mayRepeat], ['pending', false])
+  s.partStart(id, 0, T0)
+  assert.equal(s.markUnknownAfterCrash(T0), 1)
+  assert.deepEqual([part()?.state, part()?.mayRepeat], ['unknown', true])
+  s.partStart(id, 0, T0)
+  s.partFail(id, 0, 'refused', false, T0)
+  assert.deepEqual([part()?.state, part()?.mayRepeat], ['pending', true])
+  s.partStart(id, 0, T0)
+  s.partDone(id, 0, 'tg:77' as never, T0)
+  assert.equal(s.outboxGet(id)?.state, 'sent')
+})
+
+test('the path of a file is kept as it is, also when it looks like a secret', () => {
+  const s = openMessages(':memory:', { next, now: () => T0, redact: (t) => t.replaceAll('hunter22', '[REDACTED]') })
+  const { id } = s.enqueue(answer({ parts: [{ kind: 'file', path: '/w/hunter22.png' }, { kind: 'text', body: 'hunter22' }] }), T0)
+  assert.deepEqual(s.outboxGet(id)?.parts.map((p) => p.path ?? p.body), ['/w/hunter22.png', '[REDACTED]'])
+  assert.throws(() => s.enqueue(answer({ idemKey: 'none', parts: [] }), T0), /needs a part/)
+})
+
+test('a tap that was cut off is found after a start, and can be ended', () => {
+  const s = store()
+  const make = (ref: string) => s.button({ kind: 'route', ref, messageId: null, dm: false, inboxId: null, outboxId: null, payload: {}, expiresAt: T0 + 1000 }, T0)
+  const [a, b] = [make('a'), make('b')]
+  s.claim(a, 'start', 'tg:c:1', T0)
+  assert.deepEqual(s.claimedButtons().map((x) => [x.id, x.claimedBy]), [[a, 'start']])
+  s.voidButton(a, T0 + 1)
+  s.voidButton(b, T0 + 1)
+  assert.deepEqual(s.claimedButtons(), [])
+  assert.equal(s.claim(b, 'start', 'tg:c:2', T0 + 2), false)
+})
+
+test('a failed write inside an effect leaves nothing behind when the effect goes on', () => {
+  const s = store()
+  const id = routed(s)
+  const b = s.button({ kind: 'route', ref: 'n', messageId: null, dm: false, inboxId: id, outboxId: null, payload: {}, expiresAt: T0 + 1000 }, T0)
+  const circular: Record<string, unknown> = {}
+  circular.self = circular
+  assert.equal(s.claim(b, 'send', 'tg:c:3', T0, (tx) => {
+    assert.throws(() => tx.apply(id, { event: { t: 'handed', repeat: false }, set: { prepared: circular as never } }, T0))
+  }), true)
+  assert.equal(s.get(id)?.state, 'routed')
+  assert.equal(s.buttonBy('route', 'n')?.state, 'claimed')
 })
 
 test('merge keeps the lead row, done and refuse keep their outcome', () => {

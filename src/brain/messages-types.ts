@@ -133,6 +133,8 @@ export type OutboxPart = {
   startedAt: number | null
   sentAt: number | null
   error: string | null
+  // An earlier send of this part may have arrived. It stays set, so the next send can say so.
+  mayRepeat: boolean
 }
 
 export type OutboxRow = Omit<NewOutbox, 'parts' | 'buttons'> & {
@@ -211,6 +213,7 @@ export interface MessagesStore {
   // The outbox. enqueue writes the row and its parts in one transaction; `joined` means an open or recently sent row of
   // the same session, idem key and turn was found, and nothing new was written.
   enqueue(msg: NewOutbox, now: number): { id: number; joined: boolean }
+  // From 'pending' or 'unknown'. A part with mayRepeat goes out with the repeat label.
   partStart(outboxId: number, seq: number, now: number): void
   partDone(outboxId: number, seq: number, messageId: MessageId, now: number): void
   // unknown: the send started and no result is known. Otherwise the part is pending again and the error is kept.
@@ -230,6 +233,10 @@ export interface MessagesStore {
   claim(id: number, action: string, pressKey: string, now: number, effect?: (tx: MessagesStore) => void): boolean
   finishButton(id: number, result: string, now: number): void
   updateButton(id: number, payload: unknown, now: number): void
+  // Buttons whose tap was taken but never finished: after a start, taps that the end of the router cut off.
+  claimedButtons(): ButtonRow[]
+  // Ends a live or claimed button whose subject is gone. A button that ended already stays as it is.
+  voidButton(id: number, now: number): void
   // Ends the live buttons past their expiry. Returns the buttons that ended.
   expireButtons(now: number): ButtonRow[]
   heartbeat(now: number): void

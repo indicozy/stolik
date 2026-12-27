@@ -136,6 +136,7 @@ CREATE TABLE IF NOT EXISTS outbox_parts (
   started_at  INTEGER,
   sent_at     INTEGER,
   error       TEXT,
+  may_repeat  INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (outbox_id, seq)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS buttons (
@@ -249,6 +250,7 @@ function toOutboxPart(r: Rec): OutboxPart {
     startedAt: nullableNum(r.started_at),
     sentAt: nullableNum(r.sent_at),
     error: nullable(r.error),
+    mayRepeat: Number(r.may_repeat) === 1,
   }
 }
 
@@ -418,7 +420,7 @@ class Messages implements MessagesStore {
   // another one (an effect of claim) runs in the outer transaction: the outer write commits or rolls back all of it.
   private write<T>(at: number, body: () => T): T {
     if (this.readOnly) throw new Error(`${MESSAGES_FILE} is open read-only`)
-    if (this.depth > 0) return body()
+    if (this.depth > 0) return this.nested(body)
     this.db.exec('BEGIN IMMEDIATE')
     this.depth = 1
     try {
@@ -438,6 +440,23 @@ class Messages implements MessagesStore {
     }
   }
 
+  // A write inside another one is still all or nothing, also when the outer code catches its error and goes on.
+  private nested<T>(body: () => T): T {
+    this.db.exec('SAVEPOINT nested')
+    try {
+      const out = body()
+      this.db.exec('RELEASE nested')
+      return out
+    } catch (e) {
+      try {
+        this.db.exec('ROLLBACK TO nested; RELEASE nested')
+      } catch {
+        // SQLite rolled the whole transaction back on its own.
+      }
+      throw e
+    }
+  }
+
   private toJson(v: unknown): string {
     return JSON.stringify(mapStrings(v, this.redact))
   }
@@ -445,7 +464,7 @@ class Messages implements MessagesStore {
   // The session as the outbox keeps it: the six fields that identify it, in a fixed order, so two equal sessions match.
   private sessionJson(s: SessionRef | null): string | null {
     if (s === null) return null
-    return this.toJson({ agent: s.agent, name: s.name, cwd: s.cwd, backendSessionId: s.backendSessionId, spawnToken: s.spawnToken, key: s.key })
+    return JSON.stringify({ agent: s.agent, name: s.name, cwd: s.cwd, backendSessionId: s.backendSessionId, spawnToken: s.spawnToken, key: s.key })
   }
 
   private one(sql: string, ...args: (string | number | null)[]): InboxRow | null {
@@ -611,6 +630,7 @@ class Messages implements MessagesStore {
   }
 
   enqueue(msg: NewOutbox, now: number): { id: number; joined: boolean } {
+    if (msg.parts.length === 0) throw new Error('an outbox row needs a part')
     const session = this.sessionJson(msg.session)
     return this.write(now, () => {
       const joinable = this.db.prepare(`SELECT id FROM outbox
@@ -621,14 +641,14 @@ class Messages implements MessagesStore {
       const res = this.db.prepare(`INSERT INTO outbox
           (idem_key, body_key, source, klass, session, turn, inbox_id, target, reply_to, format, level, buttons, state, attempts, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)`).run(
-        msg.idemKey, msg.bodyKey, msg.source, msg.klass, session, msg.turn, msg.inboxId, this.toJson(msg.target), msg.replyTo,
+        msg.idemKey, msg.bodyKey, msg.source, msg.klass, session, msg.turn, msg.inboxId, JSON.stringify(msg.target), msg.replyTo,
         msg.format, msg.level, msg.buttons ?? null, now,
       )
       const id = Number(res.lastInsertRowid)
       const part = this.db.prepare(`INSERT INTO outbox_parts (outbox_id, seq, kind, body, path, optional, state)
           VALUES (?, ?, ?, ?, ?, ?, 'pending')`)
       msg.parts.forEach((p, seq) => {
-        part.run(id, seq, p.kind, p.body === undefined ? null : this.redact(p.body), p.path === undefined ? null : this.redact(p.path), p.optional ? 1 : 0)
+        part.run(id, seq, p.kind, p.body === undefined ? null : this.redact(p.body), p.path ?? null, p.optional ? 1 : 0)
       })
       return { id, joined: false }
     })
@@ -638,7 +658,7 @@ class Messages implements MessagesStore {
     this.write(now, () => {
       this.openOutbox(outboxId)
       const state = this.partState(outboxId, seq)
-      if (state !== 'pending') throw new StateError(`part ${seq} of outbox ${outboxId} is ${state}`)
+      if (state !== 'pending' && state !== 'unknown') throw new StateError(`part ${seq} of outbox ${outboxId} is ${state}`)
       this.db.prepare("UPDATE outbox_parts SET state = 'sending', started_at = ? WHERE outbox_id = ? AND seq = ?").run(now, outboxId, seq)
       this.db.prepare("UPDATE outbox SET state = 'sending' WHERE id = ?").run(outboxId)
     })
@@ -662,8 +682,8 @@ class Messages implements MessagesStore {
       const state = this.partState(outboxId, seq)
       if (state !== 'sending') throw new StateError(`part ${seq} of outbox ${outboxId} is ${state}`)
       const text = this.redact(error)
-      this.db.prepare('UPDATE outbox_parts SET state = ?, error = ? WHERE outbox_id = ? AND seq = ?')
-        .run(unknown ? 'unknown' : 'pending', text, outboxId, seq)
+      this.db.prepare('UPDATE outbox_parts SET state = ?, error = ?, may_repeat = MAX(may_repeat, ?) WHERE outbox_id = ? AND seq = ?')
+        .run(unknown ? 'unknown' : 'pending', text, unknown ? 1 : 0, outboxId, seq)
       this.db.prepare("UPDATE outbox SET state = 'pending', last_error = ? WHERE id = ?").run(text, outboxId)
     })
   }
@@ -708,7 +728,7 @@ class Messages implements MessagesStore {
 
   markUnknownAfterCrash(now: number): number {
     return this.write(now, () => {
-      const parts = Number(this.db.prepare("UPDATE outbox_parts SET state = 'unknown' WHERE state = 'sending'").run().changes)
+      const parts = Number(this.db.prepare("UPDATE outbox_parts SET state = 'unknown', may_repeat = 1 WHERE state = 'sending'").run().changes)
       this.db.prepare("UPDATE outbox SET state = 'pending' WHERE state = 'sending'").run()
       return parts
     })
@@ -752,6 +772,16 @@ class Messages implements MessagesStore {
     this.write(now, () => {
       const res = this.db.prepare('UPDATE buttons SET payload = ? WHERE id = ?').run(this.toJson(payload), id)
       if (Number(res.changes) !== 1) throw new Error(`no button ${id}`)
+    })
+  }
+
+  claimedButtons(): ButtonRow[] {
+    return this.db.prepare("SELECT * FROM buttons WHERE state = 'claimed' ORDER BY id").all().map(toButton)
+  }
+
+  voidButton(id: number, now: number): void {
+    this.write(now, () => {
+      this.db.prepare("UPDATE buttons SET state = 'void', settled_at = ? WHERE id = ? AND state IN ('live', 'claimed')").run(now, id)
     })
   }
 
