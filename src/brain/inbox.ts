@@ -8,18 +8,20 @@ export const ASK_EXPIRE_MS = 24 * 60 * 60_000
 // Commands that only read: running them again at start changes nothing.
 export const READ_ONLY_COMMANDS: ReadonlySet<string> = new Set(['/list', '/help', '/usage', '/profiles'])
 
-const SETTLED: ReadonlySet<InboxState> = new Set(['refused', 'expired', 'dropped', 'done', 'merged'])
+const SETTLED: ReadonlySet<InboxState> = new Set(['handed', 'refused', 'expired', 'dropped', 'done', 'merged'])
 
 // Reasons a wait event may set, per state it can start from.
 const WAIT_FROM_RECEIVED: ReadonlySet<WaitReason> = new Set(['download-failed', 'transcription-failed', 'locked', 'rate-limit'])
 const WAIT_FROM_PREPARED: ReadonlySet<WaitReason> = new Set(['locked', 'rate-limit', 'needs-choice'])
-const WAIT_FROM_ROUTED: ReadonlySet<WaitReason> = new Set(['starting', 'not-connected', 'backend-down', 'quota', 'held'])
+const WAIT_FROM_ROUTED: ReadonlySet<WaitReason> = new Set(['starting', 'not-connected', 'backend-down', 'quota', 'held', 'needs-choice'])
 // A wait on a waiting row may replace its reason by one of these.
 const WAIT_REPLACE: ReadonlySet<WaitReason> = new Set([
   'locked', 'rate-limit', 'needs-choice', 'held', 'not-connected', 'backend-down', 'quota', 'download-failed', 'transcription-failed',
 ])
 // Reasons that only the owner's tap ends: a wait does not replace them.
 const TAP_ONLY: ReadonlySet<WaitReason> = new Set(['start-failed', 'transcription-failed', 'download-failed', 'stale', 'interrupted'])
+// Reasons that show the owner buttons: a restart leaves them as they are.
+const OWNER_ENDS: ReadonlySet<WaitReason> = new Set([...TAP_ONLY, 'needs-choice', 'held'])
 // Reasons that end by themselves: a resume may move the row on (only within the 10-minute rule).
 const RESUMABLE: ReadonlySet<WaitReason> = new Set(['starting', 'not-connected', 'locked', 'rate-limit', 'quota', 'backend-down'])
 
@@ -30,21 +32,21 @@ export function mayAutoDeliver(row: Pick<InboxRow, 'receivedAt' | 'lateOk' | 'as
   return now - row.receivedAt < AUTO_DELIVER_MS
 }
 
-// What a row becomes at start. Only for open rows: a settled row is left as it is.
+// What an open row becomes at start. A row that waits for the owner's tap keeps its own question. A row the owner sent on
+// (late_ok) has no age limit, but after a gap (another build ran in between) nothing goes on by itself.
 export function atRestart(
-  row: Pick<InboxRow, 'state' | 'step' | 'receivedAt' | 'kind'>,
+  row: Pick<InboxRow, 'state' | 'reason' | 'step' | 'receivedAt' | 'kind' | 'lateOk'>,
   now: number,
   gap: boolean,
 ): 'replay' | 'redeliver-labelled' | 'await-spawn' | 'stale' | 'interrupted' | 'keep-waiting' {
-  // The session already has it: it is never asked or sent again by the start.
-  if (row.state === 'handed') return 'replay'
+  if (row.state === 'waiting' && row.reason !== null && OWNER_ENDS.has(row.reason)) return 'keep-waiting'
   const step = row.step
   if (step !== null) {
     const readOnly = step.startsWith('command:') && READ_ONLY_COMMANDS.has(step.slice('command:'.length))
     const deliver = step === 'deliver' && row.kind !== 'press'
     if (!readOnly && !deliver && step !== 'spawn') return 'interrupted'
   }
-  if (gap || now - row.receivedAt >= AUTO_DELIVER_MS) return 'stale'
+  if (gap || (!row.lateOk && now - row.receivedAt >= AUTO_DELIVER_MS)) return 'stale'
   if (step === 'deliver') return 'redeliver-labelled'
   if (step === 'spawn') return 'await-spawn'
   if (step !== null) return 'replay'
@@ -54,6 +56,13 @@ export function atRestart(
 const refused = (why: string): InboxStep => ({ ok: false, why })
 const to = (state: InboxState, reason: WaitReason | null = null): InboxStep =>
   ({ ok: true, state, reason, settled: SETTLED.has(state) })
+
+// Where a waiting row goes on: the furthest point whose data is in the row. A voice note without its transcript is prepared
+// again, a message without a target is routed again.
+function goOn(row: InboxView): InboxStep {
+  if (row.prepared === null) return to('received')
+  return to(row.target === null ? 'prepared' : 'routed')
+}
 
 function wait(row: InboxView, reason: WaitReason): InboxStep {
   switch (row.state) {
@@ -105,16 +114,17 @@ function transition(row: InboxView, e: InboxEvent, now: number): InboxStep {
     case 'handed':
       if (row.state !== 'routed') return refused(`${row.state} cannot be handed`)
       if (row.kind === 'press') return refused('a press is never handed')
-      return mayAutoDeliver(row, now) ? to('handed') : refused('older than 10 minutes without late_ok')
+      // A fact, whatever the age: refusing it would send the message again.
+      return to('handed')
     case 'wait':
       return wait(row, e.reason)
     case 'resume':
       if (row.state !== 'waiting' || row.reason === null || !RESUMABLE.has(row.reason)) {
         return refused(`${row.state} cannot resume`)
       }
-      return mayAutoDeliver(row, now) ? to('routed') : refused('older than 10 minutes without late_ok')
+      return mayAutoDeliver(row, now) ? goOn(row) : refused('older than 10 minutes without late_ok')
     case 'send-now':
-      return row.state === 'waiting' ? to('routed') : refused(`${row.state} cannot be sent now`)
+      return row.state === 'waiting' ? goOn(row) : refused(`${row.state} cannot be sent now`)
     case 'drop':
       return row.state === 'waiting' ? to('dropped') : refused(`${row.state} cannot be dropped`)
     case 'refuse':

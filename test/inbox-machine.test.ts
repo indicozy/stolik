@@ -9,7 +9,7 @@ import { prng, type Rand } from './helpers/prng.ts'
 const MIN = 60_000
 const T0 = 1_800_000_000_000
 const FRESH = T0 + MIN
-const SETTLED = new Set<InboxState>(['refused', 'expired', 'dropped', 'done', 'merged'])
+const SETTLED = new Set<InboxState>(['handed', 'refused', 'expired', 'dropped', 'done', 'merged'])
 const OPEN_OR_SETTLED = new Set<InboxState>(['received', 'prepared', 'routed', 'handed', 'waiting', ...SETTLED])
 const ALL_REASONS: WaitReason[] = [
   'starting', 'not-connected', 'needs-choice', 'held', 'quota', 'locked', 'rate-limit', 'transcription-failed',
@@ -20,12 +20,13 @@ const target: SessionRef = { agent: 'claude', name: 'proj', cwd: '/work/proj', b
 const other: SessionRef = { agent: 'claude', name: 'other', cwd: '/work/other', backendSessionId: null, spawnToken: null, key: null }
 const SESSIONS = [target, other]
 
-type Row = Pick<InboxView, 'state' | 'reason' | 'step' | 'receivedAt' | 'lateOk' | 'askedAt' | 'kind'>
+type Row = InboxView
+const BODY = { body: 'hello', meta: {} }
 function row(over: Partial<Row> = {}): Row {
-  return { state: 'received', reason: null, step: null, receivedAt: T0, lateOk: false, askedAt: null, kind: 'message', ...over }
+  return { state: 'received', reason: null, step: null, receivedAt: T0, lateOk: false, askedAt: null, kind: 'message', prepared: null, target: null, ...over }
 }
 function waiting(reason: WaitReason, over: Partial<Row> = {}): Row {
-  return row({ state: 'waiting', reason, ...over })
+  return row({ state: 'waiting', reason, prepared: BODY, target, ...over })
 }
 
 const PREPARED: InboxEvent = { t: 'prepared' }
@@ -86,14 +87,16 @@ const TABLE: Case[] = [
   c('waiting(needs-choice) older than 10 min -> routed (owner choice)', waiting('needs-choice', { askedAt: T0 + 11 * MIN }),
     ROUTED, to('routed'), T0 + 12 * MIN),
   c('handed after 10 min with late_ok', row({ state: 'routed', target, lateOk: true }), HANDED, to('handed'), T0 + 11 * MIN),
-  c('handed stays handed at start after a gap', row({ state: 'handed', target }), restart(FRESH, true), to('handed')),
+  c('routed -> waiting(needs-choice) (the target is gone)', row({ state: 'routed', target }), wait('needs-choice'), to('waiting', 'needs-choice')),
+  c('handed after 10 min without late_ok: a fact is never refused', row({ state: 'routed', target }), HANDED, to('handed'), T0 + 11 * MIN),
+  c('retry of a failed transcription: prepared again', waiting('transcription-failed', { prepared: null, target: null }), SEND_NOW, to('received')),
+  c('unlocked before it was routed: routed again', waiting('locked', { target: null }), RESUME, to('prepared')),
 
   // Refused: each is a change the table does not list.
   c('handed from prepared', row({ state: 'prepared' }), HANDED, 'refused'),
   c('handed from received', row(), HANDED, 'refused'),
   c('handed from waiting', waiting('not-connected'), HANDED, 'refused'),
   c('handed for a press row', row({ state: 'routed', kind: 'press', target }), HANDED, 'refused'),
-  c('handed after 10 min without late_ok', row({ state: 'routed', target }), HANDED, 'refused', T0 + 11 * MIN),
   c('routed from routed', row({ state: 'routed', target }), ROUTED, 'refused'),
   c('routed from received', row(), ROUTED, 'refused'),
   c('routed from waiting(locked)', waiting('locked'), ROUTED, 'refused'),
@@ -159,7 +162,7 @@ test('a settled row never changes, whatever the event', () => {
 
 test('events outside the union are refused and never throw', () => {
   const junk: unknown[] = [null, undefined, { t: 'bogus' }, 7, 'handed', { t: 'wait', reason: 'nope' }, { t: 'routed' }]
-  for (const s of ['received', 'prepared', 'routed', 'waiting', 'handed'] as const) {
+  for (const s of ['received', 'prepared', 'routed', 'waiting'] as const) {
     for (const e of junk) {
       let got: InboxStep | undefined
       assert.doesNotThrow(() => { got = next(row({ state: s, reason: s === 'waiting' ? 'locked' : null }), e as InboxEvent, FRESH) })
@@ -190,8 +193,7 @@ test('the read-only commands that may run again at start', () => {
 })
 
 test('at start: the step table of the commands run once', () => {
-  const r = (over: Partial<Pick<InboxView, 'state' | 'step' | 'receivedAt' | 'kind'>>) =>
-    ({ state: 'routed' as InboxState, step: null, receivedAt: T0, kind: 'message' as const, ...over })
+  const r = (over: Partial<InboxView>) => row({ state: 'routed', ...over })
   const cases: [string, Parameters<typeof atRestart>[0], number, boolean, string][] = [
     ['deliver, fresh: sent again with the repeat line', r({ step: 'deliver' }), FRESH, false, 'redeliver-labelled'],
     ['deliver after a gap: stale', r({ step: 'deliver' }), FRESH, true, 'stale'],
@@ -209,7 +211,11 @@ test('at start: the step table of the commands run once', () => {
     ['waiting, no step, older than 10 min: stale', r({ state: 'waiting' }), T0 + 11 * MIN, false, 'stale'],
     ['waiting, no step, after a gap: stale', r({ state: 'waiting' }), FRESH, true, 'stale'],
     ['routed, no step, fresh: replay', r({}), FRESH, false, 'replay'],
-    ['handed, no step, fresh: replay', r({ state: 'handed' }), FRESH, false, 'replay'],
+    ['failed transcription after a gap: keeps Retry / Drop', r({ state: 'waiting', reason: 'transcription-failed' }), T0 + 11 * MIN, true, 'keep-waiting'],
+    ['a choice, older than 10 min: keeps its buttons', r({ state: 'waiting', reason: 'needs-choice' }), T0 + 11 * MIN, false, 'keep-waiting'],
+    ['interrupted, second restart: keeps Run again', r({ state: 'waiting', reason: 'interrupted', step: 'command:/close' }), T0 + 11 * MIN, false, 'keep-waiting'],
+    ['sent on by the owner, old, waiting: still waits', r({ state: 'waiting', reason: 'not-connected', lateOk: true }), T0 + 60 * MIN, false, 'keep-waiting'],
+    ['sent on by the owner, old, after a gap: asked again', r({ state: 'waiting', reason: 'not-connected', lateOk: true }), T0 + 60 * MIN, true, 'stale'],
   ]
   for (const [name, row, now, gap, want] of cases) {
     assert.equal(atRestart(row, now, gap), want, name)
@@ -289,8 +295,14 @@ function replay(run: Run, reached?: Set<string>): string | null {
     if (ev.t === 'handed') {
       if (!ev.repeat) handedFresh++
       if (handedFresh > 1) return `#${i} handed twice without a repeat`
-      if (now - v.receivedAt >= AUTO_DELIVER_MS && !v.lateOk) return `#${i} delivered a row older than 10 minutes without late_ok`
     }
+    const chosen = ev.t === 'send-now' || (ev.t === 'routed' && before.state === 'waiting')
+    if (got.state === 'routed' && before.state !== 'routed' && !chosen && now - v.receivedAt >= AUTO_DELIVER_MS && !v.lateOk) {
+      return `#${i} moved a row older than 10 minutes on without late_ok`
+    }
+    if (got.state === 'routed' && before.state === 'waiting' && v.prepared === null && ev.t !== 'routed') return `#${i} routed a row with nothing to send`
+    if (ev.t === 'prepared') v.prepared = BODY
+    if (ev.t === 'routed' && got.state === 'routed') v.target = ev.target
     // The caller sets late_ok on a send-now and on an owner's choice; a stale row is asked, once.
     if (ev.t === 'send-now' || (ev.t === 'routed' && before.state === 'waiting')) v.lateOk = true
     v.state = got.state

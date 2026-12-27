@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import type { ChatId, MessageId, ThreadId } from '../brain/chat-types.ts'
 import type {
-  InboxChange, InboxKind, InboxNext, InboxPatch, InboxRow, InboxState, InboxStep, IntakeItem, IntakeVerdict,
+  InboxChange, InboxEvent, InboxKind, InboxNext, InboxPatch, InboxRow, InboxState, InboxStep, IntakeItem, IntakeVerdict,
   MessagesStore, WaitEnd, WaitReason, WaitRecord,
 } from '../brain/messages-types.ts'
 
@@ -176,6 +176,21 @@ function loadSqlite(): NodeSqlite {
 }
 
 type Rec = Record<string, SQLOutputValue>
+
+// Every string inside a value passes `f`; the shape stays. Redacting the JSON text itself could eat its quotes.
+function mapStrings(v: unknown, f: (s: string) => string): unknown {
+  if (typeof v === 'string') return f(v)
+  if (Array.isArray(v)) return v.map((x) => mapStrings(x, f))
+  if (typeof v === 'object' && v !== null) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, mapStrings(x, f)]))
+  return v
+}
+
+// Who ended a wait, from the event that moved the row on.
+function endedBy(e: InboxEvent): WaitEnd {
+  if (e.t === 'send-now' || e.t === 'drop' || e.t === 'routed') return 'owner'
+  if (e.t === 'expire') return 'timeout'
+  return e.t === 'restart' ? 'restart' : 'event'
+}
 
 const nullable = (v: SQLOutputValue): string | null => (v === null ? null : String(v))
 const nullableNum = (v: SQLOutputValue): number | null => (v === null ? null : Number(v))
@@ -351,6 +366,10 @@ class Messages implements MessagesStore {
     }
   }
 
+  private toJson(v: unknown): string {
+    return JSON.stringify(mapStrings(v, this.redact))
+  }
+
   private one(sql: string, ...args: (string | number | null)[]): InboxRow | null {
     const r = this.db.prepare(sql).get(...args)
     return r ? toRow(r) : null
@@ -371,7 +390,7 @@ class Messages implements MessagesStore {
     const chat = item.kind === 'press' ? item.press.chat : item.inbound.chat
     const messageId = item.kind === 'press' ? item.press.message : item.inbound.messageId
     const albumKey = item.kind === 'press' ? null : item.albumKey
-    const payload = this.redact(JSON.stringify(item.kind === 'press' ? item.press : item.inbound))
+    const payload = this.toJson(item.kind === 'press' ? item.press : item.inbound)
     const convKey = `${chat.id}|${chat.thread ?? ''}`
     const platform = chat.id.split(':')[0] ?? ''
     return this.write(now, () => {
@@ -414,6 +433,14 @@ class Messages implements MessagesStore {
     })
   }
 
+  patch(id: number, set: InboxPatch, now: number): InboxRow {
+    return this.write(now, () => {
+      this.mustGet(id)
+      this.setColumns(id, set, now)
+      return this.mustGet(id)
+    })
+  }
+
   // The body of apply, inside a transaction the caller holds.
   private applyIn(id: number, change: InboxChange, now: number): void {
     const row = this.mustGet(id)
@@ -422,13 +449,34 @@ class Messages implements MessagesStore {
     const settledAt = step.settled ? (row.settledAt ?? now) : null
     this.db.prepare('UPDATE inbox SET state = ?, reason = ?, settled_at = ?, updated_at = ? WHERE id = ?')
       .run(step.state, step.reason, settledAt, now, id)
+    this.setFacts(row, change.event, step, now)
     if (change.set) this.setColumns(id, change.set, now)
-    const open = this.db.prepare('SELECT id FROM waits WHERE inbox_id = ? AND ended_at IS NULL').get(id)
-    const opens = change.event.t === 'wait' && step.state === 'waiting' && step.reason !== null
-    if (open && (opens || step.state !== 'waiting')) this.closeWait(id, 'event', now)
-    if (opens && step.reason !== null) {
+    if (step.reason === row.reason) return
+    this.closeWait(id, endedBy(change.event), now)
+    if (step.reason !== null) {
       this.db.prepare('INSERT INTO waits (inbox_id, reason, detail, since) VALUES (?, ?, ?, ?)')
         .run(id, step.reason, change.detail ?? null, now)
+    }
+  }
+
+  // The columns an event itself settles, so no caller can forget one. The step marker names a side effect in progress: it
+  // stays while the work goes on, for a start in progress, and on an interrupted row (what to run again).
+  private setFacts(row: InboxRow, e: InboxEvent, step: Extract<InboxStep, { ok: true }>, now: number): void {
+    const put = (col: string, v: string | number | null): void => {
+      this.db.prepare(`UPDATE inbox SET ${col} = ? WHERE id = ?`).run(v, row.id)
+    }
+    const chosen = e.t === 'routed' && row.state === 'waiting'
+    if (e.t === 'send-now' || chosen) put('late_ok', 1)
+    // A hand-over that was cut off by the end of the router may have arrived.
+    if ((e.t === 'handed' && e.repeat) || (e.t === 'restart' && row.step === 'deliver')) put('is_repeat', 1)
+    if (e.t === 'routed') put('target', JSON.stringify(e.target))
+    if (e.t === 'merge') put('merged_into', e.into)
+    if (e.t === 'done') put('outcome', e.outcome)
+    if (e.t === 'refuse') put('outcome', e.reason)
+    const keepsStep = ['prepared', 'routed', 'restart'].includes(e.t) || step.reason === 'starting' || step.reason === 'interrupted'
+    if (row.step !== null && !keepsStep) {
+      put('step', null)
+      put('step_at', now)
     }
   }
 
@@ -437,10 +485,10 @@ class Messages implements MessagesStore {
     const put = (col: string, v: string | number | null): void => {
       cols.push([col, v])
     }
-    if (set.payload !== undefined) put('payload', this.redact(JSON.stringify(set.payload)))
+    if (set.payload !== undefined) put('payload', this.toJson(set.payload))
     if (set.target !== undefined) put('target', set.target === null ? null : JSON.stringify(set.target))
     if (set.spawnToken !== undefined) put('spawn_token', set.spawnToken)
-    if (set.prepared !== undefined) put('prepared', set.prepared === null ? null : this.redact(JSON.stringify(set.prepared)))
+    if (set.prepared !== undefined) put('prepared', set.prepared === null ? null : this.toJson(set.prepared))
     if (set.files !== undefined) put('files', JSON.stringify(set.files))
     if (set.transcriptRaw !== undefined) put('transcript_raw', set.transcriptRaw === null ? null : this.redact(set.transcriptRaw))
     if (set.askedAt !== undefined) put('asked_at', set.askedAt)
@@ -479,10 +527,9 @@ class Messages implements MessagesStore {
   }
 
   due(now: number, olderThanMs: number): InboxRow[] {
-    return this.many(`SELECT inbox.* FROM inbox
-        JOIN waits w ON w.inbox_id = inbox.id AND w.ended_at IS NULL
-        WHERE inbox.state = 'waiting' AND inbox.asked_at IS NULL AND w.since <= ?
-        ORDER BY inbox.id`, now - olderThanMs)
+    return this.many(`SELECT * FROM inbox
+        WHERE state = 'waiting' AND settled_at IS NULL AND asked_at IS NULL AND late_ok = 0 AND received_at <= ?
+        ORDER BY id`, now - olderThanMs)
   }
 
   heartbeat(now: number): void {

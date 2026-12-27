@@ -115,7 +115,7 @@ export function messagesContract(label: string, { openAt, reset, persistent }: B
     const circular: Record<string, unknown> = {}
     circular.self = circular
     const prepared = circular as unknown as { body: string; meta: Record<string, string> }
-    assert.throws(() => s.apply(a.id, { event: { t: 'routed', target: SESSION }, set: { prepared } }, 120), TypeError)
+    assert.throws(() => s.apply(a.id, { event: { t: 'routed', target: SESSION }, set: { prepared } }, 120), RangeError)
     assert.deepEqual(s.get(a.id), before)
     s.apply(a.id, { event: { t: 'routed', target: SESSION } }, 130)
     s.close()

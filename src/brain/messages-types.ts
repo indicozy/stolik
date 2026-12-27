@@ -90,7 +90,7 @@ export type InboxStep =
   | { ok: true; state: InboxState; reason: WaitReason | null; settled: boolean }
   | { ok: false; why: string }
 
-export type InboxView = Pick<InboxRow, 'state' | 'reason' | 'step' | 'receivedAt' | 'lateOk' | 'askedAt' | 'kind'>
+export type InboxView = Pick<InboxRow, 'state' | 'reason' | 'step' | 'receivedAt' | 'lateOk' | 'askedAt' | 'kind' | 'prepared' | 'target'>
 export type InboxNext = (row: InboxView, e: InboxEvent, now: number) => InboxStep
 
 // The columns a change may set together with its event, in one write.
@@ -198,13 +198,15 @@ export interface MessagesStore {
   // Applies one change: the state comes from the next function, the change's columns and the waits history follow in
   // the same transaction. Throws StateError when the next function refuses the change; nothing is written then.
   apply(id: number, change: InboxChange, now: number): InboxRow
+  // Sets columns without an event: the state and the waits stay (asked_at when the buttons were shown, notice_id, files).
+  patch(id: number, set: InboxPatch, now: number): InboxRow
   setStep(id: number, step: string | null, now: number): void
   // apply with a wait event: closes the open wait and opens one with this reason.
   wait(id: number, reason: WaitReason, detail: string | null, now: number): void
   // Closes the open wait, if any. The row's state does not change.
   endWait(id: number, by: WaitEnd, now: number): void
   waits(id: number): WaitRecord[]
-  // Waiting rows, not asked yet, whose open wait began at least olderThanMs before now.
+  // Waiting rows, not asked yet and without the owner's send now, received at least olderThanMs before now.
   due(now: number, olderThanMs: number): InboxRow[]
   heartbeat(now: number): void
   lastAlive(): number
