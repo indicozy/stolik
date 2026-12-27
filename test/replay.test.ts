@@ -11,7 +11,7 @@ import type { MessagesStore } from '../src/brain/messages-types.ts'
 import { makeIntake, type IntakeMode } from '../src/router/intake.ts'
 import { REPEAT_LINE } from '../src/router/deliver.ts'
 import { SAME_SESSION_MS, SESSIONS_BACK_MS } from '../src/router/replay.ts'
-import { FakeConn, flush, harness, textFrom } from './helpers/fakes.ts'
+import { FakeConn, flush, harness, textFrom, writeDownload } from './helpers/fakes.ts'
 
 const PROJ = `${process.env.HOME ?? '/home'}/proj-replay`
 const GROUP = tgChat(-1001234567890)
@@ -214,4 +214,58 @@ test('in shadow nothing is handled again and nothing is said', async () => {
   assert.deepEqual(got(h), [])
   assert.equal(h.chat.requeued.length, 0)
   assert.equal(h.chat.sent.filter((m) => m.text.includes('restart')).length, 0)
+})
+
+test('a locked router gives a cut-off hand-over to no session', async () => {
+  const s = newStore()
+  await cutDelivery(s)
+  const h = await run(s)
+  h.router.locked = true
+  await connect(h)
+  await pass(h, 3000)
+  assert.deepEqual(got(h), [])
+  assert.equal(h.chat.sent.filter((m) => m.text.includes('locked')).length, 1)
+  assert.equal(s.open().length, 0)
+})
+
+for (const [name, change] of [
+  ['a locked router', (h: H) => { h.router.locked = true }],
+  ['a changed owner', (h: H) => { Object.assign(h.router, { ownerId: 'tg:999' }) }],
+] as const) {
+  test(`${name} gives nothing to a session that was starting`, async () => {
+    const s = newStore()
+    const first = await run(s, { group: true })
+    await connect(first)
+    await first.chat.inbound(textFrom('/new fix it', { messageId: tgMsg(60), chat: { kind: 'home', id: GROUP, thread: tgThread(100) } }))
+    await flush()
+    const token = row(s, 60)?.spawnToken
+    assert.ok(token)
+    const h = await run(s, { group: true })
+    await connect(h, { claudePid: 777, spawnToken: token })
+    change(h) // after the register, before the delivery
+    await pass(h, 3000)
+    assert.deepEqual(got(h), [])
+    assert.equal(s.open().length, 0)
+  })
+}
+
+test('a lock set while the message is being prepared still stops it', async () => {
+  const s = newStore()
+  const first = await run(s)
+  const photo = { ...textFrom('look', { messageId: tgMsg(10) }), kind: 'photo' as const, fileRef: 'p1', chat: { kind: 'dm' as const, id: '' as ChatId, thread: null } }
+  first.intake.intake({ kind: 'message', intakeKey: 'k', inbound: photo, albumKey: null })
+  first.intake.noteOutcome(['k'], 'queued', { reason: 'session starting', target: { agent: 'claude', name: 'p', cwd: PROJ, backendSessionId: null, spawnToken: 'tok', key: null } })
+  const h = await run(s)
+  let downloads = 0
+  h.chat.download = async (ref: string, dest: string) => {
+    downloads++
+    await writeDownload(ref, dest)
+    h.router.locked = true
+  }
+  await connect(h, { spawnToken: 'tok' })
+  await pass(h, 3000)
+  for (let i = 0; i < 50 && s.open().length > 0; i++) await new Promise((r) => setTimeout(r, 10))
+  assert.equal(downloads, 1)
+  assert.deepEqual(got(h), [])
+  assert.equal(s.open().length, 0)
 })

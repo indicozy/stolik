@@ -8,13 +8,14 @@
 import type { AlbumItem, Inbound } from '../brain/chat-types.ts'
 import type { InboxRow, SessionRef } from '../brain/messages-types.ts'
 import type { Session } from '../brain/sessions.ts'
+import { isOwnerUser } from '../brain/approvals.ts'
 import { newTraceId, runTraced } from '../brain/observe.ts'
 import type { Router } from './core.ts'
 import { prepare, send } from './deliver.ts'
 import { onInbound } from './handlers/inbound.ts'
 import { openInbound, settle, settleNotDelivered } from './outcome.ts'
 import { say } from './send.ts'
-import { SPAWN_TIMEOUT_MS } from './shared.ts'
+import { LOCK_TEXT, SPAWN_TIMEOUT_MS } from './shared.ts'
 import { hasDeliverableBody, SPAWN_FLUSH_DELAY_MS } from './state.ts'
 import { inboundTarget } from './topics.ts'
 
@@ -103,12 +104,27 @@ async function giveAgain(router: Router, m: Inbound, row: InboxRow): Promise<voi
 
 async function give(router: Router, s: Session, m: Inbound, row: InboxRow, repeat: boolean): Promise<void> {
   openInbound(m)
+  if (await refusedNow(router, m)) return
   if (m.kind === 'text' && !hasDeliverableBody({ content: m.text, prepared: row.prepared ?? undefined })) {
     return settle(router, m, 'command', { session: s.name, reason: 'session started' })
   }
   const p = row.prepared ?? (await prepare(router, m, m.text))
-  if (p) await send(router, s, m, p, { bypassGate: repeat, repeat })
-  else settleNotDelivered(router, m)
+  if (!p) return settleNotDelivered(router, m)
+  // Asked again: the download and the transcription take time, and the router may have been locked meanwhile.
+  if (await refusedNow(router, m)) return
+  await send(router, s, m, p, { bypassGate: repeat, repeat })
+}
+
+// The checks every new message passes (handlers/inbound.ts), for a message that goes to a session without passing there.
+async function refusedNow(router: Router, m: Inbound): Promise<boolean> {
+  if (!isOwnerUser(m.fromId, router.ownerId)) {
+    settle(router, m, 'dropped', { reason: 'not_owner' })
+    return true
+  }
+  if (!router.locked) return false
+  settle(router, m, 'refused', { reason: 'locked' })
+  await say(router, LOCK_TEXT, m.messageId, inboundTarget(router, m))
+  return true
 }
 
 // A session registered with a start's token. True when messages of the last run waited for it.
