@@ -273,3 +273,18 @@ test('parseUpdateArgs: flags and defaults', () => {
   assert.equal(typeof parseUpdateArgs(['--wait', 'x']), 'string')
   assert.equal(typeof parseUpdateArgs(['--bogus']), 'string')
 })
+
+test('a signal ends the update only before the router is stopped: from the stop on it is held, and released at the end', async () => {
+  const w = world({ busy: [1, 0, 0] })
+  const held: Array<[string, boolean]> = []
+  const base = process.listenerCount('SIGINT')
+  const note = (at: string) => held.push([at, ['SIGINT', 'SIGTERM', 'SIGHUP'].every((s) => process.listenerCount(s) > (s === 'SIGINT' ? base : 0))])
+  const deps: UpdateDeps = {
+    ...w.deps,
+    build: async (dir) => { note('build'); return w.deps.build(dir) },
+    systemctl: async (args) => { note(args[0]); return w.deps.systemctl(args) },
+  }
+  assert.equal(await runUpdate({ now: false, waitMin: 10, rollback: false }, deps), 0)
+  assert.deepEqual(held, [['build', false], ['stop', true], ['start', true]])
+  assert.equal(process.listenerCount('SIGINT'), base, 'released at the end')
+})

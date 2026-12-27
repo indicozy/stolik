@@ -63,6 +63,7 @@ export async function runUpdate(args: UpdateArgs, deps: UpdateDeps): Promise<num
   try {
     return args.rollback ? await rollbackNow(args, deps) : await update(args, deps)
   } finally {
+    releaseSignals()
     rmSync(join(deps.stateDir, LOCK_FILE), { force: true })
   }
 }
@@ -107,6 +108,17 @@ export async function realUpdateDeps(stateDir: string, out: (line: string) => vo
   }
 }
 
+// From the stop of the router until its new start is checked, Ctrl-C, a closed terminal or a kill does not end the update: it
+// would leave the router stopped. Before that point (build, wait) they end it as usual.
+const HELD_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const
+function ignoreSignal(): void {}
+function holdSignals(): void {
+  for (const s of HELD_SIGNALS) process.on(s, ignoreSignal)
+}
+function releaseSignals(): void {
+  for (const s of HELD_SIGNALS) process.off(s, ignoreSignal)
+}
+
 // ---------- the update ----------
 
 async function update(args: UpdateArgs, deps: UpdateDeps): Promise<number> {
@@ -138,6 +150,7 @@ async function update(args: UpdateArgs, deps: UpdateDeps): Promise<number> {
   }
   const before = quiet.seen
 
+  holdSignals()
   try {
     if (!(await deps.systemctl(['stop', deps.unit]))) throw new Error(`systemctl stop ${deps.unit} failed`)
     ;(deps.copyDb ?? (() => copyDbFiles(deps.stateDir)))()
@@ -187,6 +200,7 @@ async function rollbackNow(args: UpdateArgs, deps: UpdateDeps): Promise<number> 
   if (!quiet.ok) return quiet.code
   const before = quiet.seen
 
+  holdSignals()
   if (!(await deps.systemctl(['stop', deps.unit]))) {
     deps.err(`could not stop ${deps.unit}. Nothing was changed.`)
     return 1
