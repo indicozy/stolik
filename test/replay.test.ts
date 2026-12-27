@@ -157,6 +157,31 @@ test('a changing command that was cut off is not run again, and a reading one is
   }
 })
 
+test('Run again on a cut-off /close <session> closes that session once, and no session gets the text', async () => {
+  const s = newStore()
+  const first = await run(s)
+  await connect(first)
+  const name = first.router.registry.list()[0]?.name ?? ''
+  first.chat.onInbound(() => never)
+  void first.chat.inbound(textFrom(`/close ${name}`, { messageId: tgMsg(10) }))
+  await flush()
+  const id = row(s, 10)?.id ?? 0
+  s.setStep(id, 'command:/close', 0)
+  s.patch(id, { target: { agent: 'claude', name, cwd: PROJ, backendSessionId: null, spawnToken: null, key: null } }, 0)
+  const h = await run(s)
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS)
+  const notice = h.chat.sent.find((m) => m.text.includes('may or may not have run'))
+  assert.ok(notice, 'the owner is asked to check')
+  const again = notice.opts?.rows?.[0]?.[0]
+  assert.equal(again?.text, 'Run again')
+  await h.chat.callback({ pressId: 'p1', data: again?.data ?? '', message: notice.id, from: h.router.ownerId })
+  await pass(h, 2000)
+  assert.equal(h.platform.signals.filter((x) => x.pid === 4242).length, 1, 'the session is closed once')
+  assert.equal(got(h).filter((c) => c.includes('/close')).length, 0, 'no session gets /close as text')
+  assert.equal(row(s, 10)?.state, 'done')
+})
+
 test('messages for a starting session reach it after a restart, in order, without the /new in front', async () => {
   const s = newStore()
   const first = await run(s, { group: true })

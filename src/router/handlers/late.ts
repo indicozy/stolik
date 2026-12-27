@@ -3,11 +3,11 @@
 import { randomBytes } from 'node:crypto'
 import type { ButtonPress, Inbound, MessageId } from '../../brain/chat-types.ts'
 import { ASK_EXPIRE_MS } from '../../brain/inbox.ts'
-import type { InboxRow } from '../../brain/messages-types.ts'
+import type { ButtonRow, InboxRow } from '../../brain/messages-types.ts'
 import type { Router } from '../core.ts'
 import { errMsg } from '../log.ts'
-import { goOnLate } from '../replay.ts'
-import { logOutgoing } from '../send.ts'
+import { goOnLate, inboundOf } from '../replay.ts'
+import { logOutgoing, say } from '../send.ts'
 import type { Rows } from '../state.ts'
 import { inboundTarget } from '../topics.ts'
 
@@ -97,4 +97,34 @@ export async function onLateCallback(router: Router, cb: ButtonPress, tap: LateT
   answer(tap.action === 'drop' ? 'Dropped' : undefined)
   if (b.messageId !== null) await router.chat.editRows(b.messageId, `${payload.text}\n\n${mark}`, []).catch(() => {})
   if (tap.action === 'send') goOnLate(router, row)
+}
+
+const EXPIRED_TEXT = 'Not sent: nobody chose within 24 hours.'
+
+// A waiting message that nobody chose on within 24 hours is ended: its button and keyboard go, and the owner is told once
+// under the message. Nothing is sent. A failure on one row is logged and the other rows go on.
+export function expireLate(router: Router, now: number): void {
+  const intake = router.intake
+  if (!intake?.replays) return
+  const messages = intake.messages
+  let live: ButtonRow[]
+  try {
+    live = messages.liveButtons('late')
+  } catch (e) {
+    router.logger.log(`late buttons not read for expiry: ${errMsg(e)}`)
+    return
+  }
+  for (const row of messages.open()) {
+    if (row.state !== 'waiting' || row.askedAt === null || now - row.askedAt < ASK_EXPIRE_MS) continue
+    try {
+      messages.apply(row.id, { event: { t: 'expire' } }, now)
+      const b = live.find((x) => x.inboxId === row.id)
+      if (b) messages.voidButton(b.id, now)
+      if (b && b.messageId !== null) void router.chat.editKeyboard?.(b.messageId, [], { dm: b.dm }).catch(() => {})
+      const m = inboundOf(row)
+      void say(router, EXPIRED_TEXT, m.messageId, inboundTarget(router, m))
+    } catch (e) {
+      router.logger.log(`late message not expired: ${errMsg(e)}`)
+    }
+  }
 }

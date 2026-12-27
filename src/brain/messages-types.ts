@@ -231,6 +231,8 @@ export interface MessagesStore {
   markUnknownAfterCrash(now: number): number
   button(b: NewButton, now: number): number
   buttonBy(kind: string, ref: string): ButtonRow | null
+  // The live buttons of one kind, oldest first.
+  liveButtons(kind: string): ButtonRow[]
   // Wins only for a live button that has not expired. `effect` runs in the same transaction; a throw undoes the claim.
   claim(id: number, action: string, pressKey: string, now: number, effect?: (tx: MessagesStore) => void): boolean
   finishButton(id: number, result: string, now: number): void

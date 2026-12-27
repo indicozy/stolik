@@ -750,6 +750,10 @@ class Messages implements MessagesStore {
     })
   }
 
+  liveButtons(kind: string): ButtonRow[] {
+    return this.db.prepare("SELECT * FROM buttons WHERE kind = ? AND state = 'live' ORDER BY id").all(kind).map(toButton)
+  }
+
   buttonBy(kind: string, ref: string): ButtonRow | null {
     const r = this.db.prepare('SELECT * FROM buttons WHERE kind = ? AND ref = ?').get(kind, ref)
     return r ? toButton(r) : null

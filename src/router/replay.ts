@@ -124,7 +124,11 @@ export async function handleOrReplay(router: Router, m: Inbound): Promise<void> 
   if (job.how === 'repeat') return giveAgain(router, m, job.row)
   if (job.how === 'late') {
     // The owner has pressed the button already: the wait for the sessions is not needed.
-    return goLate(router, m, job.row).catch((e: unknown) => router.logger.log(`late message not sent: ${errMsg(e)}`))
+    return goLate(router, m, job.row).catch((e: unknown) => {
+      router.logger.log(`late message not sent: ${errMsg(e)}`)
+      // The router's finally settles the row, so the owner is told under the message.
+      return say(router, `This could not be sent on: ${errMsg(e)}. Send it again.`, m.messageId, inboundTarget(router, m))
+    })
   }
   await until(router, () => router.clock.now() - state.startedAt >= SESSIONS_BACK_MS)
   return onInbound(router, m, { replay: true })
@@ -143,11 +147,12 @@ export function goOnLate(router: Router, row: InboxRow): void {
 }
 
 // A message the owner sent on from a button. It goes to the session it was being given to, else to a start of its own.
-// An error is logged and the message stays open in the store.
+// An error is thrown to the caller, which logs it and tells the owner under the message.
 async function goLate(router: Router, m: Inbound, row: InboxRow): Promise<void> {
   const fresh = router.intake?.messages.get(row.id) ?? row
   const target = fresh.target
-  if (fresh.reason === 'interrupted' || !target) return onInbound(router, m, { replay: true })
+  // The reason is read from the row before the tap: the tap's send-now has cleared it in the store.
+  if (row.reason === 'interrupted' || !target) return onInbound(router, m, { replay: true })
   const s = sessionOf(router, target)
   if (s) return give(router, s, m, fresh, fresh.isRepeat)
   openInbound(m)
@@ -231,7 +236,7 @@ async function tellOwner(router: Router, row: InboxRow, text: string): Promise<v
   await askOwner(router, row, inboundOf(row), text)
 }
 
-function inboundOf(row: InboxRow): Inbound {
+export function inboundOf(row: InboxRow): Inbound {
   return { ...(row.payload as Inbound), intakeKeys: [row.intakeKey] }
 }
 

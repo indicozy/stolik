@@ -1,5 +1,6 @@
 // Router housekeeping: boot announcement, the periodic sweep, approval reminders and expiry.
 import { dropOldCloseButtons } from './close-button.ts'
+import { expireLate } from './late.ts'
 import { RESUME_PENDING_TTL_MS } from '../../brain/resume.ts'
 import { TRACE_KEEP_MS } from '../../brain/observe.ts'
 import { ASK_TTL_MS } from '../ask.ts'
@@ -79,14 +80,17 @@ export function stripStaleKeyboards(router: Router): void {
     list = []
   }
   // An item's message id is a string, or a bare number from before MIGRATION_V6.
-  const items = (Array.isArray(list) ? list : [])
+  const all = (Array.isArray(list) ? list : [])
     .flatMap((x: { messageId?: unknown; dm?: unknown } | null) => {
       const id = storedId(x?.messageId, legacyMsgId)
       return id !== null && typeof x?.dm === 'boolean' ? [{ messageId: id as MessageId, dm: x.dm }] : []
     })
-    .slice(0, KEYBOARD_STRIP_MAX)
+  // The keyboards of live late buttons still work (their handler is kept), so they stay in the list for the next start.
+  const live = liveLateIds(router)
+  const kept = all.filter((it) => live.has(String(it.messageId)))
+  const items = all.filter((it) => !live.has(String(it.messageId))).slice(0, KEYBOARD_STRIP_MAX)
   try {
-    router.store.writeLiveButtons?.('[]')
+    router.store.writeLiveButtons?.(JSON.stringify(kept.map((it) => ({ messageId: it.messageId, dm: it.dm }))))
   } catch (e) {
     router.logger.log(`keyboards not cleared in store: ${errMsg(e)}`)
   }
@@ -100,6 +104,17 @@ export function stripStaleKeyboards(router: Router): void {
 // At most this many stale keyboards are cleared at start (the queue spaces them out).
 const KEYBOARD_STRIP_MAX = 100
 
+// The message ids of the live late buttons. A failed read is logged, and then every keyboard is stripped as before.
+function liveLateIds(router: Router): Set<string> {
+  try {
+    const ids = (router.intake?.messages.liveButtons('late') ?? []).flatMap((b) => (b.messageId === null ? [] : [String(b.messageId)]))
+    return new Set(ids)
+  } catch (e) {
+    router.logger.log(`live late buttons not read: ${errMsg(e)}`)
+    return new Set()
+  }
+}
+
 export function sweep(router: Router): void {
   const now = router.clock.now()
   for (const backend of router.allAgents()) backend.sweep()
@@ -112,6 +127,7 @@ export function sweep(router: Router): void {
     }
   }
   dropOldCloseButtons(router)
+  expireLate(router, now)
   // Sessions of non-interactive claude runs are dropped (they exit on their own anyway).
   for (const s of router.registry.list()) {
     // The backend is read before the session leaves the registry (agentFor falls back to Claude for a missing key).
