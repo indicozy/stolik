@@ -31,9 +31,15 @@ export function secretFilesOf(router: Router): string[] {
   return [...secrets, legacyEnvFile(router.home)].map((p) => router.platform.realpath(p) ?? p)
 }
 
-// The folders the file rules place a file in: the path as written, and the router's state and attachments folders.
-function outboundPlaces(router: Router, written: string): { written: string; stateDir: string; inboxDir: string } {
-  return { written, stateDir: router.stateDir, inboxDir: router.inboxDir }
+// A folder's realpath, or the path as given when the platform does not know it.
+function resolvedOr(router: Router, path: string): string {
+  return router.platform.realpath(path) ?? path
+}
+
+// The folders the file rules place a file in: the path as written, the router's state folder (as configured and as
+// resolved) and its attachments folder (resolved: a received attachment is compared by its realpath).
+function outboundPlaces(router: Router, written: string): { written: string; stateDir: string[]; inboxDir: string } {
+  return { written, stateDir: [router.stateDir, resolvedOr(router, router.stateDir)], inboxDir: resolvedOr(router, router.inboxDir) }
 }
 
 // Resolves paths to realpaths and applies the outbound file rules. The realpath is what gets sent.

@@ -8,6 +8,7 @@ import { tgChat, tgMsg, tgThread, tgUser } from '../src/adapters/chat/tg-ids.ts'
 import type { Inbound } from '../src/brain/chat-types.ts'
 import { ChatError } from '../src/brain/chat-types.ts'
 import { SWEEP_MS } from '../src/router/shared.ts'
+import { tmpdir } from 'node:os'
 import { recordMsg } from '../src/router/send.ts'
 
 const PROJ = `${HOME}/proj`
@@ -19,7 +20,7 @@ const GROUP_CHAT = { kind: 'home' as const, id: GROUP_ID, thread: null }
 const topicChat = (threadId: number) => ({ kind: 'home' as const, id: GROUP_ID, thread: tgThread(threadId) })
 
 // A group-mode router with one channel session in PROJ (pid 4242), its topic created.
-async function groupWithSession(pid = 4242, opts: { startWhenNoSession?: boolean; quotaRefusal?: () => Promise<string | null> } = {}) {
+async function groupWithSession(pid = 4242, opts: Partial<Parameters<typeof harness>[0]> = {}) {
   const h = harness({ groupId: tgChat(GROUP), ...opts })
   await h.router.start()
   h.platform.dirs.add(PROJ)
@@ -179,6 +180,47 @@ test('a session reply never attaches the legacy secrets file', async () => {
   agent.receive(conn, { t: 'reply', reqId: 'r3', text: '', files: [`${HOME}/.config/tg-bridge.env`], kind: 'response' })
   await flush()
   assert.equal(chat.files.find((f) => f.path.endsWith('tg-bridge.env')), undefined)
+})
+
+const STATE = `${HOME}/.local/state/stolik`
+const INBOX = `${HOME}/.cache/stolik/inbox`
+
+test('a state folder reached through a symlink is refused', async () => {
+  const LINK = `${HOME}/state-link`
+  const { chat, agent, conn, platform } = await groupWithSession(4242, { stateDir: LINK, inboxDir: INBOX })
+  platform.links.set(LINK, STATE)
+  platform.dirs.add(STATE)
+  platform.files.set(`${STATE}/shot.png`, { isFile: true, size: 10 })
+  agent.receive(conn, { t: 'reply', reqId: 'r4', text: '', files: [`${STATE}/shot.png`], kind: 'response' })
+  await flush()
+  assert.equal(chat.files.find((f) => f.path.endsWith('shot.png')), undefined)
+})
+
+test('an attachment in a symlinked inbox passes', async () => {
+  const LINK = `${HOME}/inbox-link`
+  const REAL_INBOX = `${STATE}/inbox`
+  const { chat, agent, conn, platform } = await groupWithSession(4242, { stateDir: STATE, inboxDir: LINK })
+  platform.links.set(LINK, REAL_INBOX)
+  platform.dirs.add(STATE)
+  platform.dirs.add(REAL_INBOX)
+  platform.files.set(`${REAL_INBOX}/12_photo.jpg`, { isFile: true, size: 10 })
+  agent.receive(conn, { t: 'reply', reqId: 'r5', text: '', files: [`${LINK}/12_photo.jpg`], kind: 'response' })
+  await flush()
+  assert.ok(chat.files.find((f) => f.path.endsWith('12_photo.jpg')), 'the attachment is sent')
+})
+
+test('a reply with a file from the state folder is refused, and one with a received attachment is sent', async () => {
+  const { chat, agent, conn, platform } = await groupWithSession(4242, { stateDir: STATE, inboxDir: INBOX })
+  platform.dirs.add(STATE)
+  platform.dirs.add(INBOX)
+  platform.files.set(`${STATE}/digest.json`, { isFile: true, size: 10 })
+  platform.files.set(`${INBOX}/12_photo.jpg`, { isFile: true, size: 10 })
+  agent.receive(conn, { t: 'reply', reqId: 'r6', text: '', files: [`${STATE}/digest.json`], kind: 'response' })
+  await flush()
+  assert.equal(chat.files.find((f) => f.path.endsWith('digest.json')), undefined, 'the state file is refused')
+  agent.receive(conn, { t: 'reply', reqId: 'r7', text: '', files: [`${INBOX}/12_photo.jpg`], kind: 'response' })
+  await flush()
+  assert.ok(chat.files.find((f) => f.path.endsWith('12_photo.jpg')), 'the attachment is sent')
 })
 
 test('a permission prompt goes into the session topic', async () => {

@@ -1120,6 +1120,32 @@ test('fileAllowed refuses service.json, opencode server files and copies, any .e
   assert.equal(ok(`${HOME}/proj/gh-hosts.yml`), true)
 })
 
+test('fileAllowed compares the refuse rules without case', () => {
+  const ok = (p: string, secrets: string[] = []) => fileAllowed(p, HOME, secrets).ok
+  assert.equal(ok(`${HOME}/.SSH/id.txt`), false, '.ssh in capitals')
+  assert.equal(ok(`${HOME}/.Ssh/x.txt`), false)
+  assert.equal(ok(`${HOME}/.Config/Gcloud/x.json`), false)
+  assert.equal(ok(`${HOME}/.Config/Gh/Hosts.YML`), false, 'gh hosts.yml in another case')
+  assert.equal(ok(`${HOME}/.Config/OpenCode/Service.JSON`), false, 'service.json in another case')
+  assert.equal(ok(`${HOME}/.CLAUDE.JSON`), false)
+  assert.equal(ok(`${HOME}/proj/Keys.txt`, [`${HOME}/proj/keys.txt`]), false, 'a secrets file in another case')
+  assert.equal(ok(`${HOME}/proj/x.txt`, [`${HOME}/proj/keys.txt`]), true)
+  assert.equal(ok('/srv/GH/Hosts.yml'), false)
+  assert.equal(ok(`${HOME}/proj/notes.txt`), true)
+  const STATE = `${HOME}/.local/state/stolik`
+  const where = { stateDir: STATE, inboxDir: `${HOME}/.cache/stolik/inbox` }
+  assert.equal(fileAllowed(`${HOME}/.Local/State/Stolik/shot.png`, HOME, [], where).ok, false, 'the state folder in another case')
+  assert.equal(fileAllowed(`${HOME}/.LOCAL/STATE/STOLIK/digest/state.json`, HOME, [], where).ok, false)
+  assert.equal(fileAllowed(`${HOME}/.Local/State/Stolik-old/shot.png`, HOME, [], where).ok, true)
+})
+
+test('fileAllowed: the attachments exception is case-sensitive', () => {
+  const STATE = `${HOME}/.local/state/stolik`
+  const where = { stateDir: STATE, inboxDir: `${STATE}/inbox` }
+  assert.equal(fileAllowed(`${STATE}/inbox/12_photo.jpg`, HOME, [], where).ok, true)
+  assert.equal(fileAllowed(`${STATE}/INBOX/12_photo.jpg`, HOME, [], where).ok, false, 'an inbox in another case is not the attachments folder')
+})
+
 test('fileAllowed checks the path as written too: a link into a home deny folder is refused', () => {
   const link = (real: string, written: string) => fileAllowed(real, HOME, [], { written }).ok
   assert.equal(link('/srv/keys/id.txt', `${HOME}/.ssh/id.txt`), false, 'the written path is in ~/.ssh')

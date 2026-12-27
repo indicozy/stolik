@@ -708,24 +708,27 @@ const DENY_BASENAME: RegExp[] = [
 ]
 
 // Matched on the whole path, in any folder: the gh CLI's token file.
-const DENY_SUFFIX: RegExp[] = [/(^|\/)gh\/hosts\.yml$/]
+const DENY_SUFFIX: RegExp[] = [/(^|\/)gh\/hosts\.yml$/i]
 
 // Outbound file rules. `real` is the realpath of the file, `home` the user's home dir. `secretFiles` are the realpaths
 // of the secrets files the router reads: a file is refused when it is one. `where` (all optional):
 //   written: the path as the sender gave it, checked against the home deny folders and files as well as the realpath,
 //     so a link from elsewhere into ~/.ssh is refused;
-//   stateDir: the router's state folder (realpath). Everything inside it is refused, except a file inside inboxDir
-//     (the received attachments, a realpath) when that folder lies inside the state folder.
+//   stateDir: the router's state folder, as configured and as resolved (one or both). Everything inside it is refused,
+//     except a file inside inboxDir (the received attachments, a realpath) when that folder lies inside the state folder.
+// The refuse rules compare without case, on every platform. The attachments exception is an allow rule: case-sensitive.
 export function fileAllowed(
   real: string,
   home: string,
   secretFiles: readonly string[] = [],
-  where: { written?: string; stateDir?: string; inboxDir?: string } = {},
+  where: { written?: string; stateDir?: string | readonly string[]; inboxDir?: string } = {},
 ): { ok: true } | { ok: false; reason: string } {
   const h = home.endsWith('/') ? home.slice(0, -1) : home
   const written = where.written === undefined ? real : normalize(where.written)
-  const seen = (dir: string): boolean => isInsideDir(real, dir) || isInsideDir(written, dir)
-  if (where.stateDir !== undefined && seen(where.stateDir)) {
+  const lower = (p: string): string => p.toLowerCase()
+  const seen = (dir: string): boolean => isInsideDir(lower(real), lower(dir)) || isInsideDir(lower(written), lower(dir))
+  const states = where.stateDir === undefined ? [] : typeof where.stateDir === 'string' ? [where.stateDir] : where.stateDir
+  if (states.some(seen)) {
     const inInbox = where.inboxDir !== undefined && isInsideDir(real, where.inboxDir)
     if (!inInbox) return { ok: false, reason: 'refused: inside the router state folder' }
   }
@@ -733,12 +736,14 @@ export function fileAllowed(
     if (seen(`${h}/${d}`)) return { ok: false, reason: `refused: inside ~/${d}` }
   }
   for (const e of DENY_EXACT) {
-    if (real === `${h}/${e}` || written === `${h}/${e}`) return { ok: false, reason: `refused: ~/${e} holds credentials` }
+    if (lower(real) === lower(`${h}/${e}`) || lower(written) === lower(`${h}/${e}`)) {
+      return { ok: false, reason: `refused: ~/${e} holds credentials` }
+    }
   }
   for (const re of DENY_SUFFIX) {
     if (re.test(real) || re.test(written)) return { ok: false, reason: 'refused: file holds credentials' }
   }
-  if (secretFiles.includes(real)) return { ok: false, reason: 'refused: the router secrets file' }
+  if (secretFiles.some((f) => lower(f) === lower(real))) return { ok: false, reason: 'refused: the router secrets file' }
   const base = basename(real)
   for (const re of DENY_BASENAME) {
     if (re.test(base)) return { ok: false, reason: 'refused: file looks like a secret or credential file' }
