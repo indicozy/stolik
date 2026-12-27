@@ -51,6 +51,8 @@ const TABLE: Case[] = [
   // Allowed changes, in table order.
   c('received -> prepared', row(), PREPARED, to('prepared')),
   c('received -> merged (album joined)', row(), MERGE, to('merged')),
+  c('waiting(download-failed) -> merged (album joined at start)', row({ state: 'waiting', reason: 'download-failed' }), MERGE, to('merged')),
+  c('waiting(stale) of a press -> refused', row({ state: 'waiting', reason: 'stale', kind: 'press' }), MERGE, 'refused'),
   ...(['download-failed', 'transcription-failed', 'locked', 'rate-limit'] as const).map((r) =>
     c(`received -> waiting(${r})`, row(), wait(r), to('waiting', r))),
   ...(['locked', 'rate-limit'] as const).map((r) =>

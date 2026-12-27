@@ -132,7 +132,7 @@ function transition(row: InboxView, e: InboxEvent, now: number): InboxStep {
     case 'done':
       return row.state === 'prepared' || row.state === 'routed' ? to('done') : refused(`${row.state} cannot be done`)
     case 'merge':
-      return row.state === 'received' && row.kind === 'message' ? to('merged') : refused(`${row.state} cannot be merged`)
+      return (row.state === 'received' || row.state === 'waiting') && row.kind === 'message' ? to('merged') : refused(`${row.state} cannot be merged`)
     case 'expire':
       if (row.state !== 'waiting' || row.askedAt === null) return refused('nothing was asked')
       return now - row.askedAt >= ASK_EXPIRE_MS ? to('expired') : refused('not 24 hours since the ask')

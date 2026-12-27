@@ -73,6 +73,15 @@ async function pass(h: H, ms: number): Promise<void> {
 }
 
 const row = (s: MessagesStore, n: number) => s.byMessage('' as ChatId, tgMsg(n)) ?? s.byMessage(GROUP, tgMsg(n))
+
+// The notice that asks the owner, and the press of one of its buttons.
+function askedNotice(h: H, words: string) {
+  return h.chat.sent.find((m) => m.text.includes(words))
+}
+
+function tap(h: H, data: string, messageId: number, pressId: string): Promise<void> {
+  return h.chat.callback({ pressId, data, message: messageId, from: h.router.ownerId })
+}
 const got = (h: H): string[] => h.agent.sent.map((x) => x.content)
 
 test('a message that was stored and not handled is handled once, and its repeat by the chat app is dropped', async () => {
@@ -356,6 +365,92 @@ test('the files of an album are one message again', async () => {
   assert.deepEqual(h.chat.requeued[0]?.album?.map((i) => i.fileRef), ['p11', 'p12'])
   assert.deepEqual(h.chat.requeued[0]?.intakeKeys, ['k:11', 'k:12'])
   assert.equal(h.chat.requeued[0]?.text, 'two shots')
+})
+
+// The files can be downloaded, as with a real chat app.
+const working = (hh: H): void => { hh.chat.download = (ref: string, dest: string) => writeDownload(ref, dest) }
+
+// An album of three files in the DM, cut off in the download: each file is its own open row.
+function cutOffAlbum(s: MessagesStore, first: H): void {
+  const file = (n: number) => ({ ...textFrom(n === 11 ? 'three shots' : '', { messageId: tgMsg(n) }), kind: 'photo' as const, fileRef: `p${n}`, chat: { kind: 'dm' as const, id: '' as ChatId, thread: null } })
+  for (const n of [11, 12, 13]) first.intake.intake({ kind: 'message', intakeKey: `k:${n}`, inbound: file(n), albumKey: 'album' })
+  void s
+}
+
+test('an album cut off in its download, 11 minutes later: one notice for the album', async () => {
+  const s = newStore()
+  const first = await run(s)
+  cutOffAlbum(s, first)
+  const h = await run(s, { late: 11 * MIN, before: working })
+  await pass(h, SESSIONS_BACK_MS)
+  assert.equal(h.chat.sent.filter((m) => m.text.includes('more than 10 minutes old')).length, 1)
+  assert.equal(s.open().filter((r) => r.kind === 'message').length, 1, 'one open row: the lead')
+})
+
+test('an album cut off in its download: Send now hands over its 3 files once, and no row is open', async () => {
+  const s = newStore()
+  const first = await run(s)
+  cutOffAlbum(s, first)
+  const h = await run(s, { late: 11 * MIN, before: working })
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS)
+  const notice = askedNotice(h, 'more than 10 minutes old')
+  assert.ok(notice, 'the owner is asked')
+  await tap(h, notice.opts?.rows?.[0]?.[0]?.data ?? '', notice.id, 'p1')
+  await flush()
+  assert.equal(got(h).length, 1, 'one hand-over')
+  assert.equal(String(h.agent.sent[0]?.content).match(/^file: /gm)?.length, 3, 'with the 3 files')
+  assert.equal(s.open().length, 0)
+})
+
+test('an album cut off in its download: Drop hands over nothing, and no row is open', async () => {
+  const s = newStore()
+  const first = await run(s)
+  cutOffAlbum(s, first)
+  const h = await run(s, { late: 11 * MIN, before: working })
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS)
+  const notice = askedNotice(h, 'more than 10 minutes old')
+  assert.ok(notice, 'the owner is asked')
+  await tap(h, notice.opts?.rows?.[0]?.[1]?.data ?? '', notice.id, 'p1')
+  await flush()
+  assert.deepEqual(got(h), [])
+  assert.equal(s.open().length, 0)
+})
+
+test('an album the lead already holds whole: one notice, and Send now hands over its 3 files once', async () => {
+  const s = newStore()
+  const first = await run(s)
+  cutOffAlbum(s, first)
+  const lead = { ...textFrom('three shots', { messageId: tgMsg(11) }), kind: 'photo' as const, fileRef: 'p11', chat: { kind: 'dm' as const, id: '' as ChatId, thread: null }, album: [11, 12, 13].map((n) => ({ messageId: tgMsg(n), kind: 'photo' as const, fileRef: `p${n}` })) }
+  first.intake.noteAlbum(['k:11', 'k:12', 'k:13'], lead)
+  const h = await run(s, { late: 11 * MIN, before: working })
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS)
+  assert.equal(h.chat.sent.filter((m) => m.text.includes('more than 10 minutes old')).length, 1)
+  const notice = askedNotice(h, 'more than 10 minutes old')
+  await tap(h, notice?.opts?.rows?.[0]?.[0]?.data ?? '', notice?.id ?? 0, 'p1')
+  await flush()
+  assert.equal(got(h).length, 1, 'one hand-over')
+  assert.equal(s.open().length, 0)
+})
+
+test('an album cut off in its download: a second restart before the tap gives no second notice, and the tap still works', async () => {
+  const s = newStore()
+  const first = await run(s)
+  cutOffAlbum(s, first)
+  const h1 = await run(s, { late: 11 * MIN, before: working })
+  await pass(h1, SESSIONS_BACK_MS)
+  const notice = askedNotice(h1, 'more than 10 minutes old')
+  assert.ok(notice, 'the owner is asked once')
+  const h2 = await run(s, { late: 11 * MIN, before: working })
+  await connect(h2)
+  await pass(h2, SESSIONS_BACK_MS)
+  assert.equal(h2.chat.sent.filter((m) => m.text.includes('more than 10 minutes old')).length, 0, 'no second notice')
+  await tap(h2, notice?.opts?.rows?.[0]?.[0]?.data ?? '', notice?.id ?? 0, 'p1')
+  await flush()
+  assert.equal(got(h2).length, 1, 'the tap hands over once')
+  assert.equal(s.open().length, 0)
 })
 
 test('a tap that was cut off is never done again', async () => {

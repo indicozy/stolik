@@ -112,16 +112,45 @@ export function replayAtStart(router: Router): void {
     }
     router.chat.requeue?.(m)
   }
+  // The cut-off files of one album are one message: one notice for it.
+  const told = joinTold(intake.messages, tell, now)
   if (gap) {
-    router.logger.log(`another version of stolik ran in between: ${tell.length} open message(s) not sent by themselves`)
-    if (tell.length > 0) void say(router, GAP_SUMMARY)
+    router.logger.log(`another version of stolik ran in between: ${told.length} open message(s) not sent by themselves`)
+    if (told.length > 0) void say(router, GAP_SUMMARY)
   }
   // A message that waits for its start is handled by its own job, when the chat's queue reaches it. Its wait ends at the start's timeout.
-  for (const row of tell) void tellOwner(router, row, whyOf(row, gap))
+  for (const row of told) void tellOwner(router, row, whyOf(row, gap))
   const awaited = queue.filter((q) => q.job.how === 'awaited').length
-  if (queue.length + tell.length > 0) {
-    router.logger.log(`after the restart: ${queue.length} message(s) handled again, ${awaited} waiting for a start, ${tell.length} left to the owner`)
+  if (queue.length + told.length > 0) {
+    router.logger.log(`after the restart: ${queue.length} message(s) handled again, ${awaited} waiting for a start, ${told.length} left to the owner`)
   }
+}
+
+// The rows of one album that are told to the owner become one row: the first leads with the whole album, and the others end
+// in it. Only messages that have no target and no step are joined: a row that has gone on is left as it is. Returns the rows to tell.
+function joinTold(messages: MessagesStore, rows: InboxRow[], now: number): InboxRow[] {
+  const groups = new Map<string, InboxRow[]>()
+  const out: InboxRow[] = []
+  for (const row of rows) {
+    const key = row.albumKey
+    if (key === null || row.kind === 'press' || row.target !== null || row.step !== null) {
+      out.push(row)
+      continue
+    }
+    const group = groups.get(key)
+    if (group) group.push(row)
+    else groups.set(key, [row])
+  }
+  for (const group of groups.values()) {
+    const [lead] = group
+    if (!lead) continue
+    const [joined] = joinAlbums(group)
+    if (!joined) continue
+    messages.patch(lead.id, { payload: joined.m }, now)
+    for (const other of group.slice(1)) messages.apply(other.id, { event: { t: 'merge', into: lead.id } }, now)
+    out.push(messages.get(lead.id) ?? lead)
+  }
+  return out
 }
 
 // The handler of every message from the chat: a message of the last run goes on where it may, a new one is just handled.
