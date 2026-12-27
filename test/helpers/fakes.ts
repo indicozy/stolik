@@ -20,6 +20,7 @@ import type { ChatPort } from '../../src/brain/chat-types.ts'
 import { tgGroupLink, tgMsg, tgNum, tgThread } from '../../src/adapters/chat/tg-ids.ts'
 import type { ChatId, ThreadId } from '../../src/brain/chat-types.ts'
 import { Router, type DeskPort } from '../../src/router/core.ts'
+import type { TraceSink } from '../../src/router/traced-chat.ts'
 import type { E2e } from '../../src/router/e2e.ts'
 import type { ResolvedProfiles } from '../../src/brain/profiles.ts'
 import type { Backends } from '../../src/router/backends.ts'
@@ -914,6 +915,8 @@ export function harness(opts: {
   // The backend registry (RouterDeps.backends). Absent: a profile with a backend is refused as not available here.
   backends?: Backends
   idleCloseMinutes?: number; closeButton?: boolean; intake?: Intake; maxSpawnedSessions?: number; home?: string
+  // The speech-to-text port (RouterDeps.ml). Absent: a transcription that is always empty.
+  ml?: Pick<MlPort, 'transcribe' | 'close'>
   // The router's state and attachments folders (RouterDeps.stateDir, inboxDir) and the outbound file mode (outboundFiles).
   stateDir?: string; inboxDir?: string; outboundFiles?: 'denylist' | 'strict'
   // A second agent backend, registered as the 'opencode' kind (the Claude backend is always FakeAgent `agent`).
@@ -926,8 +929,8 @@ export function harness(opts: {
   discord?: boolean
   // The opencode desk port for /oc and /close (a stub in the test). Absent: the desk is off.
   desk?: DeskPort
-  // The store the router runs on (a test keeps one across runs). Absent: a new FakeStore.
-  store?: FakeStore
+  // The store the router runs on, also its trace sink (a test keeps one across runs). Absent: a new FakeStore.
+  store?: StorePort & TraceSink
 } = {}): {
   router: Router
   chat: FakeChat
@@ -939,13 +942,13 @@ export function harness(opts: {
   logger: FakeLogger
 } {
   const chat = new FakeChat({ discord: opts.discord === true })
-  const store = opts.store ?? new FakeStore()
+  const store = opts.store instanceof FakeStore ? opts.store : new FakeStore()
   const platform = new FakePlatform()
   const agent = new FakeAgent()
   const clock = new FakeClock()
   const audit = new FakeAudit()
   const logger = new FakeLogger()
-  const ml: Pick<MlPort, 'transcribe' | 'close'> = { transcribe: async () => '', close: () => {} }
+  const ml: Pick<MlPort, 'transcribe' | 'close'> = opts.ml ?? { transcribe: async () => '', close: () => {} }
   const intake = opts.intake ?? suiteIntake(chat)
   if (intake) chat.setIntake(intake.intake)
   const router = new Router({
@@ -962,8 +965,8 @@ export function harness(opts: {
     maxSpawnedSessions: opts.maxSpawnedSessions,
     socketPath: '/fake/router.sock',
     chat,
-    store,
-    traces: store,
+    store: opts.store ?? store,
+    traces: opts.store ?? store,
     platform,
     agent,
     ml,
