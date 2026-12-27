@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { openMessages } from '../src/adapters/messages-sqlite.ts'
 import { tgChat, tgMsg, tgThread } from '../src/adapters/chat/tg-ids.ts'
+import { KeyedSerial } from '../src/adapters/chat/telegram.ts'
 import type { ButtonPress, ChatId } from '../src/brain/chat-types.ts'
 import { ASK_EXPIRE_MS, next } from '../src/brain/inbox.ts'
 import type { MessagesStore } from '../src/brain/messages-types.ts'
@@ -44,6 +45,10 @@ async function run(s: MessagesStore, opts: { mode?: IntakeMode; late?: number; g
   h.clock.advance(opts.late ?? 0)
   h.platform.dirs.add(PROJ)
   h.agent.trusted.add(PROJ)
+  // The real chat hands every inbound message to one queue per chat and topic (telegram.ts receive); the fake chat would not.
+  const serial = new KeyedSerial()
+  const onInbound = h.chat.onInbound.bind(h.chat)
+  h.chat.onInbound = fn => onInbound(m => serial.run(`${m.chat.id}|${m.chat.thread ?? ''}`, () => fn(m)))
   await h.router.start()
   await flush()
   return { ...h, intake }
@@ -579,7 +584,8 @@ test('a file held in its download for a read-only session is refused when a star
   assert.ok(notice, 'the owner is asked')
   await tap(h, notice.opts?.rows?.[0]?.[0]?.data ?? '', notice.id, 'pq3')
   await flush()
-  await h.chat.inbound(textFrom('new proj-late @claude: fix it', { messageId: tgMsg(60) }))
+  // Another chat: the real adapter runs a chat's inbound in order, so a message behind the held download would wait for it.
+  await h.chat.inbound(textFrom('new proj-late @claude: fix it', { messageId: tgMsg(60), chat: { kind: 'dm', id: 'other' as ChatId, thread: null } }))
   await flush()
   assert.equal(rec.specs.length, 1, 'the full-rights start is queued while the download is held')
   release()

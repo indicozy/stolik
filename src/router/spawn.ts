@@ -12,13 +12,13 @@ import type { AgentKind, StartSpec } from '../ports.ts'
 import type { ResolvedProfile } from '../brain/profiles.ts'
 import { unavailableLine } from '../brain/capabilities.ts'
 import { isResumeId, PI_STATE_ID_RE, type ResumeItem } from '../brain/resume.ts'
-import { deliver, send } from './deliver.ts'
+import { deliver, prepare, send } from './deliver.ts'
 import { errMsg } from './log.ts'
 import { runTraced, warnOrLog } from '../brain/observe.ts'
 import { say, sayStatus } from './send.ts'
 import { inboundTarget } from './topics.ts'
 import { dropTopicNext, SPAWN_TIMEOUT_MS, type Prepared, type SpawnQueue } from './shared.ts'
-import { flowOf, logStart, settle } from './outcome.ts'
+import { flowOf, logStart, settle, settleNotDelivered } from './outcome.ts'
 import { crashPoint } from './crashpoint.ts'
 import { WAIT_STARTING } from './intake.ts'
 import type { SessionRef } from '../brain/messages-types.ts'
@@ -107,7 +107,8 @@ function retire(router: Router, token: string, real: string): void {
 // Options of a start. `announce: false` leaves the start message to the caller (startRouted sends its own, with buttons).
 // `onQueued` is called with the queue of a new start, synchronously, before the start (the tmux call) begins: a message
 // that arrives during the start can then already find the queue.
-export type SpawnOptions = { announce?: boolean; onQueued?: (q: SpawnQueue) => void }
+// `repeat` marks a message that was cut off before and goes on again: it is sent with the repeat line.
+export type SpawnOptions = { announce?: boolean; onQueued?: (q: SpawnQueue) => void; repeat?: boolean }
 
 // What a start runs: a profile by name (default: the router's default profile) and whether it is read-only.
 export type StartChoice = { profile?: string; readOnly?: boolean }
@@ -131,7 +132,7 @@ export async function spawnFor(
 ): Promise<string | null> {
   const queued = router.spawns.get(real)
   if (queued) {
-    queued.items.push({ m, content, prepared })
+    queued.items.push({ m, content, prepared, repeat: options.repeat })
     settle(router, m, 'queued', { session: project, reason: WAIT_STARTING, target: startingRef(queued), content })
     await sayStatus(router, `${project} is still starting; your message will be delivered when it connects.`, m.messageId, inboundTarget(router, m))
     return null
@@ -162,7 +163,7 @@ export async function spawnFor(
   // instead of starting a second session, and the entry counts toward the cap while the start is pending.
   const token = newSpawnToken()
   const spec: StartSpec = { project, dir: real, profile: startingProfile(router, profile), readOnly: start.readOnly === true || profile.readOnly, spawnToken: token }
-  const q: SpawnQueue = { startedAt: router.clock.now(), project, real, agent: profile.engine, tmuxName: '', items: [{ m, content, prepared }], timer: null, token, panePid: null, spec, profile: profile.name }
+  const q: SpawnQueue = { startedAt: router.clock.now(), project, real, agent: profile.engine, tmuxName: '', items: [{ m, content, prepared, repeat: options.repeat }], timer: null, token, panePid: null, spec, profile: profile.name }
   router.spawns.set(real, q)
   settle(router, m, 'queued', { session: project, reason: WAIT_STARTING, target: startingRef(q), content })
   dropTopicNext(router, (n) => n.real === real)
@@ -311,7 +312,15 @@ export async function flushSpawn(router: Router, s: Session, q: SpawnQueue): Pro
       settle(router, it.m, 'command', { session: s.name, reason: 'session started' })
       continue
     }
-    const work = () => (it.prepared ? send(router, s, it.m, it.prepared) : deliver(router, s, it.m, it.content))
+    // A repeat is prepared here when it was not yet, so that it can be sent with its mark.
+    const work = async () => {
+      if (it.prepared) return send(router, s, it.m, it.prepared, { repeat: it.repeat })
+      if (!it.repeat) return deliver(router, s, it.m, it.content)
+      // No prepared body: prepare says why not when it returns null (the owner was told), so the message ends there.
+      const p = await prepare(router, it.m, it.content)
+      if (p) await send(router, s, it.m, p, { repeat: true })
+      else settleNotDelivered(router, it.m)
+    }
     if (flow) await runTraced(flow.trace, work, flow.messageId)
     else await work()
   }

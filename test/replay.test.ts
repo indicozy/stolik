@@ -5,12 +5,13 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { openMessages } from '../src/adapters/messages-sqlite.ts'
 import { tgChat, tgMsg, tgThread } from '../src/adapters/chat/tg-ids.ts'
+import { KeyedSerial } from '../src/adapters/chat/telegram.ts'
 import type { ChatId } from '../src/brain/chat-types.ts'
 import { next } from '../src/brain/inbox.ts'
-import type { MessagesStore } from '../src/brain/messages-types.ts'
+import type { InboxRow, MessagesStore } from '../src/brain/messages-types.ts'
 import { makeIntake, type IntakeMode } from '../src/router/intake.ts'
 import { REPEAT_LINE } from '../src/router/deliver.ts'
-import { SAME_SESSION_MS, SESSIONS_BACK_MS } from '../src/router/replay.ts'
+import { goOnLate, SAME_SESSION_MS, SESSIONS_BACK_MS } from '../src/router/replay.ts'
 import { FakeConn, FakeStore, flush, harness, textFrom, writeDownload } from './helpers/fakes.ts'
 import { SqliteStore } from '../src/adapters/store-sqlite.ts'
 import { sandboxPaths } from './helpers/store-contract.ts'
@@ -50,6 +51,10 @@ async function run(s: MessagesStore, opts: { mode?: IntakeMode; late?: number; g
   h.clock.advance(opts.late ?? 0)
   h.platform.dirs.add(PROJ)
   h.agent.trusted.add(PROJ)
+  // The real chat hands every inbound message to one queue per chat and topic (telegram.ts receive); the fake chat would not.
+  const serial = new KeyedSerial()
+  const onInbound = h.chat.onInbound.bind(h.chat)
+  h.chat.onInbound = fn => onInbound(m => serial.run(`${m.chat.id}|${m.chat.thread ?? ''}`, () => fn(m)))
   await h.router.start()
   await flush()
   return { ...h, intake }
@@ -216,6 +221,105 @@ test('a start that never connects is said', async () => {
   await pass(h, 95_000)
   assert.equal(h.chat.sent.filter((m) => m.text.includes('did not connect after the restart')).length, 1)
   assert.equal(row(s, 60)?.reason, 'start-failed')
+})
+
+test('a message waiting for a start keeps its place: a message sent after the restart goes after it, each once', async () => {
+  const s = newStore()
+  const first = await run(s, { group: true })
+  await connect(first)
+  const chat = { kind: 'home' as const, id: GROUP, thread: tgThread(100) }
+  await first.chat.inbound(textFrom('/new fix the bug', { messageId: tgMsg(60), chat }))
+  await flush()
+  const token = row(s, 60)?.spawnToken ?? ''
+  assert.ok(token, 'the start has a token')
+  const h = await run(s, { group: true })
+  await pass(h, SESSIONS_BACK_MS)
+  void h.chat.inbound(textFrom('and the docs', { messageId: tgMsg(61), chat }))
+  await pass(h, 1000)
+  assert.deepEqual(got(h), [], 'nothing goes out before the session is there')
+  await connect(h, { claudePid: 777, spawnToken: token })
+  await pass(h, 5000)
+  assert.deepEqual(got(h), ['fix the bug', 'and the docs'])
+  assert.equal(h.agent.startedSessions.length, 0, 'no start of its own after the restart')
+  assert.equal(s.open().length, 0)
+})
+
+test('a cut-off message and a message waiting for the same start: the cut-off one goes first, with the repeat line', async () => {
+  const s = newStore()
+  const first = await run(s, { group: true })
+  await connect(first)
+  const chat = { kind: 'home' as const, id: GROUP, thread: tgThread(100) }
+  await first.chat.inbound(textFrom('/new fix the bug', { messageId: tgMsg(60), chat }))
+  await flush()
+  await first.chat.inbound(textFrom('/new and the docs', { messageId: tgMsg(61), chat }))
+  await flush()
+  const token = row(s, 60)?.spawnToken ?? ''
+  first.agent.sendToSession = () => { throw new Error('stopped here') }
+  await connect(first, { claudePid: 777, spawnToken: token })
+  await pass(first, 5000)
+  assert.deepEqual([row(s, 60)?.state, row(s, 60)?.step], ['routed', 'deliver'])
+
+  const h = await run(s, { group: true })
+  await pass(h, SESSIONS_BACK_MS)
+  await connect(h, { claudePid: 777, spawnToken: token })
+  await pass(h, 5000)
+  assert.deepEqual(got(h), [`${REPEAT_LINE}\nfix the bug`, 'and the docs'])
+  assert.equal(s.open().length, 0)
+})
+
+test('a hand-over that throws for the first of two messages waiting for a start: the first is said to the owner, the second arrives', async () => {
+  const s = newStore()
+  const first = await run(s, { group: true })
+  await connect(first)
+  const chat = { kind: 'home' as const, id: GROUP, thread: tgThread(100) }
+  await first.chat.inbound(textFrom('/new fix the bug', { messageId: tgMsg(60), chat }))
+  await flush()
+  await first.chat.inbound(textFrom('/new and the docs', { messageId: tgMsg(61), chat }))
+  await flush()
+  const token = row(s, 60)?.spawnToken ?? ''
+
+  const h = await run(s, { group: true, before: (x) => {
+    const send = x.agent.sendToSession.bind(x.agent)
+    let failed = false
+    x.agent.sendToSession = (...a: Parameters<typeof send>) => {
+      if (!failed) {
+        failed = true
+        throw new Error('stopped here')
+      }
+      return send(...a)
+    }
+  } })
+  await pass(h, SESSIONS_BACK_MS)
+  await connect(h, { claudePid: 777, spawnToken: token })
+  await pass(h, 5000)
+  assert.equal(h.chat.sent.filter((m) => m.text.includes('could not be sent on')).length, 1, 'the first is said')
+  assert.deepEqual(got(h), ['and the docs'])
+  assert.equal(s.open().length, 0)
+})
+
+test('a late tap on a cut-off message with a start whose session is gone: the new session gets it once, with the repeat line', async () => {
+  const s = newStore()
+  const first = await run(s, { group: true })
+  await connect(first)
+  const chat = { kind: 'home' as const, id: GROUP, thread: tgThread(100) }
+  await first.chat.inbound(textFrom('/new fix the bug', { messageId: tgMsg(60), chat }))
+  await flush()
+  const token = row(s, 60)?.spawnToken ?? ''
+  first.agent.sendToSession = () => { throw new Error('stopped here') }
+  await connect(first, { claudePid: 777, spawnToken: token })
+  await pass(first, 5000)
+  assert.deepEqual([row(s, 60)?.state, row(s, 60)?.step], ['routed', 'deliver'])
+
+  const h = await run(s, { group: true })
+  await pass(h, SAME_SESSION_MS + 1000)
+  goOnLate(h.router, row(s, 60) as InboxRow)
+  await pass(h, 2000)
+  const newToken = h.router.spawns.get(PROJ)?.token ?? ''
+  assert.ok(newToken, 'a start of its own is queued')
+  await connect(h, { claudePid: 888, spawnToken: newToken })
+  await pass(h, 5000)
+  assert.deepEqual(got(h), [`${REPEAT_LINE}\nfix the bug`])
+  assert.equal(s.open().length, 0)
 })
 
 test('the files of an album are one message again', async () => {

@@ -34,15 +34,17 @@ export const SAME_SESSION_MS = 60_000
 const LOOK_EVERY_MS = 500
 
 // 'late': the owner pressed a button of the notice (handlers/late.ts), so the message goes on from where it waits.
-type Job = { how: 'again' } | { how: 'repeat'; row: InboxRow } | { how: 'late'; row: InboxRow; afterRestart?: boolean }
-type Awaited = { m: Inbound; row: InboxRow }
-type State = { jobs: Map<Inbound, Job>; starting: Map<string, Awaited[]>; startedAt: number }
+type Job = { how: 'again' } | { how: 'repeat'; row: InboxRow } | { how: 'late'; row: InboxRow; afterRestart?: boolean } | { how: 'awaited'; row: InboxRow }
+// awaiting: the start token of each message that waits for its start, with the start's rights. arrived: the sessions that
+// registered with those tokens, since the restart.
+type State = { jobs: Map<Inbound, Job>; awaiting: Map<string, SessionRef['start']>; arrived: Map<string, Session>; startedAt: number }
 const states = new WeakMap<Router, State>()
 
 // The notices say what happened; the buttons under them say what to do.
 const INTERRUPTED = 'A restart cut this off. It may or may not have run. Use a button below to run it again, or drop it.'
 const STALE = 'This was not delivered before the restart, and it is more than 10 minutes old. Use a button below to send it, or drop it.'
 const MAYBE_LATE = 'A restart cut off the delivery of this, and it is more than 10 minutes old. It may have arrived. Use a button below to send it, or drop it.'
+const GONE_WAITED = 'The session this was waiting for went away before the message reached it. Use a button below to send it, or drop it.'
 const NOT_STARTED = 'The session that was starting for this did not connect after the restart. Use a button below to retry, or drop it.'
 const NOT_BACK = 'The session this was going to did not come back after the restart. It may have arrived there. Use a button below to send it, or drop it.'
 
@@ -81,7 +83,7 @@ export function replayAtStart(router: Router): void {
   if (!intake?.replays) return
   // Worked out before the rows are claimed: a gap keeps the open messages from going on by themselves.
   const gap = gapDetected(intake.messages, router.traces, router.clock.now())
-  const state: State = { jobs: new Map(), starting: new Map(), startedAt: router.clock.now() }
+  const state: State = { jobs: new Map(), awaiting: new Map(), arrived: new Map(), startedAt: router.clock.now() }
   states.set(router, state)
   // A late button taken before the restart is over: its message is handled by the rows below or left to the owner.
   const now = router.clock.now()
@@ -96,24 +98,31 @@ export function replayAtStart(router: Router): void {
     if (action === 'replay' && row.lateOk && row.target !== null) queue.push({ id: row.id, m: inboundOf(row), job: { how: 'late', row, afterRestart: true } })
     else if (action === 'replay') again.push(row)
     else if (action === 'redeliver-labelled') queue.push({ id: row.id, m: inboundOf(row), job: { how: 'repeat', row } })
-    else if (row.reason === 'starting' && row.spawnToken !== null) {
-      state.starting.set(row.spawnToken, [...(state.starting.get(row.spawnToken) ?? []), { m: inboundOf(row), row }])
-    } else if (row.askedAt === null) tell.push(row)
+    // A message that waits for its start keeps its place in the queue, with the other messages of the chat.
+    else if (row.reason === 'starting' && row.spawnToken !== null) queue.push({ id: row.id, m: inboundOf(row), job: { how: 'awaited', row } })
+    else if (row.askedAt === null) tell.push(row)
   }
   for (const { id, m } of joinAlbums(again)) queue.push({ id, m, job: { how: 'again' } })
   queue.sort((a, b) => a.id - b.id)
   for (const { m, job } of queue) {
     state.jobs.set(m, job)
+    if (job.how === 'awaited') {
+      const token = job.row.spawnToken ?? ''
+      if (!state.awaiting.has(token) || job.row.target?.start) state.awaiting.set(token, job.row.target?.start)
+    }
     router.chat.requeue?.(m)
   }
-  if (state.starting.size > 0) router.clock.setTimer(() => void startsOver(router, state), SPAWN_TIMEOUT_MS)
   if (gap) {
     router.logger.log(`another version of stolik ran in between: ${tell.length} open message(s) not sent by themselves`)
     if (tell.length > 0) void say(router, GAP_SUMMARY)
   }
+  // A message that waits for its start is handled on its own if the chat hands it on again; if nothing does, the start's
+  // timeout still hands it over or tells the owner.
+  if (queue.some((q) => q.job.how === 'awaited')) router.clock.setTimer(() => void startsOver(router, state), SPAWN_TIMEOUT_MS)
   for (const row of tell) void tellOwner(router, row, whyOf(row, gap))
-  if (queue.length + tell.length + state.starting.size > 0) {
-    router.logger.log(`after the restart: ${queue.length} message(s) handled again, ${state.starting.size} start(s) awaited, ${tell.length} left to the owner`)
+  const awaited = queue.filter((q) => q.job.how === 'awaited').length
+  if (queue.length + tell.length > 0) {
+    router.logger.log(`after the restart: ${queue.length} message(s) handled again, ${awaited} waiting for a start, ${tell.length} left to the owner`)
   }
 }
 
@@ -123,7 +132,8 @@ export async function handleOrReplay(router: Router, m: Inbound): Promise<void> 
   const job = state?.jobs.get(m)
   if (!state || !job) return onInbound(router, m)
   state.jobs.delete(m)
-  if (job.how === 'repeat') return giveAgain(router, m, job.row)
+  if (job.how === 'repeat') return giveAgain(router, m, job.row).catch((e: unknown) => jobFailed(router, m, e))
+  if (job.how === 'awaited') return awaitStart(router, state, m, job.row).catch((e: unknown) => jobFailed(router, m, e))
   if (job.how === 'late') {
     // The owner has pressed the button already: the wait for the sessions is not needed, unless the restart put it back.
     if (job.afterRestart) await until(router, () => router.clock.now() - state.startedAt >= SESSIONS_BACK_MS)
@@ -141,7 +151,7 @@ export async function handleOrReplay(router: Router, m: Inbound): Promise<void> 
 export function goOnLate(router: Router, row: InboxRow): void {
   let state = states.get(router)
   if (!state) {
-    state = { jobs: new Map(), starting: new Map(), startedAt: router.clock.now() }
+    state = { jobs: new Map(), awaiting: new Map(), arrived: new Map(), startedAt: router.clock.now() }
     states.set(router, state)
   }
   const m = inboundOf(row)
@@ -177,7 +187,7 @@ async function goLate(router: Router, m: Inbound, row: InboxRow): Promise<void> 
   // folder joins only when it has the same rights.
   const queued = router.spawns.get(target.cwd)
   if (queued && (queued.profile !== start.profile || queued.spec.readOnly !== start.readOnly)) return refuse(router, m, 'other start', OTHER_STARTING)
-  await spawnFor(router, basename(target.cwd), target.cwd, m, p.body, p, { profile: start.profile, readOnly: start.readOnly })
+  await spawnFor(router, basename(target.cwd), target.cwd, m, p.body, p, { profile: start.profile, readOnly: start.readOnly }, { repeat: fresh.isRepeat })
 }
 
 // Whether a message that was meant for `t` may go to the session `s`, by the rights each one has.
@@ -246,29 +256,54 @@ async function refusedNow(router: Router, m: Inbound): Promise<boolean> {
   return true
 }
 
-// A session registered with a start's token. True when messages of the last run waited for it.
+// A session registered with a start's token. True when messages of the last run wait for that start: the session is marked
+// as the start's and kept in `arrived`, and the waiting messages go on in their own jobs (awaitStart).
 export function claimAwaited(router: Router, s: Session, token: string | null): boolean {
   const state = states.get(router)
-  const items = token === null ? undefined : state?.starting.get(token)
-  if (!state || token === null || !items) return false
-  state.starting.delete(token)
+  if (!state || token === null || !state.awaiting.has(token)) return false
+  // A second registration with the token does not take the place of a session that is still connected: that one got the messages.
+  const held = state.arrived.get(token)
+  if (held && held !== s && router.agentFor(held.key).isConnected(held.key)) return false
   s.spawned = true
   s.backendKey = token
-  const start = items.find((x) => x.row.target?.start)?.row.target?.start
+  const start = state.awaiting.get(token)
   if (start) s.startedWith = start
-  router.clock.setTimer(() => void (async () => {
-    for (const { m, row } of items) await runTraced(newTraceId(), () => give(router, s, m, row, false), m.messageId)
-  })().catch((e: unknown) => router.logger.log(`waiting messages not delivered: ${(e as Error).message}`)), SPAWN_FLUSH_DELAY_MS)
+  state.arrived.set(token, s)
   return true
 }
 
-async function startsOver(router: Router, state: State): Promise<void> {
-  const left = [...state.starting.values()].flat()
-  state.starting.clear()
-  for (const { row } of left) {
+// The job of a message that waited for its start. It goes on once the session of the start has registered. A start that
+// does not register within SPAWN_TIMEOUT_MS of the restart is said to the owner, and the row stays open.
+async function awaitStart(router: Router, state: State, m: Inbound, row: InboxRow): Promise<void> {
+  const token = row.spawnToken ?? ''
+  await until(router, () => state.arrived.has(token) || router.clock.now() - state.startedAt >= SPAWN_TIMEOUT_MS)
+  const s = state.arrived.get(token)
+  if (!s) {
     router.intake?.noteWait(row.id, 'start-failed')
-    await tellOwner(router, row, NOT_STARTED)
+    return tellOwner(router, row, NOT_STARTED)
   }
+  await pause(router, SPAWN_FLUSH_DELAY_MS)
+  // The session may have gone away between its registration and the hand-over: the owner is told, and nothing is lost.
+  if (!router.agentFor(s.key).isConnected(s.key)) {
+    router.intake?.noteWait(row.id, 'not-connected')
+    return tellOwner(router, row, GONE_WAITED)
+  }
+  await give(router, s, m, row, row.isRepeat)
+}
+
+// The awaited messages that no run handed on by the start's timeout. Each goes on as its own job would.
+async function startsOver(router: Router, state: State): Promise<void> {
+  for (const [m, job] of [...state.jobs]) {
+    if (job.how !== 'awaited') continue
+    state.jobs.delete(m)
+    void awaitStart(router, state, m, job.row).catch((e: unknown) => jobFailed(router, m, e))
+  }
+}
+
+// An error in an awaited or repeat job is logged and said under its message, as a late message's is.
+function jobFailed(router: Router, m: Inbound, e: unknown): Promise<void> {
+  router.logger.log(`message not sent after the restart: ${errMsg(e)}`)
+  return say(router, `This could not be sent on: ${errMsg(e)}. Send it again.`, m.messageId, inboundTarget(router, m))
 }
 
 // The row counts as asked once the message is out, so a restart in between tells the owner again rather than never.

@@ -175,7 +175,7 @@ export function onRegister(router: Router, conn: SocketConn, msg: ChRegister): v
   router.audit.event({ event: 'register', session: s.name })
   // Delayed: the channel's notification handler is installed a few ms after registration, and a message that
   // arrives before it is dropped without a trace.
-  if (queue) router.clock.setTimer(() => void flushSpawn(router, s, queue), SPAWN_FLUSH_DELAY_MS)
+  if (queue) router.clock.setTimer(() => void flushSpawn(router, s, queue).catch((e: unknown) => router.logger.log(`queued messages not delivered: ${errMsg(e)}`)), SPAWN_FLUSH_DELAY_MS)
 }
 
 // close_session: the answer goes first, and the close follows after CLOSE_REQUEST_DELAY_MS, so the tool call returns and

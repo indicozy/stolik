@@ -111,7 +111,7 @@ export type SpawnQueue = {
   // The folder the session starts in (a realpath): the key of the queue in Router.spawns.
   real: string
   tmuxName: string
-  items: Array<{ m: Inbound; content: string; prepared?: Prepared }>
+  items: Array<{ m: Inbound; content: string; prepared?: Prepared; repeat?: boolean }>
   timer: unknown
   // Set by /resume: the transcript id being resumed (it registers into its folder's topic).
   resumeOf?: string
