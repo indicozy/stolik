@@ -326,7 +326,10 @@ function rememberDelivery(router: Router, messageId: MessageId, s: Session): voi
   if (router.deliveredTo.size > DELIVERED_CAP) router.deliveredTo.delete(router.deliveredTo.keys().next().value as MessageId)
 }
 
-export async function send(router: Router, s: Session, m: Inbound, p: Prepared, opts: { bypassGate?: boolean } = {}): Promise<boolean> {
+// In front of a message that a session may have got already, before the router was restarted.
+export const REPEAT_LINE = '(possible repeat after a restart)'
+
+export async function send(router: Router, s: Session, m: Inbound, p: Prepared, opts: { bypassGate?: boolean; repeat?: boolean } = {}): Promise<boolean> {
   if (!router.agentFor(s.key).isConnected(s.key)) {
     settle(router, m, 'failed', { session: s.name, reason: 'not connected' })
     await say(router, notConnected(s), m.messageId, inboundTarget(router, m))
@@ -339,8 +342,8 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
   const now = router.clock.now()
   const busy = turnBusy(s, now)
   const meta = { ...p.meta, ts: new Date(now).toISOString() }
-  const content = (m.forwarded ? FORWARD_PREFIX : '') + withReplyQuote(m, p.body, linkedFor(router, m.text), isOwnReply(router, s, m) ? s : null)
-  router.intake?.noteStep(m.intakeKeys ?? [], 'deliver')
+  const content = (opts.repeat ? `${REPEAT_LINE}\n` : '') + (m.forwarded ? FORWARD_PREFIX : '') + withReplyQuote(m, p.body, linkedFor(router, m.text), isOwnReply(router, s, m) ? s : null)
+  router.intake?.noteStep(m.intakeKeys ?? [], 'deliver', sessionRef(s))
   crashPoint('deliver:after-step')
   // The agent may hold no delivery for a session that is still starting: then the user is told, as for a lost connection.
   if (!router.agentFor(s.key).sendToSession(s.key, content, meta)) {
@@ -366,7 +369,7 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
   pushHistory(s, 'user', p.body, router.secrets)
   router.audit.event({ event: 'inbound', session: s.name, kind: m.kind, length: p.body.length, forwarded: m.forwarded, busy })
   track(router, s, m.messageId, busy ? 'queued' : 'seen')
-  settle(router, m, 'delivered', { session: s.name, target: sessionRef(s) })
+  settle(router, m, 'delivered', { session: s.name, target: sessionRef(s), repeat: opts.repeat })
   crashPoint('deliver:after-handed')
   return true
 }

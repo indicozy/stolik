@@ -12,6 +12,7 @@ import { parseLevel, LEVEL_ERROR } from '../../brain/notify-level.ts'
 import { ANSWERED_AT_DESK_TEXT, answeredAtDesk, callKey, previewMatches, type CallKey } from '../../brain/posttool.ts'
 import { syncPendingMarker, logSessionOut, pruneRecentPerms } from '../approvals.ts'
 import { PENDING_CAP, hasPhoneTurn, str, type PendingPerm } from '../shared.ts'
+import { claimAwaited } from '../replay.ts'
 import { claimSpawn, flushSpawn } from '../spawn.ts'
 import { labelOf, procRef, type SessionKey } from '../../brain/sessions.ts'
 import { onE2e } from './e2e.ts'
@@ -168,6 +169,7 @@ export function onRegister(router: Router, conn: SocketConn, msg: ChRegister): v
   const claim = claimSpawn(router, router.platform.realpath(s.cwd), spawnToken, pid, backend)
   if (claim?.kind === 'late') s.spawned = true
   const queue = claim?.kind === 'queue' ? claim.q : null
+  if (!claim) claimAwaited(router, s, spawnToken)
   void onSessionRegistered(router, s)
   router.logger.log(`session registered: ${s.name}`)
   router.audit.event({ event: 'register', session: s.name })

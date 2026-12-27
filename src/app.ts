@@ -44,7 +44,7 @@ import { fromDbChat } from './adapters/store-ids.ts'
 import { legacyMsgId, storedId } from './adapters/legacy-ids.ts'
 import { LogsTopic, type LogsThreadStore } from './router/logs-topic.ts'
 import { TracedChat } from './router/traced-chat.ts'
-import { makeIntake, openIntake, type Intake } from './router/intake.ts'
+import { makeIntake, openIntake, type Intake, type IntakeMode } from './router/intake.ts'
 import { redact } from './brain/common.ts'
 import { claudeVersion, writeForensics } from './router/forensics.ts'
 import { buildDoctorDeps, runChecks } from './cli/doctor.ts'
@@ -140,7 +140,7 @@ function readBuildId(): string | null {
 // The intake of the message store (config inbox), or undefined when it is off. A store that cannot be opened is said and left
 // out: in "shadow" nothing depends on it yet.
 function openMessageIntake(
-  mode: 'off' | 'shadow',
+  mode: IntakeMode,
   secrets: string[],
   say: (text: string) => void,
   fatal: (reason: string) => void,
@@ -149,8 +149,8 @@ function openMessageIntake(
     const store = openIntake(mode, STATE_DIR, { redact: (s) => redact(s, secrets) })
     if (store === null) return undefined
     for (const n of store.notices) say(n)
-    const intake = makeIntake(store, { now: () => Date.now(), log, notice: say, alert: logWarn, fatal })
-    intake.endOldRows()
+    const intake = makeIntake(store, { now: () => Date.now(), log, notice: say, alert: logWarn, fatal }, mode)
+    if (mode !== 'on') intake.endOldRows()
     return intake
   } catch (e) {
     logWarn(`message store not opened: ${errMsg(e)}`)

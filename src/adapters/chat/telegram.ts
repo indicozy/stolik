@@ -482,6 +482,11 @@ export class Telegram implements ChatPort {
     this.serial.run(key, () => this.inboundCb?.(m) ?? Promise.resolve()).catch((e) => log(`inbound error: ${errMsg(e)}`))
   }
 
+  requeue(m: Inbound): void {
+    this.rememberChat(m.messageId, m.chat.kind === 'dm')
+    this.receive(m)
+  }
+
   // Polling loop with backoff, adapted from the official telegram plugin. Retries forever; systemd restarts on crash.
   start(): void {
     void (async () => {

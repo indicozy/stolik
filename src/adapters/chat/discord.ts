@@ -386,6 +386,10 @@ export class Discord implements ChatPort {
     this.serial.set(key, next)
   }
 
+  requeue(m: Inbound): void {
+    this.receive(m.chat, m)
+  }
+
   // A button press. The adapter acknowledges it at once (type 6, deferred update: Discord's 3 s deadline), so the
   // toast comes later as an ephemeral follow-up (ackButton). Presses from anyone but the owner are acked and dropped.
   private async onInteraction(i: APIInteraction): Promise<void> {

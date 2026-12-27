@@ -3,14 +3,18 @@
 // what the owner sees does not change. The adapter calls `intake` for each update, the router notes what becomes of it, and
 // calls `settle` with its keys when it is done with it.
 import { openMessages, StateError } from '../adapters/messages-sqlite.ts'
-import { next } from '../brain/inbox.ts'
+import { atRestart, next } from '../brain/inbox.ts'
 import type {
   InboxRow, IntakeItem, IntakeVerdict, MessagesStore, PreparedMessage, SessionRef, StoredFile, WaitReason,
 } from '../brain/messages-types.ts'
 import type { Outcome } from './outcome.ts'
-import type { IntakeFn } from '../brain/chat-types.ts'
+import type { Inbound, IntakeFn } from '../brain/chat-types.ts'
 
-export type IntakeMode = 'off' | 'shadow'
+// shadow: what happens to each update is only written down. on: a start also goes on with what the last run left open.
+export type IntakeMode = 'off' | 'shadow' | 'on'
+
+// An open row at start, after the restart was noted on it, and what is to be done with it.
+export type Recovered = { row: InboxRow; action: ReturnType<typeof atRestart> }
 
 export type IntakeDeps = {
   now: () => number
@@ -28,13 +32,23 @@ export type Intake = {
   // What the session gets is known (the file is here, the voice note is text).
   notePrepared: (keys: readonly string[], p: PreparedMessage) => void
   // The side effect about to run for the update, named as the next start reads it (see atRestart in brain/inbox.ts).
-  noteStep: (keys: readonly string[], step: string) => void
+  noteStep: (keys: readonly string[], step: string, target?: SessionRef) => void
   // The files on disk for the update, and the raw transcript of a voice note once it is made.
   noteFiles: (keys: readonly string[], files: StoredFile[], transcriptRaw?: string | null) => void
   // How the message ended, or what it waits for (see outcome.ts).
-  noteOutcome: (keys: readonly string[], outcome: Outcome, f: { reason?: string; target?: SessionRef }) => void
+  noteOutcome: (keys: readonly string[], outcome: Outcome, f: OutcomeNote) => void
   settle: (keys: string[]) => void
   endOldRows: () => number
+  // Whether a start goes on with the rows of the last run.
+  replays: boolean
+  // Claims the open rows of the last run (an update sent again is then known) and says what each one needs. A tap is never
+  // done again: it ends here.
+  recover: () => Recovered[]
+  // The whole album, kept on its first row before the rows of the other files end in it.
+  noteAlbum: (keys: readonly string[], m: Inbound) => void
+  noteWait: (id: number, reason: WaitReason) => void
+  // The owner has been told about the row.
+  noteAsked: (id: number) => void
   close: () => void
 }
 
@@ -48,6 +62,9 @@ const WAITS: Record<string, WaitReason> = { [WAIT_STARTING]: 'starting', [WAIT_C
 const CUT_OFF = 'restart'
 
 const NO_TARGET: SessionRef = { agent: 'claude', name: '', cwd: '', backendSessionId: null, spawnToken: null, key: null }
+
+// What an outcome says beside its name. `content` is what a starting session is to get; `repeat` marks a second hand-over.
+export type OutcomeNote = { reason?: string; target?: SessionRef; content?: string; repeat?: boolean }
 
 export const BAD_ITEM_NOTICE = 'I could not store this message; send it again.'
 
@@ -94,7 +111,7 @@ function minimalOf(item: IntakeItem): IntakeItem {
   }
 }
 
-export function makeIntake(store: MessagesStore, deps: IntakeDeps): Intake {
+export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeMode = 'shadow'): Intake {
   // Intake key to row id, for the items that were handled and are not settled yet.
   const rows = new Map<string, number>()
   // Set at the first disk problem: from then on nothing is handled.
@@ -212,15 +229,22 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps): Intake {
   function notePrepared(keys: readonly string[], p: PreparedMessage): void {
     guarded(keys, 'the prepared text', () => {
       const id = leadRow(keys)
-      if (id !== null && store.get(id)?.state === 'received') store.apply(id, { event: { t: 'prepared' }, set: { prepared: p } }, deps.now())
+      const row = id === null ? null : store.get(id)
+      if (id === null || row === null || SETTLED.has(row.state)) return
+      if (row.state === 'received') store.apply(id, { event: { t: 'prepared' }, set: { prepared: p } }, deps.now())
+      else store.patch(id, { prepared: p }, deps.now())
     })
   }
 
-  function noteStep(keys: readonly string[], step: string): void {
+  function noteStep(keys: readonly string[], step: string, target?: SessionRef): void {
     guarded(keys, `step ${step}`, () => {
       const id = leadRow(keys)
       const row = id === null ? null : store.get(id)
       if (id === null || row === null || SETTLED.has(row.state)) return
+      if (target) {
+        moveTo(id, 'routed', target)
+        store.patch(id, { target }, deps.now())
+      }
       store.setStep(id, step, deps.now())
     })
   }
@@ -234,18 +258,27 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps): Intake {
     })
   }
 
-  function noteOutcome(keys: readonly string[], outcome: Outcome, f: { reason?: string; target?: SessionRef }): void {
+  function noteOutcome(keys: readonly string[], outcome: Outcome, f: OutcomeNote): void {
     guarded(keys, `outcome ${outcome}`, () => {
       const id = leadRow(keys)
       if (id === null) return
       const target = f.target ?? NO_TARGET
       const wait = outcome === 'queued' ? WAITS[f.reason ?? ''] : undefined
       if (outcome === 'delivered') {
-        if (moveTo(id, 'routed', target)?.state === 'routed') store.apply(id, { event: { t: 'handed', repeat: false } }, deps.now())
+        if (moveTo(id, 'routed', target)?.state === 'routed') store.apply(id, { event: { t: 'handed', repeat: f.repeat === true } }, deps.now())
       } else if (outcome === 'queued') {
         if (wait === undefined) throw new Error(`no wait reason for "${f.reason}"`)
         moveTo(id, wait === 'needs-choice' ? 'prepared' : 'routed', target)
+        if (wait === 'starting') {
+          const m = store.get(id)?.payload
+          store.patch(id, {
+            spawnToken: f.target?.spawnToken ?? null,
+            ...(f.content !== undefined && m && !('pressId' in m) ? { payload: { ...m, text: f.content } } : {}),
+          }, deps.now())
+        }
         store.wait(id, wait, f.target?.name ?? null, deps.now())
+        // The command that asked for the start has done its part: from here the message only waits for the session.
+        if (wait === 'starting') store.setStep(id, 'spawn', deps.now())
       } else if (outcome === 'command' || outcome === 'addon') {
         endRow(id, 'done', f.reason ? `${outcome}: ${f.reason}` : outcome)
       } else {
@@ -274,12 +307,45 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps): Intake {
     const old = store.open()
     guarded(['old rows'], 'the end', () => {
       for (const r of old) {
-        deps.log(`intake: open at the last stop: ${r.intakeKey} ${r.state}${r.reason ? ` (${r.reason})` : ''}`)
+        deps.log(`intake: open at the last stop: ${r.intakeKey} ${r.state}${r.reason ? ` (${r.reason})` : ''}, would be: ${r.kind === 'press' ? 'interrupted' : atRestart(r, deps.now(), false)}`)
         endRow(r.id, 'done', CUT_OFF)
       }
     })
     return old.length
   }
 
-  return { intake, notePrepared, noteStep, noteFiles, noteOutcome, settle, endOldRows, close: () => store.close() }
+  function recover(): Recovered[] {
+    const out: Recovered[] = []
+    for (const row of store.open()) {
+      guarded([row.intakeKey], 'the restart', () => {
+        if (row.kind === 'press') {
+          endRow(row.id, 'done', 'interrupted')
+          out.push({ row, action: 'interrupted' })
+          return
+        }
+        const now = deps.now()
+        const action = atRestart(row, now, false)
+        rows.set(row.intakeKey, row.id)
+        out.push({ row: store.apply(row.id, { event: { t: 'restart', now, gap: false } }, now), action })
+      })
+    }
+    return out
+  }
+
+  function noteAlbum(keys: readonly string[], m: Inbound): void {
+    guarded(keys, 'the album', () => {
+      const id = keys[0] === undefined ? undefined : rows.get(keys[0])
+      if (id !== undefined) store.patch(id, { payload: m }, deps.now())
+    })
+  }
+
+  function noteWait(id: number, reason: WaitReason): void {
+    guarded([`row ${id}`], `wait ${reason}`, () => store.wait(id, reason, null, deps.now()))
+  }
+
+  function noteAsked(id: number): void {
+    guarded([`row ${id}`], 'the notice', () => { store.patch(id, { askedAt: deps.now() }, deps.now()) })
+  }
+
+  return { replays: mode === 'on', recover, noteAlbum, noteWait, noteAsked, intake, notePrepared, noteStep, noteFiles, noteOutcome, settle, endOldRows, close: () => store.close() }
 }

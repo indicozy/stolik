@@ -40,7 +40,8 @@ import { currentTrace, isTraceCommand } from '../../brain/observe.ts'
 import { log } from '../log.ts'
 import type { Router } from '../core.ts'
 
-export async function onInbound(router: Router, m: Inbound): Promise<void> {
+// `replay`: the message was accepted by the last run, so the rate limit does not count it again.
+export async function onInbound(router: Router, m: Inbound, opts: { replay?: boolean } = {}): Promise<void> {
   // The Telegram adapter only hands over the owner's messages; the brain checks again (ports.ts).
   openInbound(m)
   if (!isOwnerUser(m.fromId, router.ownerId)) return settle(router, m, 'dropped', { reason: 'not_owner' })
@@ -52,7 +53,7 @@ export async function onInbound(router: Router, m: Inbound): Promise<void> {
   // Every message the owner sends gets one chat-log line, written when it is done: by then its target and files are known.
   router.chatTrace.set(m.messageId, {})
   try {
-    await handleInbound(router, m)
+    await handleInbound(router, m, opts.replay === true)
   } catch (e) {
     settle(router, m, 'failed', { reason: 'error' })
     throw e
@@ -87,7 +88,7 @@ function logIncoming(router: Router, m: Inbound): void {
   )
 }
 
-async function handleInbound(router: Router, m: Inbound): Promise<void> {
+async function handleInbound(router: Router, m: Inbound, replay: boolean): Promise<void> {
   if (router.locked) {
     if (!router.lockNotified) {
       router.lockNotified = true
@@ -95,7 +96,7 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
     }
     return settle(router, m, 'refused', { reason: 'locked' })
   }
-  const rl = router.limiter.check(router.clock.now())
+  const rl = replay ? 'ok' : router.limiter.check(router.clock.now())
   if (rl !== 'ok') {
     router.audit.event({ event: 'rate_limited', kind: m.kind })
     if (rl === 'drop-notify') {

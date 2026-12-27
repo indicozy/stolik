@@ -1,0 +1,196 @@
+// What a start does with the messages the last run left open (config inbox "on"). They are claimed before the chat is
+// connected, so an update that the chat app sends again is not handled twice, and they take the same queue per conversation
+// as new messages, so a new message does not overtake an older one.
+//  - Nothing outside the router had begun: the message is handled from the start.
+//  - It was being given to a session: that session gets it again, marked as a possible repeat.
+//  - Its session was starting: it is given to that session when it registers.
+//  - Something had begun that must not run twice, or it is over 10 minutes old: the owner is told, nothing is sent.
+import type { AlbumItem, Inbound } from '../brain/chat-types.ts'
+import type { InboxRow, SessionRef } from '../brain/messages-types.ts'
+import type { Session } from '../brain/sessions.ts'
+import { newTraceId, runTraced } from '../brain/observe.ts'
+import type { Router } from './core.ts'
+import { prepare, send } from './deliver.ts'
+import { onInbound } from './handlers/inbound.ts'
+import { openInbound, settle, settleNotDelivered } from './outcome.ts'
+import { say } from './send.ts'
+import { SPAWN_TIMEOUT_MS } from './shared.ts'
+import { hasDeliverableBody, SPAWN_FLUSH_DELAY_MS } from './state.ts'
+import { inboundTarget } from './topics.ts'
+
+// Sessions that outlived the router connect again within this time (a channel tries at least every 15 s); before it a
+// message would find no session.
+export const SESSIONS_BACK_MS = 16_000
+// How long a message waits for the one session it was being given to.
+export const SAME_SESSION_MS = 60_000
+const LOOK_EVERY_MS = 500
+
+type Job = { how: 'again' } | { how: 'repeat'; row: InboxRow }
+type Awaited = { m: Inbound; row: InboxRow }
+type State = { jobs: Map<Inbound, Job>; starting: Map<string, Awaited[]>; startedAt: number }
+const states = new WeakMap<Router, State>()
+
+const INTERRUPTED = 'A restart cut this off. It may or may not have run. Check, and send it again if it is needed.'
+const STALE = 'This was not delivered before the restart, and it is more than 10 minutes old. Send it again if it is still needed.'
+const MAYBE_LATE = 'A restart cut off the delivery of this, and it is more than 10 minutes old. It may have arrived. Send it again if it is needed.'
+const NOT_STARTED = 'The session that was starting for this did not connect after the restart. Send it again.'
+const NOT_BACK = 'The session this was going to did not come back after the restart. It may have arrived there. Send it again if it is needed.'
+
+const NOT_ASKED = 'A restart dropped this while it waited. Nothing was sent. Send it again if it is still needed.'
+
+// What the owner is told about a message that does not go on by itself.
+function whyOf(row: InboxRow): string {
+  if (row.reason === 'stale') return row.isRepeat ? MAYBE_LATE : STALE
+  if (row.reason === 'starting' || row.reason === 'start-failed') return NOT_STARTED
+  if (row.reason === 'not-connected') return NOT_BACK
+  return row.reason === 'interrupted' || row.kind === 'press' ? INTERRUPTED : NOT_ASKED
+}
+
+// Claims the open messages and puts the ones to handle into the chat's queue. Called before the chat connects.
+export function replayAtStart(router: Router): void {
+  const intake = router.intake
+  if (!intake?.replays) return
+  const state: State = { jobs: new Map(), starting: new Map(), startedAt: router.clock.now() }
+  states.set(router, state)
+  const tell: InboxRow[] = []
+  const again: InboxRow[] = []
+  const queue: Array<{ id: number; m: Inbound; job: Job }> = []
+  for (const { row, action } of intake.recover()) {
+    if (action === 'replay') again.push(row)
+    else if (action === 'redeliver-labelled') queue.push({ id: row.id, m: inboundOf(row), job: { how: 'repeat', row } })
+    else if (row.reason === 'starting' && row.spawnToken !== null) {
+      state.starting.set(row.spawnToken, [...(state.starting.get(row.spawnToken) ?? []), { m: inboundOf(row), row }])
+    } else if (row.askedAt === null) tell.push(row)
+  }
+  for (const { id, m } of joinAlbums(again)) queue.push({ id, m, job: { how: 'again' } })
+  queue.sort((a, b) => a.id - b.id)
+  for (const { m, job } of queue) {
+    state.jobs.set(m, job)
+    router.chat.requeue?.(m)
+  }
+  if (state.starting.size > 0) router.clock.setTimer(() => void startsOver(router, state), SPAWN_TIMEOUT_MS)
+  for (const row of tell) void tellOwner(router, row, whyOf(row))
+  if (queue.length + tell.length + state.starting.size > 0) {
+    router.logger.log(`after the restart: ${queue.length} message(s) handled again, ${state.starting.size} start(s) awaited, ${tell.length} left to the owner`)
+  }
+}
+
+// The handler of every message from the chat: a message of the last run goes on where it may, a new one is just handled.
+export async function handleOrReplay(router: Router, m: Inbound): Promise<void> {
+  const state = states.get(router)
+  const job = state?.jobs.get(m)
+  if (!state || !job) return onInbound(router, m)
+  state.jobs.delete(m)
+  if (job.how === 'repeat') return giveAgain(router, m, job.row)
+  await until(router, () => router.clock.now() - state.startedAt >= SESSIONS_BACK_MS)
+  return onInbound(router, m, { replay: true })
+}
+
+async function giveAgain(router: Router, m: Inbound, row: InboxRow): Promise<void> {
+  const from = router.clock.now()
+  let s = row.target ? sessionOf(router, row.target) : null
+  await until(router, () => {
+    s = row.target ? sessionOf(router, row.target) : null
+    return s !== null || router.clock.now() - from >= SAME_SESSION_MS
+  })
+  if (s === null) {
+    router.intake?.noteWait(row.id, 'not-connected')
+    return tellOwner(router, row, NOT_BACK)
+  }
+  await pause(router, SPAWN_FLUSH_DELAY_MS)
+  await give(router, s, m, row, true)
+}
+
+async function give(router: Router, s: Session, m: Inbound, row: InboxRow, repeat: boolean): Promise<void> {
+  openInbound(m)
+  if (m.kind === 'text' && !hasDeliverableBody({ content: m.text, prepared: row.prepared ?? undefined })) {
+    return settle(router, m, 'command', { session: s.name, reason: 'session started' })
+  }
+  const p = row.prepared ?? (await prepare(router, m, m.text))
+  if (p) await send(router, s, m, p, { bypassGate: repeat, repeat })
+  else settleNotDelivered(router, m)
+}
+
+// A session registered with a start's token. True when messages of the last run waited for it.
+export function claimAwaited(router: Router, s: Session, token: string | null): boolean {
+  const state = states.get(router)
+  const items = token === null ? undefined : state?.starting.get(token)
+  if (!state || token === null || !items) return false
+  state.starting.delete(token)
+  s.spawned = true
+  s.backendKey = token
+  router.clock.setTimer(() => void (async () => {
+    for (const { m, row } of items) await runTraced(newTraceId(), () => give(router, s, m, row, false), m.messageId)
+  })().catch((e: unknown) => router.logger.log(`waiting messages not delivered: ${(e as Error).message}`)), SPAWN_FLUSH_DELAY_MS)
+  return true
+}
+
+async function startsOver(router: Router, state: State): Promise<void> {
+  const left = [...state.starting.values()].flat()
+  state.starting.clear()
+  for (const { row } of left) {
+    router.intake?.noteWait(row.id, 'start-failed')
+    await tellOwner(router, row, NOT_STARTED)
+  }
+}
+
+// The row counts as asked once the message is out, so a restart in between tells the owner again rather than never.
+async function tellOwner(router: Router, row: InboxRow, text: string): Promise<void> {
+  if ('pressId' in row.payload) {
+    await say(router, 'A restart cut off a button you tapped. Tap it again if nothing happened.')
+    return
+  }
+  const m = inboundOf(row)
+  await say(router, text, m.messageId, inboundTarget(router, m))
+  router.intake?.noteAsked(row.id)
+}
+
+function inboundOf(row: InboxRow): Inbound {
+  return { ...(row.payload as Inbound), intakeKeys: [row.intakeKey] }
+}
+
+// The files of one album came as several updates: they are one message again.
+function joinAlbums(rows: InboxRow[]): Array<{ id: number; m: Inbound }> {
+  const out: Array<{ id: number; m: Inbound }> = []
+  const leads = new Map<string, Inbound>()
+  for (const row of rows) {
+    const m = inboundOf(row)
+    const lead = row.albumKey === null ? undefined : leads.get(row.albumKey)
+    if (!lead) {
+      if (row.albumKey !== null) {
+        m.album = m.album ?? [albumItem(m)]
+        leads.set(row.albumKey, m)
+      }
+      out.push({ id: row.id, m })
+      continue
+    }
+    lead.intakeKeys?.push(row.intakeKey)
+    if (lead.text === '') lead.text = m.text
+    if (!lead.album?.some((i) => i.messageId === m.messageId)) lead.album?.push(albumItem(m))
+  }
+  return out
+}
+
+function albumItem(m: Inbound): AlbumItem {
+  return { messageId: m.messageId, kind: m.kind as AlbumItem['kind'], fileRef: m.fileRef, fileName: m.fileName, fileSize: m.fileSize }
+}
+
+// The connected session a message was being given to: the same process, else the same start, else the only one of its
+// kind in the folder.
+function sessionOf(router: Router, t: SessionRef): Session | null {
+  const up = router.registry.list().filter((s) => s.agent === t.agent && router.agentFor(s.key).isConnected(s.key))
+  const same = up.find((s) => String(s.key) === t.key) ?? up.find((s) => t.spawnToken !== null && s.backendKey === t.spawnToken)
+  if (same) return same
+  const there = up.filter((s) => s.cwd === t.cwd)
+  return t.backendSessionId !== null
+    ? (there.find((s) => s.backendSessionId === t.backendSessionId) ?? null)
+    : there.length === 1 ? (there[0] ?? null) : null
+}
+
+function pause(router: Router, ms: number): Promise<void> {
+  return new Promise((done) => router.clock.setTimer(done, ms))
+}
+
+async function until(router: Router, ready: () => boolean): Promise<void> {
+  while (!ready()) await pause(router, LOOK_EVERY_MS)
+}

@@ -361,6 +361,13 @@ export class FakeChat implements ChatPort {
     await this.inboundFn(full)
   }
 
+  // The messages of the last run, and their handling (never awaited by the router).
+  readonly requeued: Inbound[] = []
+  requeue(m: Inbound): void {
+    this.requeued.push(m)
+    void this.inboundFn?.(m)
+  }
+
   async callback(c: Omit<ButtonPress, 'chat'> & { chat?: ButtonPress['chat'] }): Promise<void> {
     if (!this.callbackFn) throw new Error('router has not started')
     const full: ButtonPress = { ...c, chat: c.chat ?? { kind: 'dm', id: '' as ChatId, thread: null } }

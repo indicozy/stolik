@@ -228,6 +228,9 @@ export interface ChatPort {
   // Optional: the adapter asks it for every update that passes its own sender check, before the handler sees the update.
   // 'drop' means the update is not handled.
   setIntake?(fn: IntakeFn): void
+  // Hands a message of the last run to the inbound handler, in the same order per conversation as new ones. It is not asked
+  // of the intake again. Called before start().
+  requeue?(m: Inbound): void
   onChatEvent(fn: (e: ChatEvent) => Promise<void>): void
   onStarted(fn: () => void): void
   // Orders two message ids of this chat: negative when a is older, 0 when equal, positive when a is newer. The

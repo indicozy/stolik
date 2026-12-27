@@ -26,6 +26,7 @@ import { onCallback } from './handlers/callbacks.ts'
 import { onInbound } from './handlers/inbound.ts'
 import { logSocketDrop } from './outcome.ts'
 import type { Intake } from './intake.ts'
+import { handleOrReplay, replayAtStart } from './replay.ts'
 import { onChatEvent } from './handlers/group.ts'
 import { announceBoot, stripStaleKeyboards, sweep } from './handlers/timers.ts'
 import { onAccessLost } from './handlers/group.ts'
@@ -413,7 +414,10 @@ export class Router {
     this.chat.setHome(this.groupId)
     // Every entry point starts a flow with its own trace id (design §Observability): the logs and audit lines written
     // while it runs carry that id.
-    this.chat.onInbound((m) => runTraced(newTraceId(), () => onInbound(this, m).finally(() => this.intake?.settle(m.intakeKeys ?? [])), m.messageId))
+    this.chat.onInbound((m) => {
+      if (m.album) this.intake?.noteAlbum(m.intakeKeys ?? [], m)
+      return runTraced(newTraceId(), () => handleOrReplay(this, m).finally(() => this.intake?.settle(m.intakeKeys ?? [])), m.messageId)
+    })
     this.chat.onButton((c) => runTraced(newTraceId(), () => onCallback(this, c).finally(() => this.intake?.settle(c.intakeKeys ?? []))))
     this.chat.onChatEvent((e) => runTraced(newTraceId(), () => onChatEvent(this, e)))
     this.chat.onStarted(() => {
@@ -438,6 +442,7 @@ export class Router {
     }
     for (const backend of this.allAgents()) await backend.start(socket, () => this.routerPids())
     await this.addons?.start()
+    replayAtStart(this)
     this.chat.start()
     // Folder topics an older build left closed are reopened once (group mode only; see reopenClosedTopics).
     void reopenClosedTopics(this)

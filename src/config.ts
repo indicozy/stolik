@@ -365,8 +365,8 @@ export const TgConfigSchema = z
     routerAutoStart: z.enum(['confirm', 'auto', 'off']).default('confirm'),
     // Which files a reply may send (src/router/state.ts fileAllowed, strictRootAllowed): "denylist" (default) or "strict".
     outboundFiles: z.enum(['denylist', 'strict']).default('denylist'),
-    // The message store (src/router/intake.ts): "off" (default) or "shadow".
-    inbox: z.enum(['off', 'shadow']).default('off'),
+    // The message store (src/router/intake.ts): "off" (default), "shadow" or "on".
+    inbox: z.enum(['off', 'shadow', 'on']).default('off'),
     // With no live session, a plain message that is not a reply starts one by itself (route.ts, inbound.ts topics). Default on.
     startWhenNoSession: z.boolean().default(true),
     // Minutes a session may sit idle before the router closes it (idle close, docs/design-v3.md §4.1). 0 turns it off.

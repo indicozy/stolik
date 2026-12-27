@@ -132,7 +132,7 @@ export async function spawnFor(
   const queued = router.spawns.get(real)
   if (queued) {
     queued.items.push({ m, content, prepared })
-    settle(router, m, 'queued', { session: project, reason: WAIT_STARTING, target: startingRef(queued) })
+    settle(router, m, 'queued', { session: project, reason: WAIT_STARTING, target: startingRef(queued), content })
     await sayStatus(router, `${project} is still starting; your message will be delivered when it connects.`, m.messageId, inboundTarget(router, m))
     return null
   }
@@ -164,7 +164,7 @@ export async function spawnFor(
   const spec: StartSpec = { project, dir: real, profile: startingProfile(router, profile), readOnly: start.readOnly === true || profile.readOnly, spawnToken: token }
   const q: SpawnQueue = { startedAt: router.clock.now(), project, real, agent: profile.engine, tmuxName: '', items: [{ m, content, prepared }], timer: null, token, panePid: null, spec, profile: profile.name }
   router.spawns.set(real, q)
-  settle(router, m, 'queued', { session: project, reason: WAIT_STARTING, target: startingRef(q) })
+  settle(router, m, 'queued', { session: project, reason: WAIT_STARTING, target: startingRef(q), content })
   dropTopicNext(router, (n) => n.real === real)
   options.onQueued?.(q)
   if (profile.backend) {

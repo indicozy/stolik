@@ -321,8 +321,8 @@ test('through the router: a tap is stored and settled, and stopping the router c
   assert.throws(() => s.get(1), /not open/)
 })
 
-test('config: inbox is "off" by default, "shadow" is accepted, and any other value is refused', () => {
+test('config: inbox is "off" by default, "shadow" and "on" are accepted, and any other value is refused', () => {
   assert.equal(parseTgConfig({}).inbox, 'off')
   assert.equal(parseTgConfig({ inbox: 'shadow' }).inbox, 'shadow')
-  assert.throws(() => parseTgConfig({ inbox: 'on' }))
+  assert.throws(() => parseTgConfig({ inbox: 'yes' }))
 })

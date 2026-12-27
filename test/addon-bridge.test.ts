@@ -265,7 +265,7 @@ test('spawn: the message is stored under a key of its own and settled; one that 
   const keys: string[] = []
   const settled: string[] = []
   let verdict: 'handle' | 'drop' = 'handle'
-  const intake: Intake = { intake: (i) => { keys.push(i.intakeKey); return verdict }, settle: (k) => { settled.push(...k) }, notePrepared: () => {}, noteStep: () => {}, noteFiles: () => {}, noteOutcome: () => {}, endOldRows: () => 0, close: () => {} }
+  const intake: Intake = { intake: (i) => { keys.push(i.intakeKey); return verdict }, settle: (k) => { settled.push(...k) }, notePrepared: () => {}, noteStep: () => {}, noteFiles: () => {}, replays: false, recover: () => [], noteAlbum: () => {}, noteWait: () => {}, noteAsked: () => {}, noteOutcome: () => {}, endOldRows: () => 0, close: () => {} }
   const b = bridgeFor({ intake })
   try {
     const other = `${HOME}/Documents/projects/other`
