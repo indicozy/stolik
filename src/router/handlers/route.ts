@@ -32,6 +32,7 @@ import {
 } from '../state.ts'
 import type { Router } from '../core.ts'
 import { onCrashResume } from './resume.ts'
+import { settle, settleNotDelivered } from '../outcome.ts'
 
 export const OC_UNAVAILABLE_TEXT = 'opencode is not available here.'
 export const OC_USAGE = 'Usage: oc <name>: <text>. <name> is a trusted folder.'
@@ -67,7 +68,7 @@ function pickerText(page: number, pages: number): string {
 // A plain General message (already prepared: media downloaded, transcript read). Forwarded messages get the buttons only.
 export async function routeByContent(router: Router, candidates: Session[], m: Inbound, content: string, pre?: Prepared): Promise<void> {
   const prepared = pre ?? (await prepare(router, m, content))
-  if (!prepared) return
+  if (!prepared) return settleNotDelivered(router, m)
   const live = deliverable(router)
   const alive = candidates.filter((s) => live.includes(s))
   if (m.forwarded) {
@@ -301,6 +302,9 @@ export async function forwardPlain(router: Router, s: Session, m: Inbound, prepa
 // session: New… and the modes only.
 export async function askWhich(router: Router, sessions: Session[], m: Inbound, prepared: Prepared): Promise<void> {
   const ordered = askOrder(sessions)
+  // The message waits for the owner's button tap: queued until a session is chosen (then delivered), else refused.
+  if (ordered.length > 0) settle(router, m, 'queued', { reason: 'waiting for a session choice' })
+  else settle(router, m, 'refused', { reason: 'no session' })
   const id = newRouteId()
   const text = ordered.length > 0 ? ASK_TEXT : NO_SESSION_TEXT
   const rows = ordered.length > 0 ? routeRows(id, ordered) : idleRows(id)

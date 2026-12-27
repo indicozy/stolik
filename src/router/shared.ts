@@ -104,6 +104,8 @@ export type PendingOc = { items: OcSessionInfo[]; createdAt: number; to?: SendTa
 
 export type SpawnQueue = {
   project: string
+  // When the start was queued (router clock, ms): the start's line says how long it took.
+  startedAt: number
   // The kind of agent the queued session runs (see AgentKind in ports.ts).
   agent: AgentKind
   // The folder the session starts in (a realpath): the key of the queue in Router.spawns.

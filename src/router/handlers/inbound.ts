@@ -10,6 +10,7 @@ import { bindGroup } from './group.ts'
 import { inboundTarget, topicForThread, topicSessionFor } from '../topics.ts'
 import { closeSession } from '../close.ts'
 import { parseCommandWord } from '../../brain/commands.ts'
+import { openInbound, settle, settleAfter, settleDefault, settleNotDelivered, unsettled } from '../outcome.ts'
 import { mostRecentInProject, type Session } from '../../brain/sessions.ts'
 import { words } from '../../brain/words.ts'
 import { parseNewCommand } from '../../brain/topics.ts'
@@ -41,7 +42,8 @@ import type { Router } from '../core.ts'
 
 export async function onInbound(router: Router, m: Inbound): Promise<void> {
   // The Telegram adapter only hands over the owner's messages; the brain checks again (ports.ts).
-  if (!isOwnerUser(m.fromId, router.ownerId)) return
+  openInbound(m)
+  if (!isOwnerUser(m.fromId, router.ownerId)) return settle(router, m, 'dropped', { reason: 'not_owner' })
   // The message's trace id (the flow started for it) is kept against its Telegram id, for /trace and `stolik trace`.
   const trace = currentTrace()
   if (trace) router.traces?.recordTrace({ messageId: m.messageId, dir: 'in', trace, at: router.clock.now() })
@@ -50,8 +52,13 @@ export async function onInbound(router: Router, m: Inbound): Promise<void> {
   // Every message the owner sends gets one chat-log line, written when it is done: by then its target and files are known.
   router.chatTrace.set(m.messageId, {})
   try {
-    return await handleInbound(router, m)
+    await handleInbound(router, m)
+  } catch (e) {
+    settle(router, m, 'failed', { reason: 'error' })
+    throw e
   } finally {
+    // A flow that ended without an outcome is shown as dropped, so the gap is visible (undelivered script).
+    if (unsettled(m)) settle(router, m, 'dropped', { reason: 'unclassified' })
     logIncoming(router, m)
   }
 }
@@ -86,7 +93,7 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
       router.lockNotified = true
       await say(router, LOCK_TEXT, m.messageId)
     }
-    return
+    return settle(router, m, 'refused', { reason: 'locked' })
   }
   const rl = router.limiter.check(router.clock.now())
   if (rl !== 'ok') {
@@ -94,7 +101,7 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
     if (rl === 'drop-notify') {
       await say(router, `Rate limit: more than ${INBOUND_RATE_LIMIT} messages a minute. Dropping extras.`, m.messageId, inboundTarget(router, m))
     }
-    return
+    return settle(router, m, 'dropped', { reason: 'rate_limit' })
   }
   // Messages dropped while the limit held are said so, once, with the next message that gets through.
   const dropped = router.limiter.takeDropped()
@@ -111,20 +118,20 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
     text: m.text,
     forwarded: m.forwarded,
   })
-  if (decision.action === 'ignore') return
-  if (decision.action === 'bind') return bindGroup(router, m)
+  if (decision.action === 'ignore') return settle(router, m, 'dropped', { reason: 'ignored' })
+  if (decision.action === 'bind') return settleAfter(router, m, 'command', { reason: 'bind' }, bindGroup(router, m))
   if (decision.action === 'use-group') {
     const link = router.chat.homeLink?.()
     const at = link ? `: ${link}` : ''
-    return say(router, `Use the group${at}. Messages here are not routed.`, m.messageId, { dm: true })
+    return settleAfter(router, m, 'refused', { reason: 'use_group' }, say(router, `Use the group${at}. Messages here are not routed.`, m.messageId, { dm: true }))
   }
   // /trace as a reply works in any topic, so it comes before the topic rules.
-  if (m.kind === 'text' && isTraceCommand(m.text, m.forwarded)) return traceCommand(router, m)
+  if (m.kind === 'text' && isTraceCommand(m.text, m.forwarded)) return settleAfter(router, m, 'command', { reason: 'trace' }, traceCommand(router, m))
   // An edit of a delivered message goes to the session that got the original, as a correction. Otherwise the owner is
   // told once (no live session, or a media-only edit).
-  if (m.kind === 'edited') return handleEdit(router, m)
+  if (m.kind === 'edited') return settleAfter(router, m, 'refused', { reason: 'edit' }, handleEdit(router, m))
   if (m.kind === 'unsupported') {
-    return say(router, `Can't forward ${m.label ?? 'this kind of message'}. Send it as text or a file.`, m.messageId, inboundTarget(router, m))
+    return settleAfter(router, m, 'refused', { reason: 'unsupported_kind' }, say(router, `Can't forward ${m.label ?? 'this kind of message'}. Send it as text or a file.`, m.messageId, inboundTarget(router, m)))
   }
   // A message in a folder topic goes to a session of that folder as it is (no prefixes, no routing). Only the approval
   // verdict, `/new` and the answer to a pending question still apply in a topic.
@@ -137,8 +144,8 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
     if (v && pending) {
       if (!isOwnerUser(m.fromId, router.ownerId)) return
       const refusal = permissionRefusal(v.behavior, pending)
-      if (refusal) return say(router, refusal, m.messageId, inboundTarget(router, m))
-      return resolvePermission(router, v.requestId, v.behavior)
+      if (refusal) return settleAfter(router, m, 'refused', { reason: 'permission' }, say(router, refusal, m.messageId, inboundTarget(router, m)))
+      return settleAfter(router, m, 'command', { reason: 'permission' }, resolvePermission(router, v.requestId, v.behavior))
     }
   }
   // Own messages only. A voice message is transcribed here (not after routing) so its transcript can be checked
@@ -147,22 +154,23 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
   if (!m.forwarded) {
     if (m.kind === 'voice' && m.text === '') {
       const p = await prepare(router, m, '')
-      if (!p) return
+      if (!p) return settleNotDelivered(router, m)
       prepared = p
     }
     // General prefixes (design §4.3). In a folder topic only `/new` is parsed (ticket 22).
     if (!inTopic) {
       const found = generalPrefix(router, m, prepared)
-      if (found !== null) return runPrefix(router, found.prefix, m, found.prepared)
+      if (found !== null) return settleAfter(router, m, 'addon', { reason: 'prefix' }, runPrefix(router, found.prefix, m, found.prepared))
     } else if (m.kind === 'text') {
       const start = parseNewCommand(m.text)
-      if (start !== null) return startInTopic(router, m, topicThread, start.body)
+      const topicCommand = { reason: 'topic_command' }
+      if (start !== null) return settleAfter(router, m, 'command', topicCommand, startInTopic(router, m, topicThread, start.body))
       const silentCmd = parseSilentCommand(m.text)
-      if (silentCmd !== null) return silentInTopic(router, m, topicThread, silentCmd)
+      if (silentCmd !== null) return settleAfter(router, m, 'command', topicCommand, silentInTopic(router, m, topicThread, silentCmd))
       const closeArg = parseCloseArg(m.text)
-      if (closeArg !== null) return closeInTopic(router, m, topicThread, closeArg)
-      if (isResumeCommand(m.text)) return resumeInTopic(router, m, topicThread)
-      if (isOcCommand(m.text)) return ocInTopic(router, m, topicThread)
+      if (closeArg !== null) return settleAfter(router, m, 'command', topicCommand, closeInTopic(router, m, topicThread, closeArg))
+      if (isResumeCommand(m.text)) return settleAfter(router, m, 'command', topicCommand, resumeInTopic(router, m, topicThread))
+      if (isOcCommand(m.text)) return settleAfter(router, m, 'command', topicCommand, ocInTopic(router, m, topicThread))
     }
     if (m.kind === 'text' && m.text.trim() !== '' && !isCommandText(m.text)) {
       // Group mode: a plain General message is not an answer to a pending ask; only a reply to the ask or a message in
@@ -172,15 +180,18 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
         ? { inTopic: (a: PendingAsk) => topic !== undefined && topic.cwd !== null && topic.cwd === a.session.cwd }
         : null
       const ask = findTextTarget([...router.asks.values()], m.replyToId, group)
-      if (ask) return answerAskText(router, ask, m.text.trim())
+      if (ask) return settleAfter(router, m, 'command', { reason: 'ask' }, answerAskText(router, ask, m.text.trim()))
     }
   }
-  if (inTopic) return routeToTopic(router, m, topicThread, prepared)
+  if (inTopic) return settleAfter(router, m, 'refused', { reason: 'topic' }, routeToTopic(router, m, topicThread, prepared))
   // Addon prefixes and commands in General are asked before the message is routed (plan 2.9). Replies to a session
   // message are never captured by an addon.
   if (m.kind === 'text' && !m.forwarded && m.replyToId === null && router.addons) {
     const reply = await router.addons.general(m.text, m.messageId)
-    if (reply !== null) return reply === '' ? undefined : say(router, reply, m.messageId)
+    if (reply !== null) {
+      settle(router, m, 'addon', { reason: 'general' })
+      return reply === '' ? undefined : say(router, reply, m.messageId)
+    }
   }
   const now = router.clock.now()
   // A reply or a name goes only to a session that can receive it: with a channel, and not closing.
@@ -189,7 +200,7 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
     m.replyToId !== null ? resolveMsgRef(router.msgMap.get(m.replyToId), sendable) : null
   // A swipe-reply to an addon's own message (modes threads) goes to that addon, not to a session (plan 2.11).
   if (replyTo === null && m.kind === 'text' && !m.forwarded && m.replyToId !== null && router.addons?.reply) {
-    if (await router.addons.reply(m.text, m.replyToId, m.messageId)) return
+    if (await router.addons.reply(m.text, m.replyToId, m.messageId)) return settle(router, m, 'addon', { reason: 'reply' })
   }
   const route = routeInbound(m.text, now, {
     live: sendable,
@@ -200,16 +211,16 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
   })
   switch (route.type) {
     case 'error':
-      return say(router, route.text, m.messageId)
+      return settleAfter(router, m, 'refused', { reason: 'error' }, say(router, route.text, m.messageId))
     case 'command':
-      return runCommand(router, route.cmd, m, now, route.arg)
+      return settleAfter(router, m, 'command', { reason: route.cmd }, runCommand(router, route.cmd, m, now, route.arg))
     case 'session':
       return deliver(router, route.session, m, route.content, prepared)
     case 'spawn':
       await spawnFor(router, route.project, route.dir, m, route.content, prepared)
-      return
+      return settleDefault(router, m, 'refused', { reason: 'start' })
     case 'general':
-      return routeByContent(router, route.candidates, m, route.content, prepared)
+      return settleAfter(router, m, 'refused', { reason: 'general' }, routeByContent(router, route.candidates, m, route.content, prepared))
   }
 }
 

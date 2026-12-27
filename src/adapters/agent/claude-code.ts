@@ -92,7 +92,7 @@ export class ClaudeCodeBackend implements AgentBackend {
       (line, msg) => handler.message(this.wrap(line), msg),
       (line) => handler.close(this.wrap(line)),
       undefined,
-      { knownPids },
+      { knownPids, onGateDrop: (d) => handler.drop?.(d) },
     )
   }
 

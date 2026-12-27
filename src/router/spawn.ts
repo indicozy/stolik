@@ -14,10 +14,11 @@ import { unavailableLine } from '../brain/capabilities.ts'
 import { isResumeId, PI_STATE_ID_RE, type ResumeItem } from '../brain/resume.ts'
 import { deliver, send } from './deliver.ts'
 import { errMsg } from './log.ts'
-import { warnOrLog } from '../brain/observe.ts'
+import { runTraced, warnOrLog } from '../brain/observe.ts'
 import { say, sayStatus } from './send.ts'
 import { inboundTarget } from './topics.ts'
 import { dropTopicNext, SPAWN_TIMEOUT_MS, type Prepared, type SpawnQueue } from './shared.ts'
+import { flowOf, logStart, settle } from './outcome.ts'
 import { hasDeliverableBody, type Session } from './state.ts'
 import type { Router } from './core.ts'
 import type { AcquireResult } from './backends.ts'
@@ -123,24 +124,29 @@ export async function spawnFor(
   const queued = router.spawns.get(real)
   if (queued) {
     queued.items.push({ m, content, prepared })
+    settle(router, m, 'queued', { session: project, reason: 'session starting' })
     await sayStatus(router, `${project} is still starting; your message will be delivered when it connects.`, m.messageId, inboundTarget(router, m))
     return null
   }
   if (!router.agent.isTrusted(real)) {
+    settle(router, m, 'refused', { reason: 'not trusted' })
     await say(router, `${project} hasn't been trusted yet — open it once at the desk to trust it`, m.messageId, inboundTarget(router, m))
     return null
   }
   if (runningSpawns(router) >= router.maxSpawnedSessions) {
+    settle(router, m, 'refused', { reason: 'session cap' })
     await say(router, `Not starting ${project}: ${router.maxSpawnedSessions} router-started sessions are already running.`, m.messageId, inboundTarget(router, m))
     return null
   }
   const profileName = start.profile ?? autoStartProfile(router)
   const profile = router.profiles.profiles.get(profileName)
   if (!profile) {
+    settle(router, m, 'refused', { reason: 'no profile' })
     await say(router, `No profile named ${profileName}.`, m.messageId, inboundTarget(router, m))
     return null
   }
   if (!router.hasAgent(profile.engine)) {
+    settle(router, m, 'refused', { reason: 'engine' })
     await say(router, `The ${profile.engine} engine is not available yet.`, m.messageId, inboundTarget(router, m))
     return null
   }
@@ -148,8 +154,9 @@ export async function spawnFor(
   // instead of starting a second session, and the entry counts toward the cap while the start is pending.
   const token = newSpawnToken()
   const spec: StartSpec = { project, dir: real, profile: startingProfile(router, profile), readOnly: start.readOnly === true || profile.readOnly, spawnToken: token }
-  const q: SpawnQueue = { project, real, agent: profile.engine, tmuxName: '', items: [{ m, content, prepared }], timer: null, token, panePid: null, spec, profile: profile.name }
+  const q: SpawnQueue = { startedAt: router.clock.now(), project, real, agent: profile.engine, tmuxName: '', items: [{ m, content, prepared }], timer: null, token, panePid: null, spec, profile: profile.name }
   router.spawns.set(real, q)
+  settle(router, m, 'queued', { session: project, reason: 'session starting' })
   dropTopicNext(router, (n) => n.real === real)
   options.onQueued?.(q)
   if (profile.backend) {
@@ -189,6 +196,8 @@ async function admitBackend(router: Router, backend: string, q: SpawnQueue, repl
   }
   if (result.ok) return true
   if (router.spawns.get(q.real) === q) router.spawns.delete(q.real)
+  logStart(router, q.project, q.startedAt, result.reason)
+  for (const it of q.items) settle(router, it.m, 'failed', { session: q.project, reason: 'start refused' })
   const extra = Math.max(0, q.items.length - 1)
   const lost = extra === 0 ? '' : extra === 1 ? ' A queued message wasn\'t delivered.' : ` ${extra} queued messages weren't delivered.`
   const def = router.profiles.defaultName
@@ -236,6 +245,8 @@ async function failSpawn(
 ): Promise<void> {
   if (router.spawns.get(real) !== q) return
   router.spawns.delete(real)
+  logStart(router, label, q.startedAt, reason)
+  for (const it of q.items) settle(router, it.m, 'failed', { session: q.project, reason: 'start failed' })
   releaseQueueBackend(router, q)
   if (q.timer !== null) router.clock.clearTimer(q.timer)
   if (q.resumeOf !== undefined) router.resumingIds.delete(q.resumeOf)
@@ -279,10 +290,17 @@ export async function flushSpawn(router: Router, s: Session, q: SpawnQueue): Pro
   s.profile = q.profile
   s.backendKey = q.token
   if (q.tmuxName) router.tmuxBySession.set(s.key, q.tmuxName)
+  logStart(router, q.project, q.startedAt, null, s.name)
   for (const it of q.items) {
-    if (it.m.kind === 'text' && !hasDeliverableBody(it)) continue
-    if (it.prepared) await send(router, s, it.m, it.prepared)
-    else await deliver(router, s, it.m, it.content)
+    // A queued message is delivered under its own flow (trace and message id), not the register's.
+    const flow = flowOf(it.m)
+    if (it.m.kind === 'text' && !hasDeliverableBody(it)) {
+      settle(router, it.m, 'dropped', { session: s.name, reason: 'empty' })
+      continue
+    }
+    const work = () => (it.prepared ? send(router, s, it.m, it.prepared) : deliver(router, s, it.m, it.content))
+    if (flow) await runTraced(flow.trace, work, flow.messageId)
+    else await work()
   }
 }
 
@@ -332,7 +350,7 @@ export async function resumeEnded(router: Router, it: ResumeItem, to: SendTarget
   router.resumingIds.add(it.id)
   const token = newSpawnToken()
   const spec: StartSpec = { project: folder, dir: real, profile, readOnly: profile.readOnly || (engine === 'pi' ? it.readOnly !== false : false), resumeId: it.id, spawnToken: token }
-  const q: SpawnQueue = { project: folder, real, agent: engine, tmuxName: '', items: [], timer: null, resumeOf: it.id, token, panePid: null, spec, profile: profile.name }
+  const q: SpawnQueue = { startedAt: router.clock.now(), project: folder, real, agent: engine, tmuxName: '', items: [], timer: null, resumeOf: it.id, token, panePid: null, spec, profile: profile.name }
   router.spawns.set(real, q)
   dropTopicNext(router, (n) => n.real === real)
   if (profile.backend) {

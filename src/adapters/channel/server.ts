@@ -4,7 +4,8 @@ import { dirname } from 'node:path'
 import { SOCKET_PATH } from '../../config.ts'
 import { LineConn } from './ipc.ts'
 import { AlreadyRunningError, socketAnswers } from '../instance-lock.ts'
-import { claimHolds, gateMessage, peerLookupSupported, peerPidOf, sessionOf, type GateChecks } from './peer.ts'
+import { claimHolds, gateMessage, peerLookupSupported, peerPidOf, sessionOf, walkProcs, type GateChecks } from './peer.ts'
+import type { GateDrop } from '../../ports.ts'
 
 const trackedSockets = new WeakMap<Server, Set<Socket>>()
 // A connection that sends nothing for this long is closed. One-shot clients (hooks, tg-notify, ctl) send at once.
@@ -32,11 +33,22 @@ export function closeSocketServer(server: Server): Promise<void> {
 // The caller checks guard against a session's own mistakes; a process that detaches from its session is not recognised.
 //
 // Messages of one connection are dispatched in order, after the peer is known. The close callback waits for them.
+// What a dropped message is logged as: its type, the hook event name for a hook, and the names (not the arguments) of the
+// caller's process chain (none when the caller is unknown).
+export function gateDropOf(msg: any, reason: string, peer: number | null): GateDrop {
+  return {
+    reason,
+    type: String(msg?.t),
+    ...(msg?.t === 'hook' ? { hook: String(msg.event) } : {}),
+    chain: peer === null ? [] : walkProcs(peer).chain.map((l) => l.comm),
+  }
+}
+
 export function startSocketServer(
   onMessage: (conn: LineConn, msg: any) => void,
   onClose: (conn: LineConn) => void,
   socketPath: string = SOCKET_PATH,
-  opts: { onDrop?: (reason: string) => void; knownPids?: () => Iterable<number> } = {},
+  opts: { onDrop?: (reason: string) => void; knownPids?: () => Iterable<number>; onGateDrop?: (d: GateDrop) => void } = {},
 ): Promise<Server> {
   const dir = dirname(socketPath)
   const st = statSync(dir)
@@ -70,9 +82,11 @@ export function startSocketServer(
         clearTimeout(idle)
         chain = chain
           .then(async () => {
-            const gate = gateMessage(msg, await peer, checks)
+            const pid = await peer
+            const gate = gateMessage(msg, pid, checks)
             if (!gate.ok) {
               drop(gate.reason)
+              opts.onGateDrop?.(gateDropOf(msg, gate.reason, pid))
               if (gate.reply) conn.send(gate.reply)
               return
             }
