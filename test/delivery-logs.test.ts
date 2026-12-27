@@ -172,6 +172,17 @@ test('a start that succeeds later: queued once, then one final outcome, delivere
   assert.equal(all[1].trace, all[0].trace, 'the queued message is delivered under its own trace')
 })
 
+test('a message that only asks for a session ends as a command, not as a lost message', async () => {
+  const h = await withoutSession()
+  await start(h, textFrom('', { messageId: tgMsg(9065) }))
+  await flush()
+  h.agent.receive(new FakeConn(), { t: 'register', claudePid: 5152, cwd: PROJ, spawnToken: h.agent.spawnTokens.at(-1) })
+  await flush()
+  h.clock.advance(10_000)
+  await flush()
+  assert.deepEqual(outcomesOf(tgMsg(9065)).map((o) => o.outcome), ['queued', 'command'])
+})
+
 test('an addon message has one final outcome, addon', async () => {
   const h = harness({
     addons: {

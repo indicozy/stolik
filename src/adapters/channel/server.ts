@@ -19,6 +19,17 @@ export function closeSocketServer(server: Server): Promise<void> {
   return new Promise((resolve) => server.close(() => resolve()))
 }
 
+// What a dropped message is logged as: its type, the hook event name for a hook, and the names (not the arguments) of the
+// caller's process chain (none when the caller is unknown).
+export function gateDropOf(msg: any, reason: string, peer: number | null): GateDrop {
+  return {
+    reason,
+    type: String(msg?.t),
+    ...(msg?.t === 'hook' ? { hook: String(msg.event) } : {}),
+    chain: peer === null ? [] : walkProcs(peer).chain.map((l) => l.comm),
+  }
+}
+
 // Unix socket for local clients (channel servers, hooks, tg-notify, stolik-ctl). NDJSON per connection.
 // Refuses to start if the socket's directory is not owned by the current user, or if another router answers on the
 // socket (AlreadyRunningError; the socket file is left alone). A socket file with no listener is stale and replaced.
@@ -33,17 +44,6 @@ export function closeSocketServer(server: Server): Promise<void> {
 // The caller checks guard against a session's own mistakes; a process that detaches from its session is not recognised.
 //
 // Messages of one connection are dispatched in order, after the peer is known. The close callback waits for them.
-// What a dropped message is logged as: its type, the hook event name for a hook, and the names (not the arguments) of the
-// caller's process chain (none when the caller is unknown).
-export function gateDropOf(msg: any, reason: string, peer: number | null): GateDrop {
-  return {
-    reason,
-    type: String(msg?.t),
-    ...(msg?.t === 'hook' ? { hook: String(msg.event) } : {}),
-    chain: peer === null ? [] : walkProcs(peer).chain.map((l) => l.comm),
-  }
-}
-
 export function startSocketServer(
   onMessage: (conn: LineConn, msg: any) => void,
   onClose: (conn: LineConn) => void,
@@ -86,8 +86,8 @@ export function startSocketServer(
             const gate = gateMessage(msg, pid, checks)
             if (!gate.ok) {
               drop(gate.reason)
-              opts.onGateDrop?.(gateDropOf(msg, gate.reason, pid))
               if (gate.reply) conn.send(gate.reply)
+              opts.onGateDrop?.(gateDropOf(msg, gate.reason, pid))
               return
             }
             onMessage(conn, msg)

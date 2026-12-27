@@ -133,7 +133,6 @@ async function download(router: Router, m: Inbound, dest: string): Promise<void>
   }
 }
 
-// An album (several files sent as one message): every file is downloaded; the body names them all.
 // A download that failed: a warning line, and the message ends as failed when it is not delivered.
 async function failedDownload(router: Router, m: Inbound, e: unknown): Promise<void> {
   emit('warn', 'download', `download failed: ${errMsg(e)}`)
@@ -141,6 +140,7 @@ async function failedDownload(router: Router, m: Inbound, e: unknown): Promise<v
   await say(router, `download failed: ${errMsg(e)}`, m.messageId, inboundTarget(router, m))
 }
 
+// An album (several files sent as one message): every file is downloaded; the body names them all.
 async function albumBody(router: Router, m: Inbound, routed: string, meta: Record<string, string>): Promise<string | null> {
   const paths: string[] = []
   for (const item of m.album ?? []) {

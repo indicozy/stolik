@@ -295,7 +295,8 @@ export async function flushSpawn(router: Router, s: Session, q: SpawnQueue): Pro
     // A queued message is delivered under its own flow (trace and message id), not the register's.
     const flow = flowOf(it.m)
     if (it.m.kind === 'text' && !hasDeliverableBody(it)) {
-      settle(router, it.m, 'dropped', { session: s.name, reason: 'empty' })
+      // It only asked for a session: the start was all of it.
+      settle(router, it.m, 'command', { session: s.name, reason: 'session started' })
       continue
     }
     const work = () => (it.prepared ? send(router, s, it.m, it.prepared) : deliver(router, s, it.m, it.content))

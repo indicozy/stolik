@@ -14,6 +14,7 @@ import { ACCESS_FIELDS, POINTS, parseManifest, type Manifest } from '../src/addo
 import { GATE_TIMEOUT_MS, gate } from '../src/addons-host/points.ts'
 import { AddonBridge } from '../src/router/addon-bridge.ts'
 import { send } from '../src/router/deliver.ts'
+import { readEntries, routerLogPath } from '../src/router/log.ts'
 import { HOLD_CAP, Holds, type Hold } from '../src/router/gate.ts'
 import type { AddonInfo, AddonsPort } from '../src/ports.ts'
 import { FakeConn, HOME, OWNER, flush, harness, textFrom } from './helpers/fakes.ts'
@@ -121,6 +122,16 @@ test('a drop forgets the held message: a later release finds nothing, and nothin
   assert.equal(h.router.holds.size, 0)
   assert.equal(((await bridge.request('cost-guard', 'release', { messageId: 'tg:50' })) as { ok: boolean }).ok, false)
   assert.equal(h.agent.sent.length, 0)
+})
+
+test('the log of a held message: queued, then its end, for a drop and for a release', async () => {
+  for (const [op, n, end] of [['drop', 7050, 'addon'], ['release', 7051, 'delivered']] as const) {
+    const { h } = await setup('hold')
+    await h.chat.inbound(textFrom('hello', { messageId: tgMsg(n) }))
+    assert.deepEqual(await bridgeFor(h).request('cost-guard', op, { messageId: `tg:${n}` }), { ok: true })
+    const outcomes = readEntries([routerLogPath()]).filter((e) => e.msg === 'inbound_outcome' && e.fields.message_id === `tg:${n}`)
+    assert.deepEqual(outcomes.map((e) => e.fields.outcome), ['queued', end])
+  }
 })
 
 test('a throwing gate lets the message through (fail open), and the reason is logged', async () => {
