@@ -90,6 +90,8 @@ export type DoctorDeps = {
   piResolves?: () => boolean
   // Whether a backend's health URL answers (GET, 2 s). Full scope only: it talks to the network. Absent: not checked.
   backendHealth?: (url: string) => Promise<boolean>
+  // The running router's build id (its short commit, from its status) and the source checkout's commit. Full scope only.
+  buildMatch?: () => Promise<{ running: string | null; source: string | null }>
 }
 
 const MIN_NODE = [22, 13] as const
@@ -324,6 +326,17 @@ export function checkInstanceLock(d: Pick<DoctorDeps, 'routerLockHeld'>): Check[
 
 // The database's schema version against this build. An older file is migrated by the router at its next start (warn);
 // a newer one was written by a newer build and is refused (fail).
+// One line: whether the running build is the source commit. A different build runs until `stolik update` replaces it.
+export async function checkBuild(d: Pick<DoctorDeps, 'buildMatch'>): Promise<Check[]> {
+  if (!d.buildMatch) return []
+  const { running, source } = await d.buildMatch()
+  const base = { id: 'build', title: 'running build' }
+  if (running === null) return [{ ...base, status: 'warn', detail: 'the router is not running or does not answer: its build is not known' }]
+  if (source === null) return [{ ...base, status: 'warn', detail: `running ${running}; the source commit is not known (no git checkout)` }]
+  if (running === source) return [{ ...base, status: 'ok', detail: `running build ${running} is the source commit` }]
+  return [{ ...base, status: 'warn', detail: `running build ${running}, source commit ${source}: they differ, run stolik update` }]
+}
+
 export function checkSchema(d: Pick<DoctorDeps, 'schema'>): Check[] {
   if (!d.schema) return []
   const { found, needed } = d.schema()
@@ -453,6 +466,7 @@ export async function runChecks(d: DoctorDeps, scope: DoctorScope): Promise<Chec
   out.push(...checkDisk(d))
   out.push(checkDatabase(d))
   out.push(...checkSchema(d))
+  if (scope === 'full') out.push(...(await checkBuild(d)))
   out.push(...checkInstanceLock(d))
   out.push(...checkRouterCgroup(d))
   out.push(...(await checkSystemd(d)))
@@ -626,6 +640,13 @@ export function buildDoctorDeps(facts?: StoreFacts): DoctorDeps {
       }
     },
     backendHealth: probeHealth,
+    buildMatch: async () => {
+      const { oneShot } = await import('../adapters/channel/ipc.ts')
+      const reply = await oneShot({ t: 'ctl', cmd: 'status' }, 1500)
+      const running = reply && reply.t === 'ctl_result' && typeof reply.build === 'string' ? reply.build.split(' ')[0] : null
+      const git = spawnSync('git', ['-C', REPO_DIR, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' })
+      return { running, source: git.status === 0 ? git.stdout.trim() : null }
+    },
   }
 }
 
