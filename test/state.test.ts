@@ -7,7 +7,7 @@ import {
   isOwnerUser, verdictLabel, hasDeliverableBody, SPAWN_FLUSH_DELAY_MS,
   evaluateAway, permissionVerdict, parseCallbackData, chunkText, formatForSession, formatList,
   formatIdle, expandedPermissionText, permissionPromptText, PERMISSION_DESC_LIMIT, PERMISSION_INPUT_LIMIT,
-  PERMISSION_INPUT_MORE, redact, fileAllowed, isInsideDir, RateLimiter, sanitizeFileName,
+  PERMISSION_INPUT_MORE, redact, fileAllowed, strictRootAllowed, isInsideDir, RateLimiter, sanitizeFileName,
   isImagePath, hasTrustAccepted, isDevChannelsDialog, MINUTE, STOP_MIN_TURN_MS, PROACTIVE_GAP_MS, TG_TEXT_LIMIT, AWAY_IDLE_MS,
   TG_PERMISSION_EXPAND_LIMIT, PERMISSION_REDACTED_NOTE, PERMISSION_REDACTED_REFUSAL,
   permissionRedacted, permissionRefusal, permissionButtons, firstViewComplete, expandedViewComplete,
@@ -1119,4 +1119,103 @@ test('newSession: project is the folder basename, the name is kept as given, not
 test('ROUTE_PENDING_TTL_MS: 30 minutes, the same window as an approval prompt', () => {
   assert.equal(ROUTE_PENDING_TTL_MS, 30 * MINUTE)
   assert.equal(ROUTE_PENDING_TTL_MS, PERMISSION_TTL_MS)
+})
+
+test('fileAllowed refuses everything inside the router state folder, except the attachments folder', () => {
+  const STATE = `${HOME}/.local/state/stolik`
+  const where = { stateDir: STATE, inboxDir: `${HOME}/.cache/stolik/inbox` }
+  assert.equal(fileAllowed(`${STATE}/digest/state.json`, HOME, [], where).ok, false)
+  assert.equal(fileAllowed(`${STATE}/shot.png`, HOME, [], where).ok, false)
+  assert.equal(fileAllowed(`${STATE}-old/shot.png`, HOME, [], where).ok, true, 'a folder that only starts with the same name')
+  assert.equal(fileAllowed(`${HOME}/.cache/stolik/inbox/12_photo.jpg`, HOME, [], where).ok, true, 'a received attachment')
+  assert.equal(fileAllowed(`${HOME}/proj/shot.png`, HOME, [], where).ok, true, 'an image in a project')
+  assert.equal(fileAllowed('/tmp/shot.png', HOME, [], where).ok, true, 'a file in the temp folder')
+  const inside = { stateDir: STATE, inboxDir: `${STATE}/inbox` }
+  assert.equal(fileAllowed(`${STATE}/inbox/12_photo.jpg`, HOME, [], inside).ok, true, 'an inbox inside the state folder')
+  assert.equal(fileAllowed(`${STATE}/digest/state.json`, HOME, [], inside).ok, false, 'the rest of the state folder stays refused')
+  assert.equal(fileAllowed(`${HOME}/proj/x.png`, HOME, [], { written: `${STATE}/x.png`, stateDir: STATE, inboxDir: where.inboxDir }).ok, false)
+  assert.equal(fileAllowed(`${STATE}/x.png`, HOME, [], { written: `${HOME}/proj/x.png`, stateDir: STATE, inboxDir: where.inboxDir }).ok, false, 'a link from a project into the state folder')
+})
+
+test('fileAllowed refuses service.json, opencode server files and copies, any .env name, and gh hosts.yml anywhere', () => {
+  const ok = (p: string) => fileAllowed(p, HOME).ok
+  assert.equal(ok(`${HOME}/.config/opencode/service.json`), false)
+  assert.equal(ok(`${HOME}/proj/service.json`), true, 'a service.json elsewhere is not the opencode one')
+  assert.equal(ok(`${HOME}/.config/opencode/opencode-servers.json`), false)
+  assert.equal(ok(`${HOME}/proj/opencode-servers.json`), false, 'a copy elsewhere')
+  assert.equal(ok(`${HOME}/proj/opencode-servers.json.bak`), false, 'a backup copy')
+  assert.equal(ok(`${HOME}/proj/opencode-servers-old.json`), false, 'a renamed copy')
+  assert.equal(ok(`${HOME}/proj/app.env`), false)
+  assert.equal(ok(`${HOME}/proj/.env`), false)
+  assert.equal(ok(`${HOME}/proj/.env.production`), false)
+  assert.equal(ok(`${HOME}/proj/web.env.local`), false)
+  assert.equal(ok(`${HOME}/proj/environment.txt`), true)
+  assert.equal(ok(`${HOME}/other/gh/hosts.yml`), false)
+  assert.equal(ok('/srv/gh/hosts.yml'), false)
+  assert.equal(ok(`${HOME}/proj/hosts.yml`), true)
+  assert.equal(ok(`${HOME}/proj/gh-hosts.yml`), true)
+})
+
+test('fileAllowed compares the refuse rules without case', () => {
+  const ok = (p: string, secrets: string[] = []) => fileAllowed(p, HOME, secrets).ok
+  assert.equal(ok(`${HOME}/.SSH/id.txt`), false, '.ssh in capitals')
+  assert.equal(ok(`${HOME}/.Ssh/x.txt`), false)
+  assert.equal(ok(`${HOME}/.Config/Gcloud/x.json`), false)
+  assert.equal(ok(`${HOME}/.Config/Gh/Hosts.YML`), false, 'gh hosts.yml in another case')
+  assert.equal(ok(`${HOME}/.Config/OpenCode/Service.JSON`), false, 'service.json in another case')
+  assert.equal(ok(`${HOME}/.CLAUDE.JSON`), false)
+  assert.equal(ok(`${HOME}/proj/Keys.txt`, [`${HOME}/proj/keys.txt`]), false, 'a secrets file in another case')
+  assert.equal(ok(`${HOME}/proj/x.txt`, [`${HOME}/proj/keys.txt`]), true)
+  assert.equal(ok('/srv/GH/Hosts.yml'), false)
+  assert.equal(ok(`${HOME}/proj/notes.txt`), true)
+  const STATE = `${HOME}/.local/state/stolik`
+  const where = { stateDir: STATE, inboxDir: `${HOME}/.cache/stolik/inbox` }
+  assert.equal(fileAllowed(`${HOME}/.Local/State/Stolik/shot.png`, HOME, [], where).ok, false, 'the state folder in another case')
+  assert.equal(fileAllowed(`${HOME}/.LOCAL/STATE/STOLIK/digest/state.json`, HOME, [], where).ok, false)
+  assert.equal(fileAllowed(`${HOME}/.Local/State/Stolik-old/shot.png`, HOME, [], where).ok, true)
+})
+
+test('fileAllowed: the attachments exception is case-sensitive', () => {
+  const STATE = `${HOME}/.local/state/stolik`
+  const where = { stateDir: STATE, inboxDir: `${STATE}/inbox` }
+  assert.equal(fileAllowed(`${STATE}/inbox/12_photo.jpg`, HOME, [], where).ok, true)
+  assert.equal(fileAllowed(`${STATE}/INBOX/12_photo.jpg`, HOME, [], where).ok, false, 'an inbox in another case is not the attachments folder')
+})
+
+test('strictRootAllowed: a file must be inside the session folder, the attachments folder or the temp folder', () => {
+  const roots = { session: `${HOME}/proj`, inbox: `${HOME}/.cache/stolik/inbox`, temp: '/tmp' }
+  assert.equal(strictRootAllowed(`${HOME}/proj/a/b.png`, roots).ok, true)
+  assert.equal(strictRootAllowed(`${HOME}/proj-old/x.png`, roots).ok, false, 'a folder that only starts with the same name')
+  assert.equal(strictRootAllowed(`${HOME}/.cache/stolik/inbox/1.jpg`, roots).ok, true, 'a received attachment')
+  assert.equal(strictRootAllowed('/tmp/x.png', roots).ok, true, 'the temp folder')
+  assert.equal(strictRootAllowed(`${HOME}/PROJ/x.png`, roots).ok, false, 'an allow rule is case-sensitive')
+  const outside = strictRootAllowed('/srv/x.txt', roots)
+  assert.equal(outside.ok, false)
+  assert.match(outside.ok ? '' : outside.reason, /outboundFiles/, 'the refusal names the setting')
+  const noSession = { session: null, inbox: roots.inbox, temp: '/tmp' }
+  assert.equal(strictRootAllowed(`${HOME}/proj/x.png`, noSession).ok, false, 'no session folder known: the session folder is not allowed')
+  assert.equal(strictRootAllowed(`${HOME}/.cache/stolik/inbox/1.jpg`, noSession).ok, true)
+  assert.equal(strictRootAllowed('/tmp/x.png', noSession).ok, true)
+  const none = strictRootAllowed('/srv/x.txt', noSession)
+  assert.equal(none.ok, false)
+  assert.match(none.ok ? '' : none.reason, /no session folder/)
+})
+
+test('fileAllowed checks the path as written too: a link into a home deny folder is refused', () => {
+  const link = (real: string, written: string) => fileAllowed(real, HOME, [], { written }).ok
+  assert.equal(link('/srv/keys/id.txt', `${HOME}/.ssh/id.txt`), false, 'the written path is in ~/.ssh')
+  assert.equal(link('/srv/keys/x.txt', `${HOME}/.aws/x.txt`), false, 'the written path is in ~/.aws')
+  assert.equal(link(`${HOME}/.ssh/id.txt`, `${HOME}/proj/id.txt`), false, 'the real path is in ~/.ssh')
+  assert.equal(link('/srv/x.txt', `${HOME}/proj/../.ssh/x.txt`), false, 'a dot-dot in the written path is resolved')
+  assert.equal(link('/srv/claude.json', `${HOME}/.claude.json`), false, 'an exact credential file, as written')
+  assert.equal(link('/srv/hosts.yml', `${HOME}/.config/gh/hosts.yml`), false)
+  assert.equal(link('/srv/x.txt', `${HOME}/proj/x.txt`), true, 'a link from a project to a plain file is allowed')
+})
+
+test('fileAllowed: a letter that folds to an ASCII one is compared as that letter', () => {
+  // U+017F (long s) and U+212A (Kelvin sign).
+  for (const f of ['/home/u/.\u017fsh/config', '/home/u/.\u212aube/config', '/srv/server.\u212aey', '/srv/gh/ho\u017fts.yml']) {
+    assert.equal(fileAllowed(f, '/home/u').ok, false, f)
+  }
+  assert.equal(fileAllowed('/srv/\u017fketch.png', '/home/u').ok, true)
 })

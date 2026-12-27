@@ -467,6 +467,8 @@ export class FakePlatform implements PlatformPort {
   readonly dirs = new Set<string>()
   readonly files = new Map<string, { isFile: boolean; size: number }>()
   readonly dead = new Set<number>()
+  // Symlinks: a path under `from` resolves under `to` (realpath follows them).
+  readonly links = new Map<string, string>()
 
   async idleMs(): Promise<number | null> {
     return 0
@@ -581,7 +583,11 @@ export class FakePlatform implements PlatformPort {
   }
 
   realpath(path: string): string | null {
-    return this.dirs.has(path) || this.files.has(path) ? path : null
+    let real = path
+    for (const [from, to] of this.links) {
+      if (real === from || real.startsWith(from + '/')) real = to + real.slice(from.length)
+    }
+    return this.dirs.has(real) || this.files.has(real) ? real : null
   }
 
   isDirectory(path: string): boolean {
@@ -817,6 +823,8 @@ export function harness(opts: {
   // The backend registry (RouterDeps.backends). Absent: a profile with a backend is refused as not available here.
   backends?: Backends
   idleCloseMinutes?: number; maxSpawnedSessions?: number; home?: string
+  // The router's state and attachments folders (RouterDeps.stateDir, inboxDir) and the outbound file mode (outboundFiles).
+  stateDir?: string; inboxDir?: string; outboundFiles?: 'denylist' | 'strict'
   // A second agent backend, registered as the 'opencode' kind (the Claude backend is always FakeAgent `agent`).
   opencodeAgent?: FakeAgent
   // A third agent backend, registered as the 'pi' kind (the same way as opencodeAgent).
@@ -850,6 +858,9 @@ export function harness(opts: {
     groupId: opts.groupId ?? null,
     secrets: ['SECRET-TOKEN'],
     home: opts.home ?? HOME,
+    stateDir: opts.stateDir,
+    inboxDir: opts.inboxDir,
+    outboundFiles: opts.outboundFiles,
     idleCloseMinutes: opts.idleCloseMinutes,
     maxSpawnedSessions: opts.maxSpawnedSessions,
     socketPath: '/fake/router.sock',

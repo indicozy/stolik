@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { defaultStateDir, envFilePath, expandHome, gpuEnv, loadConfig, loadTgConfig, OLD_STATE_DIR, parseTgConfig, pinned, pinPrefix, tgConfigPath } from '../src/config.ts'
+import { defaultStateDir, envFilePath, expandHome, gpuEnv, loadConfig, loadTgConfig, OLD_STATE_DIR, parseTgConfig, pinned, pinPrefix, secretsFilePaths, tgConfigPath } from '../src/config.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const LOG_ROOT = '~/Documents/notes/telegram'
@@ -19,6 +19,7 @@ const DEFAULTS = {
   logRoot: LOG_ROOT,
   weeklyLimitPct: 99,
   routerAutoStart: 'confirm',
+  outboundFiles: 'denylist',
   startWhenNoSession: true,
   idleCloseMinutes: 60,
   maxSpawnedSessions: 12,
@@ -46,6 +47,7 @@ const OWNER = {
   gpu: { cudaVisibleDevices: '1', cudaDeviceOrder: 'PCI_BUS_ID' },
   weeklyLimitPct: 99,
   routerAutoStart: 'confirm',
+  outboundFiles: 'denylist',
   startWhenNoSession: true,
   idleCloseMinutes: 60,
   maxSpawnedSessions: 12,
@@ -111,6 +113,13 @@ test('parseTgConfig: askDelay defaults to desk 60 s and away 0 s; a partial obje
   assert.throws(() => parseTgConfig({ askDelay: { away: 3601 } }), /askDelay\.away/)
   assert.throws(() => parseTgConfig({ askDelay: { desk: 1.5 } }), /askDelay\.desk/)
   assert.throws(() => parseTgConfig({ askDelay: { desk: 60, extra: 1 } }), /askDelay/)
+})
+
+test('parseTgConfig: outboundFiles is denylist by default, accepts strict, and rejects other values', () => {
+  assert.equal(parseTgConfig({}).outboundFiles, 'denylist')
+  assert.equal(parseTgConfig({ outboundFiles: 'strict' }).outboundFiles, 'strict')
+  assert.equal(parseTgConfig({ outboundFiles: 'denylist' }).outboundFiles, 'denylist')
+  assert.throws(() => parseTgConfig({ outboundFiles: 'open' }))
 })
 
 test('parseTgConfig: routerAutoStart accepts auto and off, and rejects yes', () => {
@@ -240,4 +249,10 @@ test('parseTgConfig: logLevel takes debug, info, warn or error; logsTopic takes 
   assert.equal(parseTgConfig({ logsTopic: false }).logsTopic, false)
   assert.throws(() => parseTgConfig({ logLevel: 'verbose' }), /logLevel/)
   assert.throws(() => parseTgConfig({ logsTopic: 'yes' }), /logsTopic/)
+})
+
+test('secretsFilePaths lists the secrets file the loader reads and telegram-notify.env', () => {
+  assert.deepEqual(secretsFilePaths({}, '/home/x'), ['/home/x/.config/stolik.env', '/home/x/.config/telegram-notify.env'])
+  assert.deepEqual(secretsFilePaths({ STOLIK_ENV_FILE: '~/trial.env' }, '/home/x'), ['/home/x/trial.env', '/home/x/.config/telegram-notify.env'])
+  assert.throws(() => secretsFilePaths({ STOLIK_ENV_FILE: 'relative.env' }, '/home/x'), /STOLIK_ENV_FILE/)
 })

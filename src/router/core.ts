@@ -3,6 +3,7 @@
 // constants). The decisions live in those modules. The adapters are built by src/app.ts and arrive through
 // RouterDeps; this file imports no adapter module at run time.
 import type { PairingControl } from './pairing-control.ts'
+import { defaultStateDir, inboxDirOf, type OutboundFiles } from '../config.ts'
 import type { AddonsPort, AgentBackend, AgentKind, Audit, ChatLogPort, Clock, Logger, MlPort, PlatformPort, SocketConn, SocketHandler, StorePort } from '../ports.ts'
 import type { ChatId, ChatPort, MessageId, ThreadId, UserId } from '../brain/chat-types.ts'
 import { BOT_COMMANDS } from '../brain/commands.ts'
@@ -71,6 +72,10 @@ export type RouterDeps = {
   secrets: string[]
   // The owner's home folder: attachment and path checks.
   home: string
+  // The router's state folder and the received-attachments folder: outbound file rules refuse the state folder. Default:
+  // the folders for `home` (config.ts defaultStateDir and inboxDirOf).
+  stateDir?: string
+  inboxDir?: string
   // Named in the start-up log line only.
   socketPath: string
   chat: ChatPort
@@ -110,6 +115,8 @@ export type RouterDeps = {
   startupChecks?: () => Promise<Check[]>
   // What a plain message may do by itself (config routerAutoStart). Default "confirm".
   routerAutoStart?: RouterAutoStart
+  // Which files a reply may send (config outboundFiles). Default "denylist".
+  outboundFiles?: OutboundFiles
   // With no live session, a plain message that is not a reply may start one (config startWhenNoSession). Default true.
   startWhenNoSession?: boolean
   // Seconds a raced plugin dialog waits before it goes to Telegram, per desk or away mode (config askDelay). Default 60 / 0.
@@ -170,6 +177,7 @@ export class Router {
   readonly holds = new Holds()
   readonly usage: UsagePort | undefined
   readonly routerAutoStart: RouterAutoStart
+  readonly outboundFiles: OutboundFiles
   readonly askDelay: { desk: number; away: number }
   readonly startWhenNoSession: boolean
   // Set when stop() begins: asks still waiting for their delay then send nothing.
@@ -225,6 +233,8 @@ export class Router {
   // waits for the one before it (see inFolderLane in topics.ts), so a folder never gets two topics.
   readonly topicsCreating = new Map<string, Promise<void>>()
   readonly home: string
+  readonly stateDir: string
+  readonly inboxDir: string
   readonly socketPath: string
   readonly limiter = new RateLimiter()
   readonly routePending = new RoutePendingStore<RoutePending>()
@@ -304,6 +314,8 @@ export class Router {
     this.chatApp = deps.chatApp ?? 'telegram'
     this.configGroupId = deps.groupId ?? null
     this.home = deps.home
+    this.stateDir = deps.stateDir ?? defaultStateDir(process.env, deps.home)
+    this.inboxDir = deps.inboxDir ?? inboxDirOf(deps.home)
     this.socketPath = deps.socketPath
     // Every send the router makes goes through the mute choke point (src/router/mute.ts): outside the traced decorator.
     this.chat = withTopicMute(deps.chat, (threadId) => isThreadMuted(this, threadId))
@@ -328,6 +340,7 @@ export class Router {
     this.debugExtras = deps.debugExtras ?? null
     this.startupChecks = deps.startupChecks ?? null
     this.routerAutoStart = deps.routerAutoStart ?? 'confirm'
+    this.outboundFiles = deps.outboundFiles ?? 'denylist'
     this.askDelay = deps.askDelay ?? { desk: 60, away: 0 }
     this.startWhenNoSession = deps.startWhenNoSession ?? true
     this.configModel = deps.claudeModel ?? null

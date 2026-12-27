@@ -320,6 +320,8 @@ export async function buildRouter(cfg: Config): Promise<Router> {
     // Redacted from every outbound text.
     secrets,
     home,
+    stateDir: STATE_DIR,
+    inboxDir: INBOX_DIR,
     socketPath: SOCKET_PATH,
     chat,
     store,
@@ -366,6 +368,7 @@ export async function buildRouter(cfg: Config): Promise<Router> {
       return runChecks({ ...buildDoctorDeps(facts), chatPrivacy }, 'startup')
     },
     routerAutoStart: tg.routerAutoStart,
+    outboundFiles: tg.outboundFiles,
     startWhenNoSession: tg.startWhenNoSession,
     idleCloseMinutes: tg.idleCloseMinutes,
     maxSpawnedSessions: tg.maxSpawnedSessions,
