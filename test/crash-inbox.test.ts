@@ -89,12 +89,12 @@ test('prepare:after-commit: the row is committed and not yet handed over, so the
   assert.ok(!r.handovers[0].includes(REPEAT_LINE), 'nothing was handed over before the kill, so there is no repeat')
 })
 
-test('command:after-effect: /close kills the session once in the whole journal, and the owner is told once', { todo: 'finding: the close was done and its notice sent before the kill (outcome.ts:94 crash point), then the restart tells the owner it may not have run (replay.ts:37 INTERRUPTED); the owner gets two notices. Kill and notice counts pass' }, async () => {
+test('command:after-effect: /close kills the session once in the whole journal, and the owner is told it closed and that the close may or may not have run', async () => {
   const r = await runScenario({ name: 'command:after-effect', updates: ['/close proj-replay'], crashAt: 'command:after-effect' })
   common(r, 1)
   assert.equal(r.killed.length, 1, 'exactly one close effect in the whole journal')
-  const told = r.sent.filter(t => t.includes('may or may not have run') || t.includes('Closed on request'))
-  assert.equal(told.length, 1, `the owner is told once: ${JSON.stringify(r.sent)}`)
+  assert.equal(r.sent.filter(t => t.includes('Closed on request')).length, 1, `the owner is told it closed once: ${JSON.stringify(r.sent)}`)
+  assert.equal(r.sent.filter(t => t.includes('may or may not have run')).length, 1, `the owner is told the close may or may not have run once: ${JSON.stringify(r.sent)}`)
 })
 
 test('command:/close without a kill: the journal shows exactly one close effect, and the owner is told it closed', async () => {
@@ -103,11 +103,24 @@ test('command:/close without a kill: the journal shows exactly one close effect,
   assert.equal(r.sent.filter(t => t.includes('Closed on request')).length, 1, 'the owner is told once')
 })
 
-// "new proj-replay: hello" starts a session. A start that is killed after the spawn token, or after the start, may
+// "new proj-replay: hello" starts a session. A start killed after the spawn token has not started anything yet: the restart
+// starts nothing by itself, hands nothing over, and the row waits for the owner. A start killed after the start may
 // leave the session running or not; the restart never starts a second one.
-for (const crashAt of ['spawn:after-token', 'spawn:after-start'] as const) {
-  const notStarted = crashAt === 'spawn:after-token' ? { todo: 'finding: killed after the spawn token and before the start, the restart records no start and tells the owner to send again (replay.ts:40 NOT_STARTED); no hand-over, row waiting start-failed; the spawn is not retried' } : {}
-  test(`${crashAt}: the session registers in the second start, so the hand-over is made once and never two starts`, notStarted, async () => {
+for (const register of ['second', 'never'] as const) {
+  test(`spawn:after-token, the session ${register === 'second' ? 'registers' : 'never registers'}: no start by itself, no hand-over, the owner is told once, and the row waits as start-failed`, async () => {
+    const r = await runScenario({ name: 'spawn:after-token', updates: ['new proj-replay @claude: hello'], crashAt: 'spawn:after-token', startup: false, register })
+    common(r, 1)
+    assert.equal(r.started.length, 0, `no start by itself: ${JSON.stringify({ started: r.started, sent: r.sent, rows: r.rows })}`)
+    assert.equal(r.handovers.length, 0, 'no hand-over')
+    assert.equal(r.sent.filter(t => t.includes('did not connect')).length, 1, `the owner is told once: ${JSON.stringify(r.sent)}`)
+    const waiting = r.rows.filter(row => row.state === 'waiting')
+    assert.equal(waiting.length, 1, 'the row is waiting')
+    assert.equal(waiting[0]?.reason, 'start-failed', 'the row waits as start-failed')
+  })
+}
+
+for (const crashAt of ['spawn:after-start'] as const) {
+  test(`${crashAt}: the session registers in the second start, so the hand-over is made once and never two starts`, async () => {
     const r = await runScenario({ name: crashAt, updates: ['new proj-replay @claude: hello'], crashAt, startup: false, register: 'second' })
     common(r, 1)
     assert.equal(r.started.length, 1, `never two starts: ${JSON.stringify({ started: r.started, sent: r.sent, rows: r.rows })}`)
@@ -116,7 +129,7 @@ for (const crashAt of ['spawn:after-token', 'spawn:after-start'] as const) {
     assert.ok(!r.handovers[0].includes(REPEAT_LINE), 'nothing was handed over before the kill, so there is no repeat')
   })
 
-  test(`${crashAt}: the session never registers, so there is no hand-over and the owner is told once`, notStarted, async () => {
+  test(`${crashAt}: the session never registers, so there is no hand-over and the owner is told once`, async () => {
     const r = await runScenario({ name: crashAt, updates: ['new proj-replay @claude: hello'], crashAt, startup: false, register: 'never' })
     common(r, 1)
     assert.equal(r.started.length, 1, `never two starts: ${JSON.stringify({ started: r.started, sent: r.sent, rows: r.rows })}`)

@@ -34,7 +34,7 @@ export const SAME_SESSION_MS = 60_000
 const LOOK_EVERY_MS = 500
 
 // 'late': the owner pressed a button of the notice (handlers/late.ts), so the message goes on from where it waits.
-type Job = { how: 'again' } | { how: 'repeat'; row: InboxRow } | { how: 'late'; row: InboxRow }
+type Job = { how: 'again' } | { how: 'repeat'; row: InboxRow } | { how: 'late'; row: InboxRow; afterRestart?: boolean }
 type Awaited = { m: Inbound; row: InboxRow }
 type State = { jobs: Map<Inbound, Job>; starting: Map<string, Awaited[]>; startedAt: number }
 const states = new WeakMap<Router, State>()
@@ -92,7 +92,9 @@ export function replayAtStart(router: Router): void {
   const again: InboxRow[] = []
   const queue: Array<{ id: number; m: Inbound; job: Job }> = []
   for (const { row, action } of intake.recover(gap)) {
-    if (action === 'replay') again.push(row)
+    // A row the owner sent on before the restart keeps its rights and its folder: it goes on as a late message.
+    if (action === 'replay' && row.lateOk && row.target !== null) queue.push({ id: row.id, m: inboundOf(row), job: { how: 'late', row, afterRestart: true } })
+    else if (action === 'replay') again.push(row)
     else if (action === 'redeliver-labelled') queue.push({ id: row.id, m: inboundOf(row), job: { how: 'repeat', row } })
     else if (row.reason === 'starting' && row.spawnToken !== null) {
       state.starting.set(row.spawnToken, [...(state.starting.get(row.spawnToken) ?? []), { m: inboundOf(row), row }])
@@ -123,7 +125,8 @@ export async function handleOrReplay(router: Router, m: Inbound): Promise<void> 
   state.jobs.delete(m)
   if (job.how === 'repeat') return giveAgain(router, m, job.row)
   if (job.how === 'late') {
-    // The owner has pressed the button already: the wait for the sessions is not needed.
+    // The owner has pressed the button already: the wait for the sessions is not needed, unless the restart put it back.
+    if (job.afterRestart) await until(router, () => router.clock.now() - state.startedAt >= SESSIONS_BACK_MS)
     return goLate(router, m, job.row).catch((e: unknown) => {
       router.logger.log(`late message not sent: ${errMsg(e)}`)
       // The router's finally settles the row, so the owner is told under the message.
@@ -178,11 +181,13 @@ async function goLate(router: Router, m: Inbound, row: InboxRow): Promise<void> 
 }
 
 // Whether a message that was meant for `t` may go to the session `s`, by the rights each one has.
-// A session matched by its process (key and folder, or the start's spawn token) is the same process: it fits unless both
-// rights are known and differ. A session matched only by its backend session may have been resumed with other rights:
-// it fits only when both rights are known and equal.
+// A session matched by its process (a process key with a start time in the folder, or the start's spawn token) is the same
+// process: it fits unless both rights are known and differ. Any other match (a folder key, a key without a start time, or
+// the backend session) may be another process that was resumed with other rights: it fits only when both rights are known
+// and equal.
 function rightsFit(s: Session, t: SessionRef): boolean {
-  const sameProcess = (String(s.key) === t.key && s.cwd === t.cwd) || (t.spawnToken !== null && s.backendKey === t.spawnToken)
+  const byProcess = s.pid !== null && s.start !== '' && String(s.key) === t.key && s.cwd === t.cwd
+  const sameProcess = byProcess || (t.spawnToken !== null && s.backendKey === t.spawnToken)
   if (sameProcess) return s.startedWith === undefined || t.start === undefined || sameStart(s.startedWith, t.start)
   return s.startedWith !== undefined && t.start !== undefined && sameStart(s.startedWith, t.start)
 }
