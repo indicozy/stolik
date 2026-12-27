@@ -19,6 +19,7 @@ const DEFAULTS = {
   logRoot: LOG_ROOT,
   weeklyLimitPct: 99,
   routerAutoStart: 'confirm',
+  outboundFiles: 'denylist',
   startWhenNoSession: true,
   idleCloseMinutes: 60,
   maxSpawnedSessions: 12,
@@ -46,6 +47,7 @@ const OWNER = {
   gpu: { cudaVisibleDevices: '1', cudaDeviceOrder: 'PCI_BUS_ID' },
   weeklyLimitPct: 99,
   routerAutoStart: 'confirm',
+  outboundFiles: 'denylist',
   startWhenNoSession: true,
   idleCloseMinutes: 60,
   maxSpawnedSessions: 12,
@@ -111,6 +113,13 @@ test('parseTgConfig: askDelay defaults to desk 60 s and away 0 s; a partial obje
   assert.throws(() => parseTgConfig({ askDelay: { away: 3601 } }), /askDelay\.away/)
   assert.throws(() => parseTgConfig({ askDelay: { desk: 1.5 } }), /askDelay\.desk/)
   assert.throws(() => parseTgConfig({ askDelay: { desk: 60, extra: 1 } }), /askDelay/)
+})
+
+test('parseTgConfig: outboundFiles is denylist by default, accepts strict, and rejects other values', () => {
+  assert.equal(parseTgConfig({}).outboundFiles, 'denylist')
+  assert.equal(parseTgConfig({ outboundFiles: 'strict' }).outboundFiles, 'strict')
+  assert.equal(parseTgConfig({ outboundFiles: 'denylist' }).outboundFiles, 'denylist')
+  assert.throws(() => parseTgConfig({ outboundFiles: 'open' }))
 })
 
 test('parseTgConfig: routerAutoStart accepts auto and off, and rejects yes', () => {

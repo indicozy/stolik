@@ -751,6 +751,21 @@ export function fileAllowed(
   return { ok: true }
 }
 
+// Strict outbound mode (config outboundFiles "strict"): a file must lie inside the session's folder, the attachments
+// folder or the temp folder. The roots are realpaths; `session` is null when no session folder is known. Run after
+// fileAllowed, so the refuse rules still apply.
+export function strictRootAllowed(
+  real: string,
+  roots: { session: string | null; inbox: string; temp: string },
+): { ok: true } | { ok: false; reason: string } {
+  if (roots.session !== null && isInsideDir(real, roots.session)) return { ok: true }
+  if (isInsideDir(real, roots.inbox) || isInsideDir(real, roots.temp)) return { ok: true }
+  if (roots.session === null) {
+    return { ok: false, reason: 'refused: outside the attachments folder and the temp folder, and no session folder is known (outboundFiles is "strict")' }
+  }
+  return { ok: false, reason: "refused: outside this session's folder, the attachments folder and the temp folder (outboundFiles is \"strict\")" }
+}
+
 // Image paths mentioned in outgoing text get attached automatically (see core.ts). Capped per message.
 export const AUTO_IMAGE_MAX = 3
 export const AUTO_IMAGE_MAX_BYTES = 10 * 1024 * 1024

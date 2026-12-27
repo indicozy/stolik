@@ -223,6 +223,38 @@ test('a reply with a file from the state folder is refused, and one with a recei
   assert.ok(chat.files.find((f) => f.path.endsWith('12_photo.jpg')), 'the attachment is sent')
 })
 
+test('outboundFiles strict: a file in the session folder, the attachments folder or the temp folder is sent; others are refused', async () => {
+  const { chat, agent, conn, platform } = await groupWithSession(4242, { outboundFiles: 'strict', stateDir: STATE, inboxDir: INBOX })
+  const temp = `${tmpdir()}/strict-shot.png`
+  platform.files.set(`${PROJ}/out.txt`, { isFile: true, size: 10 })
+  platform.files.set(`${INBOX}/12_photo.jpg`, { isFile: true, size: 10 })
+  platform.files.set(temp, { isFile: true, size: 10 })
+  platform.files.set('/srv/notes.txt', { isFile: true, size: 10 })
+  platform.links.set(`${PROJ}/linked.txt`, '/srv/notes.txt')
+  for (const [reqId, f] of [['s1', `${PROJ}/out.txt`], ['s2', `${INBOX}/12_photo.jpg`], ['s3', temp]] as const) {
+    agent.receive(conn, { t: 'reply', reqId, text: '', files: [f], kind: 'response' })
+    await flush()
+    assert.ok(chat.files.find((x) => x.path === f), `${f} is sent`)
+  }
+  for (const [reqId, f] of [['s4', '/srv/notes.txt'], ['s5', `${PROJ}/linked.txt`]] as const) {
+    conn.sent.length = 0
+    agent.receive(conn, { t: 'reply', reqId, text: '', files: [f], kind: 'response' })
+    await flush()
+    assert.equal(chat.files.find((x) => x.path === '/srv/notes.txt'), undefined, `${f} is refused`)
+    const reply = conn.sent.find((m) => m.reqId === reqId)
+    assert.equal(reply?.ok, false)
+    assert.match(String(reply?.error), /outboundFiles/)
+  }
+})
+
+test('outboundFiles denylist (default): a file outside the session folder is still sent', async () => {
+  const { chat, agent, conn, platform } = await groupWithSession(4242, { stateDir: STATE, inboxDir: INBOX })
+  platform.files.set('/srv/notes.txt', { isFile: true, size: 10 })
+  agent.receive(conn, { t: 'reply', reqId: 's6', text: '', files: ['/srv/notes.txt'], kind: 'response' })
+  await flush()
+  assert.ok(chat.files.find((x) => x.path === '/srv/notes.txt'))
+})
+
 test('a permission prompt goes into the session topic', async () => {
   const { chat, platform, agent, conn } = await groupWithSession()
   platform.away = true

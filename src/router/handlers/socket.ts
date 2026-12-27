@@ -201,7 +201,7 @@ export async function onReply(router: Router, conn: SocketConn, msg: ChReply): P
     const away = kind === 'proactive' ? await router.platform.isAway() : false
     if (!shouldDeliverReply(kind, s, away, now, level)) return reply({ ok: true, delivered: false })
     if (!text.trim() && files.length === 0) return reply({ ok: false, delivered: false, error: 'empty reply' })
-    const out = resolveOutboundFiles(router, files)
+    const out = resolveOutboundFiles(router, files, s)
     if ('error' in out) return reply({ ok: false, delivered: false, error: out.error })
     const sent = await sendForSession(router, s, text, kind, out.paths, 'reply', 'markdown', level)
     if (sent.deduped) return reply({ ok: false, delivered: false, error: 'not sent: an identical message was already sent in this turn' })
@@ -465,7 +465,7 @@ export async function onNotify(router: Router, conn: SocketConn, msg: NotifyMsg)
       ? router.registry.attributable(cwd) ?? detachedSession(proc, cwd, now)
       : router.agent.isInteractive(pid) ? router.registry.upsertFromHook(proc, cwd, now, 'notify') : detachedSession(proc, cwd, now)
     const level = parseLevel(msg.level)
-    const out = level === null ? null : resolveOutboundFiles(router, Array.isArray(msg.files) ? msg.files : [])
+    const out = level === null ? null : resolveOutboundFiles(router, Array.isArray(msg.files) ? msg.files : [], s)
     if (level === null || out === null) {
       conn.send({ t: 'ok', delivered: false, error: LEVEL_ERROR })
     } else if ('error' in out) {

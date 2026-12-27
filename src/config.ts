@@ -177,6 +177,10 @@ export const REPO_DIR = join(dirname(fileURLToPath(import.meta.url)), '..')
 //                                  a name or the model only offers one-tap buttons. "auto": a folder whose name leads the
 //                                  message (for example "imgtune: ...") starts at once (quota permitting, one per 5 min).
 //                                  "off": the route addon is never asked and names are not matched.
+//   outboundFiles  "denylist"|"strict"  which files the router may send to the chat app (default "denylist": any file that
+//                                  the refuse rules do not block). "strict": only files inside the session's folder, the
+//                                  attachments folder and the system temp folder (links are followed first). With no session
+//                                  folder known, only the attachments and temp folders. The refuse rules apply in both modes.
 //   startWhenNoSession boolean     with no live session at all, a plain General message that is not a reply starts a session
 //                                  by itself (a folder named or picked by the route addon, quota permitting), and a message in
 //                                  a folder topic with no live session in that folder starts one there (default true).
@@ -322,6 +326,9 @@ export const BackendSchema = z
   .strict()
   .refine((b) => b.start === null || b.health !== null, { message: 'a backend with start needs a health URL to tell when it is up', path: ['health'] })
 
+// Which files a reply may send (config outboundFiles).
+export type OutboundFiles = 'denylist' | 'strict'
+
 export const TgConfigSchema = z
   .object({
     // The private supergroup with Topics (plan 2.1). Null or absent: DM mode. /bind stores the id at run time and
@@ -353,6 +360,8 @@ export const TgConfigSchema = z
     weeklyLimitPct: z.number().int().min(1).max(100).default(DEFAULT_WEEKLY_LIMIT_PCT),
     // What a plain General message may do by itself (design §4.4): "confirm" (default), "auto" or "off".
     routerAutoStart: z.enum(['confirm', 'auto', 'off']).default('confirm'),
+    // Which files a reply may send (src/router/state.ts fileAllowed, strictRootAllowed): "denylist" (default) or "strict".
+    outboundFiles: z.enum(['denylist', 'strict']).default('denylist'),
     // With no live session, a plain message that is not a reply starts one by itself (route.ts, inbound.ts topics). Default on.
     startWhenNoSession: z.boolean().default(true),
     // Minutes a session may sit idle before the router closes it (idle close, docs/design-v3.md §4.1). 0 turns it off.

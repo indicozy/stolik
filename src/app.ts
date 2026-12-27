@@ -356,6 +356,7 @@ export async function buildRouter(cfg: Config): Promise<Router> {
       return runChecks({ ...buildDoctorDeps(facts), chatPrivacy }, 'startup')
     },
     routerAutoStart: tg.routerAutoStart,
+    outboundFiles: tg.outboundFiles,
     startWhenNoSession: tg.startWhenNoSession,
     idleCloseMinutes: tg.idleCloseMinutes,
     maxSpawnedSessions: tg.maxSpawnedSessions,

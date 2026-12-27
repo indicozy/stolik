@@ -7,7 +7,7 @@ import {
   isOwnerUser, verdictLabel, hasDeliverableBody, SPAWN_FLUSH_DELAY_MS,
   evaluateAway, permissionVerdict, parseCallbackData, chunkText, formatForSession, formatList,
   formatIdle, expandedPermissionText, permissionPromptText, PERMISSION_DESC_LIMIT, PERMISSION_INPUT_LIMIT,
-  PERMISSION_INPUT_MORE, redact, fileAllowed, isInsideDir, RateLimiter, sanitizeFileName,
+  PERMISSION_INPUT_MORE, redact, fileAllowed, strictRootAllowed, isInsideDir, RateLimiter, sanitizeFileName,
   isImagePath, hasTrustAccepted, isDevChannelsDialog, MINUTE, STOP_MIN_TURN_MS, PROACTIVE_GAP_MS, TG_TEXT_LIMIT, AWAY_IDLE_MS,
   TG_PERMISSION_EXPAND_LIMIT, PERMISSION_REDACTED_NOTE, PERMISSION_REDACTED_REFUSAL,
   permissionRedacted, permissionRefusal, permissionButtons,
@@ -1144,6 +1144,25 @@ test('fileAllowed: the attachments exception is case-sensitive', () => {
   const where = { stateDir: STATE, inboxDir: `${STATE}/inbox` }
   assert.equal(fileAllowed(`${STATE}/inbox/12_photo.jpg`, HOME, [], where).ok, true)
   assert.equal(fileAllowed(`${STATE}/INBOX/12_photo.jpg`, HOME, [], where).ok, false, 'an inbox in another case is not the attachments folder')
+})
+
+test('strictRootAllowed: a file must be inside the session folder, the attachments folder or the temp folder', () => {
+  const roots = { session: `${HOME}/proj`, inbox: `${HOME}/.cache/stolik/inbox`, temp: '/tmp' }
+  assert.equal(strictRootAllowed(`${HOME}/proj/a/b.png`, roots).ok, true)
+  assert.equal(strictRootAllowed(`${HOME}/proj-old/x.png`, roots).ok, false, 'a folder that only starts with the same name')
+  assert.equal(strictRootAllowed(`${HOME}/.cache/stolik/inbox/1.jpg`, roots).ok, true, 'a received attachment')
+  assert.equal(strictRootAllowed('/tmp/x.png', roots).ok, true, 'the temp folder')
+  assert.equal(strictRootAllowed(`${HOME}/PROJ/x.png`, roots).ok, false, 'an allow rule is case-sensitive')
+  const outside = strictRootAllowed('/srv/x.txt', roots)
+  assert.equal(outside.ok, false)
+  assert.match(outside.ok ? '' : outside.reason, /outboundFiles/, 'the refusal names the setting')
+  const noSession = { session: null, inbox: roots.inbox, temp: '/tmp' }
+  assert.equal(strictRootAllowed(`${HOME}/proj/x.png`, noSession).ok, false, 'no session folder known: the session folder is not allowed')
+  assert.equal(strictRootAllowed(`${HOME}/.cache/stolik/inbox/1.jpg`, noSession).ok, true)
+  assert.equal(strictRootAllowed('/tmp/x.png', noSession).ok, true)
+  const none = strictRootAllowed('/srv/x.txt', noSession)
+  assert.equal(none.ok, false)
+  assert.match(none.ok ? '' : none.reason, /no session folder/)
 })
 
 test('fileAllowed checks the path as written too: a link into a home deny folder is refused', () => {

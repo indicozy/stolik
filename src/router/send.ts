@@ -1,12 +1,13 @@
 // Router outbound: sends to Telegram through each session's outbound ledger, file rules, the message map and its save.
 import { labelOf } from '../brain/sessions.ts'
 import { isAbsolute } from 'node:path'
+import { tmpdir } from 'node:os'
 import { legacyEnvFile, notifyEnvFile, secretsFilePaths } from '../config.ts'
 import type { Kind } from '../adapters/channel/protocol.ts'
 import { errMsg } from './log.ts'
 import { outboundKeys, type OutboundSource, type Part } from './outbound.ts'
 import type { Rows } from './state.ts'
-import { AUTO_IMAGE_MAX_BYTES, fileAllowed, findImagePaths, formatForSession, isImagePath, textLimit, markSent, pushHistory, type Session, type SessionFormat, type SessionKey, type MsgEntry } from './state.ts'
+import { AUTO_IMAGE_MAX_BYTES, fileAllowed, strictRootAllowed, findImagePaths, formatForSession, isImagePath, textLimit, markSent, pushHistory, type Session, type SessionFormat, type SessionKey, type MsgEntry } from './state.ts'
 import { newChatLine, type ChatLineInput, type ChatTrace } from '../brain/chatlog.ts'
 import { redact } from '../brain/common.ts'
 import type { Router } from './core.ts'
@@ -42,8 +43,20 @@ function outboundPlaces(router: Router, written: string): { written: string; sta
   return { written, stateDir: [router.stateDir, resolvedOr(router, router.stateDir)], inboxDir: resolvedOr(router, router.inboxDir) }
 }
 
+// The file rules for one file: the refuse rules, then in strict mode (config outboundFiles) the folder roots: the session's
+// folder, the attachments folder and the temp folder, all by realpath.
+function fileVerdict(router: Router, s: Session, written: string, real: string): { ok: true } | { ok: false; reason: string } {
+  const verdict = fileAllowed(real, router.home, secretFilesOf(router), outboundPlaces(router, written))
+  if (!verdict.ok || router.outboundFiles !== 'strict') return verdict
+  return strictRootAllowed(real, {
+    session: s.cwd ? resolvedOr(router, s.cwd) : null,
+    inbox: resolvedOr(router, router.inboxDir),
+    temp: resolvedOr(router, tmpdir()),
+  })
+}
+
 // Resolves paths to realpaths and applies the outbound file rules. The realpath is what gets sent.
-export function resolveOutboundFiles(router: Router, files: string[]): { paths: string[] } | { error: string } {
+export function resolveOutboundFiles(router: Router, files: string[], s: Session): { paths: string[] } | { error: string } {
   const paths: string[] = []
   for (const f of files) {
     if (!isAbsolute(f)) return { error: `refused: not an absolute path` }
@@ -59,7 +72,7 @@ export function resolveOutboundFiles(router: Router, files: string[]): { paths: 
       const app = router.chat.capabilities.displayName
       return { error: `refused: larger than ${mb} MB${app === 'Telegram' ? '' : ` (the ${app} upload limit)`}` }
     }
-    const verdict = fileAllowed(real, router.home, secretFilesOf(router), outboundPlaces(router, f))
+    const verdict = fileVerdict(router, s, f, real)
     if (!verdict.ok) {
       router.audit.event({ event: 'refused_file', reason: verdict.reason })
       return { error: verdict.reason }
@@ -102,7 +115,7 @@ export async function sendForSession(
     ...(texts.length > 0 ? [{ kind: 'text', value: texts[0], chunks: texts } as Part] : []),
     ...paths.map((value): Part => ({ kind: 'file', value, photo: isImagePath(value) })),
     // Problems with these never fail the message.
-    ...mentionedImages(router, text, paths).map((value): Part => ({ kind: 'file', value, photo: true, optional: true })),
+    ...mentionedImages(router, s, text, paths).map((value): Part => ({ kind: 'file', value, photo: true, optional: true })),
   ]
   // The session's topic (or General). `to` moves to a new topic when the old one is gone (see inTopic).
   let to: SendTarget = { ...sendTarget(router, outKindFor(kind, source), s), session: String(s.key) }
@@ -197,7 +210,7 @@ function recordChunks(router: Router, s: Session, kind: Kind, chunks: readonly s
 }
 
 // Real paths of image files named in `text` that pass the same checks as explicit files, minus those already in `explicit`.
-export function mentionedImages(router: Router, text: string, explicit: readonly string[]): string[] {
+export function mentionedImages(router: Router, s: Session, text: string, explicit: readonly string[]): string[] {
   const home = router.home
   const have = new Set(explicit)
   const out: string[] = []
@@ -209,7 +222,7 @@ export function mentionedImages(router: Router, text: string, explicit: readonly
       const st = router.platform.fileInfo(real)
       if (!st?.isFile) { router.logger.debug(`image skipped (not a regular file): ${real}`); continue }
       if (st.size > AUTO_IMAGE_MAX_BYTES) { router.logger.debug(`image skipped (over 10 MB): ${real}`); continue }
-      const verdict = fileAllowed(real, home, secretFilesOf(router), outboundPlaces(router, p))
+      const verdict = fileVerdict(router, s, p, real)
       if (!verdict.ok) { router.logger.debug(`image skipped (${verdict.reason}): ${real}`); continue }
       have.add(real)
       out.push(real)
