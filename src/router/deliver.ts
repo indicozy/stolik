@@ -1,6 +1,6 @@
 // Router inbound-to-session delivery: media download and transcription, the send to a live session, the startable folders.
 import { clearCloseButton } from './handlers/close-button.ts'
-import { lstatSync, readdirSync, rmSync, rmdirSync, unlinkSync } from 'node:fs'
+import { lstatSync, readdirSync, renameSync, rmSync, rmdirSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { chatLogRoot, currentTgConfig } from '../config.ts'
@@ -12,6 +12,8 @@ import { inboxDir, voiceInboxPath } from './handlers/notes.ts'
 import type { VoiceEcho } from './voice-echo.ts'
 import { sendVoiceEcho, transcribeVoice } from './voice.ts'
 import { emit, errMsg } from './log.ts'
+import type { StoredFile } from '../brain/messages-types.ts'
+import { crashPoint } from './crashpoint.ts'
 import { WAIT_HELD } from './intake.ts'
 import { noteProblem, sessionRef, settle, settleNotDelivered } from './outcome.ts'
 import { SESSION_BACKEND, say, traceInbound } from './send.ts'
@@ -61,6 +63,7 @@ export async function prepare(router: Router, m: Inbound, routed: string): Promi
   const body = m.kind === 'text' ? routed : await mediaBody(router, m, routed, meta)
   if (body === null) return null
   router.intake?.notePrepared(m.intakeKeys ?? [], { body, meta })
+  crashPoint('prepare:after-commit')
   return { body, meta }
 }
 
@@ -126,11 +129,17 @@ export function startInboxPrune(router: Router): void {
   setInterval(run, INBOX_PRUNE_EVERY_MS).unref()
 }
 
-// Downloads one message file. A failed download leaves no partial or placeholder file behind.
-async function download(router: Router, m: Inbound, dest: string): Promise<void> {
+// Downloads one message file. It has its name only when it is complete: a download that fails, or is cut off by the end of
+// the router, never looks like a file.
+async function download(router: Router, fileRef: string | undefined, dest: string): Promise<void> {
+  const part = `${dest}.part`
   try {
-    await router.chat.download(m.fileRef ?? '', dest, MAX_INBOUND_BYTES)
+    await router.chat.download(fileRef ?? '', part, MAX_INBOUND_BYTES)
+    crashPoint('prepare:download-mid')
+    renameSync(part, dest)
+    crashPoint('prepare:after-download')
   } catch (e) {
+    rmSync(part, { force: true })
     rmSync(dest, { force: true })
     throw e
   }
@@ -146,6 +155,7 @@ async function failedDownload(router: Router, m: Inbound, e: unknown): Promise<v
 // An album (several files sent as one message): every file is downloaded; the body names them all.
 async function albumBody(router: Router, m: Inbound, routed: string, meta: Record<string, string>): Promise<string | null> {
   const paths: string[] = []
+  const files: StoredFile[] = []
   for (const item of m.album ?? []) {
     if (item.fileSize !== undefined && item.fileSize > MAX_INBOUND_BYTES) {
       await say(router, 'A file of the album is over the 20 MB Bot API limit; it was not delivered.', m.messageId, inboundTarget(router, m))
@@ -154,14 +164,16 @@ async function albumBody(router: Router, m: Inbound, routed: string, meta: Recor
     const name = sanitizeFileName(item.fileName ?? (item.kind === 'photo' ? 'photo.jpg' : `${item.kind}.bin`))
     try {
       const f = incomingFile(router, { ...m, messageId: item.messageId }, name)
-      await router.chat.download(item.fileRef ?? '', f.dest, MAX_INBOUND_BYTES)
+      await download(router, item.fileRef, f.dest)
       traceInbound(router, m.messageId, { attachments: f.rel ? [f.rel] : [] })
       paths.push(f.dest)
+      files.push({ path: f.dest, rel: f.rel, name, kind: item.kind })
     } catch (e) {
       await failedDownload(router, m, e)
     }
   }
   if (paths.length === 0) return null
+  router.intake?.noteFiles(m.intakeKeys ?? [], files)
   if (m.album?.[0]?.kind === 'photo') meta.image_path = paths[0]
   else meta.file_path = paths[0]
   meta.album_count = String(paths.length)
@@ -180,10 +192,14 @@ export async function mediaBody(router: Router, m: Inbound, routed: string, meta
   try {
     if (m.kind === 'voice') {
       const dest = voiceInboxPath(router, m)
-      await download(router, m, dest)
+      await download(router, m.fileRef, dest)
+      router.intake?.noteFiles(m.intakeKeys ?? [], [{ path: dest, rel: null, name, kind: 'voice' }])
       let echo: VoiceEcho | null
       try {
+        crashPoint('prepare:transcribe-mid')
         echo = await transcribeVoice(router, m, dest)
+        // From here on the text stands for the audio, which goes.
+        router.intake?.noteFiles(m.intakeKeys ?? [], [], echo?.raw ?? null)
       } catch (e) {
         emit('warn', 'voice', `transcription failed: ${errMsg(e)}`)
         noteProblem(m, 'transcription failed')
@@ -204,13 +220,15 @@ export async function mediaBody(router: Router, m: Inbound, routed: string, meta
     }
     if (m.kind === 'photo') {
       const f = incomingFile(router, m, 'photo.jpg')
-      await download(router, m, f.dest)
+      await download(router, m.fileRef, f.dest)
+      router.intake?.noteFiles(m.intakeKeys ?? [], [{ path: f.dest, rel: f.rel, name: 'photo.jpg', kind: 'photo' }])
       traceInbound(router, m.messageId, { attachments: f.rel ? [f.rel] : [] })
       meta.image_path = f.dest
       return routed || '(photo)'
     }
     const f = incomingFile(router, m, name)
-    await download(router, m, f.dest)
+    await download(router, m.fileRef, f.dest)
+    router.intake?.noteFiles(m.intakeKeys ?? [], [{ path: f.dest, rel: f.rel, name, kind: m.kind }])
     traceInbound(router, m.messageId, { attachments: f.rel ? [f.rel] : [] })
     meta.file_path = f.dest
     meta.file_name = name
@@ -322,12 +340,15 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
   const busy = turnBusy(s, now)
   const meta = { ...p.meta, ts: new Date(now).toISOString() }
   const content = (m.forwarded ? FORWARD_PREFIX : '') + withReplyQuote(m, p.body, linkedFor(router, m.text), isOwnReply(router, s, m) ? s : null)
+  router.intake?.noteStep(m.intakeKeys ?? [], 'deliver')
+  crashPoint('deliver:after-step')
   // The agent may hold no delivery for a session that is still starting: then the user is told, as for a lost connection.
   if (!router.agentFor(s.key).sendToSession(s.key, content, meta)) {
     settle(router, m, 'failed', { session: s.name, reason: 'not connected' })
     await say(router, notConnected(s), m.messageId, inboundTarget(router, m))
     return false
   }
+  crashPoint('deliver:after-send')
   rememberDelivery(router, m.messageId, s)
   // The newest delivered message is the one the session's answers address (see pendingTg in brain/sessions.ts).
   s.pendingTg = { messageId: m.messageId, thread: m.chat.kind === 'home' ? m.chat.thread : null, replied: false }
@@ -346,6 +367,7 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
   router.audit.event({ event: 'inbound', session: s.name, kind: m.kind, length: p.body.length, forwarded: m.forwarded, busy })
   track(router, s, m.messageId, busy ? 'queued' : 'seen')
   settle(router, m, 'delivered', { session: s.name, target: sessionRef(s) })
+  crashPoint('deliver:after-handed')
   return true
 }
 

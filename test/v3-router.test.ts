@@ -5,7 +5,7 @@ import './helpers/isolate.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 const DAY = 24 * 60 * 60 * 1000
-import { FakeConn, HOME, OWNER, flush, harness, textFrom } from './helpers/fakes.ts'
+import { writeDownload, FakeConn, HOME, OWNER, flush, harness, textFrom } from './helpers/fakes.ts'
 import { tgChat, tgMsg, tgThread } from '../src/adapters/chat/tg-ids.ts'
 import { parseCallbackData, permissionButtons, PERMISSION_CUT_NOTE, PERMISSION_CUT_REFUSAL, PERMISSION_MORE_REFUSAL } from '../src/router/state.ts'
 
@@ -185,8 +185,9 @@ test('a plan goes out as one group, the buttons on its last chunk only', async (
 test('an album is one message to the session: every file is downloaded and named in the body', async () => {
   const { chat, agent, conn } = await groupWithSession()
   const fetched: string[] = []
-  chat.download = async (fileRef: string) => {
+  chat.download = async (fileRef: string, dest: string) => {
     fetched.push(fileRef)
+    await writeDownload(fileRef, dest)
   }
   await chat.inbound(
     textFrom('two shots', {

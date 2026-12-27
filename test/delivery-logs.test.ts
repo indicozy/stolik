@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { FakeConn, HOME, flush, harness, textFrom } from './helpers/fakes.ts'
+import { writeDownload, FakeConn, HOME, flush, harness, textFrom } from './helpers/fakes.ts'
 import { tgMsg } from '../src/adapters/chat/tg-ids.ts'
 import { INBOUND_RATE_LIMIT } from '../src/router/state.ts'
 import { readEntries, routerLogPath, type LogEntry } from '../src/router/log.ts'
@@ -65,11 +65,6 @@ async function start(h: ReturnType<typeof harness>, m: Inbound): Promise<void> {
   await spawnFor(h.router, 'proj', PROJ, m, m.text)
 }
 
-// A download that succeeds without touching the disk (the router's inbox is a fake path in these tests).
-function fakeDownloads(chat: { download: (ref: string, dest: string, maxBytes: number) => Promise<void> }): void {
-  chat.download = async () => {}
-}
-
 test('a delivered text has one final outcome, delivered, and it names the session', async () => {
   const h = await withSession()
   await h.chat.inbound(textFrom('hello there', { messageId: tgMsg(9001) }))
@@ -82,7 +77,7 @@ test('a delivered text has one final outcome, delivered, and it names the sessio
 
 test('a voice note has one final outcome, and every line about it carries the same trace', async () => {
   const h = await withSession()
-  fakeDownloads(h.router.chat)
+  h.chat.download = writeDownload
   await h.chat.inbound(textFrom('', { messageId: tgMsg(9002), kind: 'voice', fileRef: 'v1', fileName: 'v.ogg' }))
   await flush()
   const lines = linesOf(tgMsg(9002))
@@ -95,7 +90,7 @@ test('a voice note has one final outcome, and every line about it carries the sa
 
 test('an album of 3 has one final outcome', async () => {
   const h = await withSession()
-  fakeDownloads(h.router.chat)
+  h.chat.download = writeDownload
   const album = [1, 2, 3].map((i) => ({ messageId: tgMsg(9010 + i), kind: 'photo' as const, fileRef: `p${i}`, fileName: `p${i}.jpg` }))
   const m: Inbound = textFrom('', { messageId: tgMsg(9010), kind: 'photo', fileRef: 'p1', fileName: 'p1.jpg', album })
   await h.chat.inbound(m)

@@ -19,6 +19,7 @@ import { say, sayStatus } from './send.ts'
 import { inboundTarget } from './topics.ts'
 import { dropTopicNext, SPAWN_TIMEOUT_MS, type Prepared, type SpawnQueue } from './shared.ts'
 import { flowOf, logStart, settle } from './outcome.ts'
+import { crashPoint } from './crashpoint.ts'
 import { WAIT_STARTING } from './intake.ts'
 import type { SessionRef } from '../brain/messages-types.ts'
 import { hasDeliverableBody, type Session } from './state.ts'
@@ -169,9 +170,12 @@ export async function spawnFor(
   if (profile.backend) {
     if (!(await admitBackend(router, profile.backend, q, m.messageId, inboundTarget(router, m)))) return null
   }
+  router.intake?.noteStep(m.intakeKeys ?? [], 'spawn')
+  crashPoint('spawn:after-token')
   let tmuxName: string
   try {
     tmuxName = await router.agentOf(q.agent).startSession(spec)
+    crashPoint('spawn:after-start')
   } catch (e) {
     await failSpawn(router, real, q, errMsg(e), [])
     return null

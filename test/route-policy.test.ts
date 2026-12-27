@@ -14,7 +14,7 @@ import { parseTgConfig } from '../src/config.ts'
 import { prompt, options, type RouteInput } from '../src/addons/router/route.ts'
 import { Router } from '../src/router/core.ts'
 import type { AddonInfo, AddonsPort, RouteAnswer, RoutePayload } from '../src/ports.ts'
-import {
+import { writeDownload,
   FakeAgent, FakeAudit, FakeClock, FakeConn, FakeLogger, FakePlatform, FakeStore, FakeChat, HOME, OWNER, flush, textFrom,
 } from './helpers/fakes.ts'
 import { tgMsg, tgThread, tgUser } from '../src/adapters/chat/tg-ids.ts'
@@ -484,7 +484,7 @@ const VOICE: Inbound = {
 test('voice: the prefix is read from the raw transcript; the cleaner cannot remove "note:"', async () => {
   const h = policy({ addons: new VoiceAddons('note: buy milk', 'Buy milk.') })
   await h.router.start()
-  h.chat.download = async () => {}
+  h.chat.download = writeDownload
   await h.chat.inbound(VOICE)
   assert.ok(h.chat.sent.some((s) => s.text === '📝 saved'), 'saved as a note')
   assert.equal(h.agent.sent.length, 0)
@@ -493,7 +493,7 @@ test('voice: the prefix is read from the raw transcript; the cleaner cannot remo
 test('voice: no cleanup can add "note:": the raw text without a prefix routes as plain text, unchanged', async () => {
   const h = policy({ addons: new VoiceAddons('buy milk', 'note: buy milk') })
   await h.router.start()
-  h.chat.download = async () => {}
+  h.chat.download = writeDownload
   register(h, PROJ, 4001)
   await flush()
   await h.chat.inbound(VOICE)
@@ -506,7 +506,7 @@ test('voice: the session gets the raw transcript even when a cleanup addon is pr
   const addons = new VoiceAddons('um so run the tests', 'Run the tests.')
   const h = policy({ addons })
   await h.router.start()
-  h.chat.download = async () => {}
+  h.chat.download = writeDownload
   register(h, PROJ, 4001)
   await flush()
   await h.chat.inbound(VOICE)
@@ -518,7 +518,7 @@ test('voice: the session gets the raw transcript even when a cleanup addon is pr
 test('voice: a raw "to <name>:" header keeps its name, and the raw remainder is the body', async () => {
   const h = policy({ addons: new VoiceAddons('to proj: run the tests', 'Run the tests.') })
   await h.router.start()
-  h.chat.download = async () => {}
+  h.chat.download = writeDownload
   register(h, PROJ, 4001)
   await flush()
   await h.chat.inbound(VOICE)

@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { ChatLine } from '../src/brain/chatlog.ts'
 import type { AddonInfo, AddonsPort, ChatLogPort } from '../src/ports.ts'
-import { OWNER, harness } from './helpers/fakes.ts'
+import { writeDownload, OWNER, harness } from './helpers/fakes.ts'
 
 class RecordingLog implements ChatLogPort {
   readonly lines: ChatLine[] = []
@@ -66,8 +66,7 @@ const VOICE = {
 function voiceHarness(addons: AddonsPort) {
   const log = new RecordingLog()
   const h = harness({ chatLog: log, addons })
-  // The voice file is not downloaded in tests: the addon gets a path, which is all it needs.
-  h.chat.download = async () => {}
+  h.chat.download = writeDownload
   return { ...h, log }
 }
 

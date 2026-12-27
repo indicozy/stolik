@@ -3,7 +3,7 @@
 import './helpers/isolate.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { FakeConn, HOME, OWNER, flush, harness, textFrom } from './helpers/fakes.ts'
+import { writeDownload, FakeConn, HOME, OWNER, flush, harness, textFrom } from './helpers/fakes.ts'
 import { tgChat, tgMsg, tgThread, tgUser } from '../src/adapters/chat/tg-ids.ts'
 import type { Inbound } from '../src/brain/chat-types.ts'
 import { ChatError } from '../src/brain/chat-types.ts'
@@ -724,7 +724,7 @@ test('a photo without caption after a /new with text reaches the new session wit
   h.agent.trusted.add(PROJ)
   const old = sessionOf(h.router, 4242)
   wrote(h.router, old, 50)
-  Object.assign(h.chat, { download: async () => {} })
+  Object.assign(h.chat, { download: writeDownload })
   await h.chat.inbound(textFrom('/new hi', { messageId: tgMsg(60), chat: topicChat(100) }))
   assert.ok(h.router.topicNext.has(tgThread(100)), 'the entry is set by /new with text too')
   await h.chat.inbound({ ...textFrom('', { messageId: tgMsg(70), chat: topicChat(100) }), kind: 'photo', fileRef: 'ph1' })

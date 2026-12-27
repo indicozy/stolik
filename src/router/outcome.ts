@@ -8,6 +8,7 @@ import type { SessionRef } from '../brain/messages-types.ts'
 import type { Session } from '../brain/sessions.ts'
 import { currentTrace, newTraceId, runTraced } from '../brain/observe.ts'
 import type { Router } from './core.ts'
+import { crashPoint } from './crashpoint.ts'
 import { emit } from './log.ts'
 
 export type Outcome = 'delivered' | 'queued' | 'command' | 'addon' | 'refused' | 'dropped' | 'failed'
@@ -81,6 +82,16 @@ export function settleNotDelivered(router: Router, m: Inbound, reason = 'not_del
 // Runs `work` and then settles the message as `outcome` if nothing has settled it (the branch's default).
 export async function settleAfter(router: Router, m: Inbound, outcome: Outcome, fields: OutcomeFields, work: Promise<unknown>): Promise<void> {
   await work
+  settleDefault(router, m, outcome, fields)
+}
+
+// The same for work that must not run twice by itself: its step is kept in the message store before it starts, so a start
+// after a crash can tell that it may have run (atRestart in brain/inbox.ts).
+export async function settleStep(router: Router, m: Inbound, step: string, outcome: Outcome, fields: OutcomeFields, work: () => Promise<unknown>): Promise<void> {
+  router.intake?.noteStep(m.intakeKeys ?? [], step)
+  crashPoint('command:after-step')
+  await work()
+  crashPoint('command:after-effect')
   settleDefault(router, m, outcome, fields)
 }
 

@@ -10,7 +10,7 @@ import { bindGroup } from './group.ts'
 import { inboundTarget, topicForThread, topicSessionFor } from '../topics.ts'
 import { closeSession } from '../close.ts'
 import { parseCommandWord } from '../../brain/commands.ts'
-import { openInbound, settle, settleAfter, settleDefault, settleNotDelivered, unsettled } from '../outcome.ts'
+import { openInbound, settle, settleAfter, settleDefault, settleNotDelivered, settleStep, unsettled } from '../outcome.ts'
 import { mostRecentInProject, type Session } from '../../brain/sessions.ts'
 import { words } from '../../brain/words.ts'
 import { parseNewCommand } from '../../brain/topics.ts'
@@ -119,7 +119,7 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
     forwarded: m.forwarded,
   })
   if (decision.action === 'ignore') return settle(router, m, 'dropped', { reason: 'ignored' })
-  if (decision.action === 'bind') return settleAfter(router, m, 'command', { reason: 'bind' }, bindGroup(router, m))
+  if (decision.action === 'bind') return settleStep(router, m, 'command:/bind', 'command', { reason: 'bind' }, () => bindGroup(router, m))
   if (decision.action === 'use-group') {
     const link = router.chat.homeLink?.()
     const at = link ? `: ${link}` : ''
@@ -145,7 +145,7 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
       if (!isOwnerUser(m.fromId, router.ownerId)) return
       const refusal = permissionRefusal(v.behavior, pending)
       if (refusal) return settleAfter(router, m, 'refused', { reason: 'permission' }, say(router, refusal, m.messageId, inboundTarget(router, m)))
-      return settleAfter(router, m, 'command', { reason: 'permission' }, resolvePermission(router, v.requestId, v.behavior))
+      return settleStep(router, m, `command:/${v.behavior}`, 'command', { reason: 'permission' }, () => resolvePermission(router, v.requestId, v.behavior))
     }
   }
   // Own messages only. A voice message is transcribed here (not after routing) so its transcript can be checked
@@ -160,17 +160,17 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
     // General prefixes (design §4.3). In a folder topic only `/new` is parsed (ticket 22).
     if (!inTopic) {
       const found = generalPrefix(router, m, prepared)
-      if (found !== null) return settleAfter(router, m, 'addon', { reason: 'prefix' }, runPrefix(router, found.prefix, m, found.prepared))
+      if (found !== null) return settleStep(router, m, `prefix:${found.prefix.kind}`, 'addon', { reason: 'prefix' }, () => runPrefix(router, found.prefix, m, found.prepared))
     } else if (m.kind === 'text') {
       const start = parseNewCommand(m.text)
       const topicCommand = { reason: 'topic_command' }
-      if (start !== null) return settleAfter(router, m, 'command', topicCommand, startInTopic(router, m, topicThread, start.body))
+      if (start !== null) return settleStep(router, m, 'command:/new', 'command', topicCommand, () => startInTopic(router, m, topicThread, start.body))
       const silentCmd = parseSilentCommand(m.text)
-      if (silentCmd !== null) return settleAfter(router, m, 'command', topicCommand, silentInTopic(router, m, topicThread, silentCmd))
+      if (silentCmd !== null) return settleStep(router, m, 'command:/silent', 'command', topicCommand, () => silentInTopic(router, m, topicThread, silentCmd))
       const closeArg = parseCloseArg(m.text)
-      if (closeArg !== null) return settleAfter(router, m, 'command', topicCommand, closeInTopic(router, m, topicThread, closeArg))
-      if (isResumeCommand(m.text)) return settleAfter(router, m, 'command', topicCommand, resumeInTopic(router, m, topicThread))
-      if (isOcCommand(m.text)) return settleAfter(router, m, 'command', topicCommand, ocInTopic(router, m, topicThread))
+      if (closeArg !== null) return settleStep(router, m, 'command:/close', 'command', topicCommand, () => closeInTopic(router, m, topicThread, closeArg))
+      if (isResumeCommand(m.text)) return settleStep(router, m, 'command:/resume', 'command', topicCommand, () => resumeInTopic(router, m, topicThread))
+      if (isOcCommand(m.text)) return settleStep(router, m, 'command:/oc', 'command', topicCommand, () => ocInTopic(router, m, topicThread))
     }
     if (m.kind === 'text' && m.text.trim() !== '' && !isCommandText(m.text)) {
       // Group mode: a plain General message is not an answer to a pending ask; only a reply to the ask or a message in
@@ -180,7 +180,7 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
         ? { inTopic: (a: PendingAsk) => topic !== undefined && topic.cwd !== null && topic.cwd === a.session.cwd }
         : null
       const ask = findTextTarget([...router.asks.values()], m.replyToId, group)
-      if (ask) return settleAfter(router, m, 'command', { reason: 'ask' }, answerAskText(router, ask, m.text.trim()))
+      if (ask) return settleStep(router, m, 'command:answer', 'command', { reason: 'ask' }, () => answerAskText(router, ask, m.text.trim()))
     }
   }
   if (inTopic) return settleAfter(router, m, 'refused', { reason: 'topic' }, routeToTopic(router, m, topicThread, prepared))
@@ -213,7 +213,7 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
     case 'error':
       return settleAfter(router, m, 'refused', { reason: 'error' }, say(router, route.text, m.messageId))
     case 'command':
-      return settleAfter(router, m, 'command', { reason: route.cmd }, runCommand(router, route.cmd, m, now, route.arg))
+      return settleStep(router, m, `command:/${route.cmd}`, 'command', { reason: route.cmd }, () => runCommand(router, route.cmd, m, now, route.arg))
     case 'session':
       return deliver(router, route.session, m, route.content, prepared)
     case 'spawn':

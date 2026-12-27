@@ -7,7 +7,9 @@ import type { IntakeFn } from '../../src/brain/chat-types.ts'
 import { REACTION_EMOJI, TELEGRAM_CAPABILITIES, toChatError } from '../../src/adapters/chat/telegram.ts'
 import type { TranscriptMeta } from '../../src/brain/resume.ts'
 import { ChunkSendError } from '../../src/brain/outbound-queue.ts'
-import { existsSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { ISOLATED_ROOT } from './isolate.ts'
 import { ChatError, type ChatErrorKind, type ButtonPress, type Capabilities, type ChatEvent, type Inbound, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type MessageId } from '../../src/brain/chat-types.ts'
 import type { StartupOutcome } from '../../src/adapters/tmux.ts'
 import type { IdleAlert, IdleState } from '../../src/brain/away.ts'
@@ -489,11 +491,11 @@ export class FakeStore implements StorePort {
   }
 
   inboxPath(fileName: string): string {
-    return `/fake/inbox/${fileName}`
+    return join(ISOLATED_ROOT, 'fake-inbox', fileName)
   }
 
   attachmentPath(fileName: string): string {
-    return `/fake/attachments/${fileName}`
+    return join(ISOLATED_ROOT, 'fake-attachments', fileName)
   }
 
   attachmentExists(_fileName: string): boolean {
@@ -854,6 +856,12 @@ export class FakeLogger implements Logger {
 }
 
 // A router wired to fakes. Call `start()` on it before driving messages. `chatLog` is optional: without it nothing is logged.
+// A download that works: the file is there when it ends, as with a real chat app.
+export async function writeDownload(_ref: string, dest: string): Promise<void> {
+  mkdirSync(dirname(dest), { recursive: true })
+  writeFileSync(dest, 'bytes')
+}
+
 // STOLIK_TEST_INBOX=shadow runs any test file with the message store on. Every message must then end in a settled row or
 // wait with a reason; one that does not fails the test process.
 function suiteIntake(chat: FakeChat): Intake | undefined {

@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import { basename } from 'node:path'
 import type { MessageId, ThreadId } from '../src/brain/chat-types.ts'
 import { saveNow } from '../src/router/send.ts'
-import { DISCORD_GUILD, DISCORD_OWNER, FakeConn, HOME, flush, harness, textFrom } from './helpers/fakes.ts'
+import { writeDownload, DISCORD_GUILD, DISCORD_OWNER, FakeConn, HOME, flush, harness, textFrom } from './helpers/fakes.ts'
 
 const PROJ = `${HOME}/proj`
 const LOBBY_CHANNEL = '100000000000000002'
@@ -41,8 +41,9 @@ test('media: an owner photo and a document reach the session with a file path, a
   const topic = topicOf(chat)
   const topicChannel = topic.slice('dc:'.length)
   const fetched: string[] = []
-  chat.download = async (_fileRef: string, dest: string) => {
-    fetched.push(dest)
+  chat.download = async (fileRef: string, dest: string) => {
+    fetched.push(dest.replace(/\.part$/, ''))
+    await writeDownload(fileRef, dest)
   }
   const chatRef = { kind: 'home' as const, id: DISCORD_GUILD, thread: topic }
 
