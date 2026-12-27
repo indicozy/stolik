@@ -6,6 +6,9 @@ import { join } from 'node:path'
 import { chatLogRoot, currentTgConfig, STATE_DIR, type TgConfig } from '../config.ts'
 import { DB_FILE, ReadOnlyStore } from '../adapters/store-sqlite.ts'
 import { readTail } from '../adapters/files.ts'
+import { openMessages } from '../adapters/messages-sqlite.ts'
+import { next } from '../brain/inbox.ts'
+import type { InboxRow } from '../brain/messages-types.ts'
 import { localDay, localTime, parseJsonl, type ChatLine } from '../brain/chatlog.ts'
 import { parseSince } from '../brain/observe.ts'
 import type { MessageId } from '../brain/chat-types.ts'
@@ -18,6 +21,7 @@ export const CHAT_CUT_CHARS = 500
 
 export type ChatQuery =
   | { cmd: 'get'; id: MessageId; chain: number }
+  | { cmd: 'pending' }
   | { cmd: 'recent'; n: number; session: string | null; grep: string | null; sinceMs: number | null; full: boolean }
 
 // The internal chat number of a supergroup id ("tg:-100…" or "-100…"), without the -100 prefix; null for anything else.
@@ -112,6 +116,7 @@ export function parseChatArgs(args: string[]): ChatQuery | string {
     if (id === null) return 'usage: stolik chat get <id|tg:id|t.me link> [--chain N]'
     return { cmd: 'get', id, chain }
   }
+  if (sub === 'pending' && rest.length === 0) return { cmd: 'pending' }
   if (sub === 'recent') {
     const q = { cmd: 'recent' as const, n: 20, session: null as string | null, grep: null as string | null, sinceMs: null as number | null, full: false }
     for (let i = 0; i < rest.length; i++) {
@@ -154,7 +159,7 @@ export function parseChatArgs(args: string[]): ChatQuery | string {
     }
     return q
   }
-  return 'usage: stolik chat get <id|tg:id|t.me link> [--chain N] | stolik chat recent [-n 20] [--session NAME] [--grep TEXT] [--since 2h] [--full]'
+  return 'usage: stolik chat get <id|tg:id|t.me link> [--chain N] | stolik chat recent [-n 20] [--session NAME] [--grep TEXT] [--since 2h] [--full] | stolik chat pending'
 }
 
 // The message with this id. The newest line wins when a file holds two lines with one id.
@@ -264,6 +269,16 @@ export function chatGetLines(root: string, id: MessageId, chain: number): string
   return lines
 }
 
+// The messages the router has not finished with, oldest first: when each came, its id, what it waits for, for which
+// session, and the start of its text.
+export function pendingLines(rows: readonly InboxRow[]): string[] {
+  return rows.map((r) => {
+    const text = 'text' in r.payload ? r.payload.text.replace(/\s+/g, ' ') : '(tap)'
+    const session = r.target?.name ? ` ${r.target.name}` : ''
+    return `${localDay(r.receivedAt)} ${localTime(r.receivedAt)} ${r.messageId ?? r.intakeKey} ${r.reason ?? r.state}${session}: ${text.length > 80 ? `${text.slice(0, 80)}…` : text}`
+  })
+}
+
 // ---------- command ----------
 
 export function runChatCommand(args: string[], out: (s: string) => void, err: (s: string) => void): number {
@@ -271,6 +286,14 @@ export function runChatCommand(args: string[], out: (s: string) => void, err: (s
   if (typeof q === 'string') {
     err(q)
     return 2
+  }
+  if (q.cmd === 'pending') {
+    const store = openMessages(STATE_DIR, { next, readOnly: true })
+    const lines = pendingLines(store.open())
+    store.close()
+    if (lines.length === 0) out('No open messages.')
+    lines.forEach(out)
+    return 0
   }
   let root: string
   try {

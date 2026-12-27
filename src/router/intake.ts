@@ -1,10 +1,13 @@
 // The intake: every chat update gets a unique key and is written to the message store (messages.db) before anything else
 // happens to it. Mode "off": no store, no file. Mode "shadow": the store keeps every update the adapter lets through, and
-// what the owner sees does not change. The adapter calls `intake` for each update, and the router calls `settle` with the
-// keys once the update has been handed on.
-import { openMessages } from '../adapters/messages-sqlite.ts'
+// what the owner sees does not change. The adapter calls `intake` for each update, the router notes what becomes of it, and
+// calls `settle` with its keys when it is done with it.
+import { openMessages, StateError } from '../adapters/messages-sqlite.ts'
 import { next } from '../brain/inbox.ts'
-import type { IntakeItem, IntakeVerdict, MessagesStore } from '../brain/messages-types.ts'
+import type {
+  InboxRow, IntakeItem, IntakeVerdict, MessagesStore, PreparedMessage, SessionRef, WaitReason,
+} from '../brain/messages-types.ts'
+import type { Outcome } from './outcome.ts'
 import type { IntakeFn } from '../brain/chat-types.ts'
 
 export type IntakeMode = 'off' | 'shadow'
@@ -20,7 +23,27 @@ export type IntakeDeps = {
   fatal: (reason: string) => void
 }
 
-export type Intake = { intake: IntakeFn; settle: (keys: string[]) => void; close: () => void }
+export type Intake = {
+  intake: IntakeFn
+  // What the session gets is known (the file is here, the voice note is text).
+  notePrepared: (keys: readonly string[], p: PreparedMessage) => void
+  // How the message ended, or what it waits for (see outcome.ts).
+  noteOutcome: (keys: readonly string[], outcome: Outcome, f: { reason?: string; target?: SessionRef }) => void
+  settle: (keys: string[]) => void
+  endOldRows: () => number
+  close: () => void
+}
+
+// The reasons outcome.ts gives for a message that waits, as the store keeps them.
+export const WAIT_STARTING = 'session starting'
+export const WAIT_CHOICE = 'waiting for a session choice'
+export const WAIT_HELD = 'held by gate'
+const WAITS: Record<string, WaitReason> = { [WAIT_STARTING]: 'starting', [WAIT_CHOICE]: 'needs-choice', [WAIT_HELD]: 'held' }
+
+// The outcome of a row that was open when the router stopped.
+const CUT_OFF = 'restart'
+
+const NO_TARGET: SessionRef = { agent: 'claude', name: '', cwd: '', backendSessionId: null, spawnToken: null, key: null }
 
 export const BAD_ITEM_NOTICE = 'I could not store this message; send it again.'
 
@@ -108,7 +131,16 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps): Intake {
     } catch (e) {
       return isDiskError(e) ? diskFailure(key, e) : badItem(item, e)
     }
-    if (v.settled && !v.fresh) {
+    if (!v.fresh && rows.has(key)) {
+      deps.log(`intake: duplicate ${key}, already being handled`)
+      return 'drop'
+    }
+    if (!v.fresh && v.settled) {
+      // The last run ended before it was done with this update, so the chat app sends it again: it must be handled.
+      if (store.get(v.id)?.outcome === CUT_OFF) {
+        deps.log(`intake: ${key} was cut off by the last stop, handled again`)
+        return 'handle'
+      }
       deps.log(`intake: duplicate ${key}, already settled`)
       return 'drop'
     }
@@ -116,40 +148,116 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps): Intake {
     return 'handle'
   }
 
-  function settleRow(id: number): void {
-    const now = deps.now()
-    let row = store.get(id)
-    if (row === null || SETTLED.has(row.state)) return
-    if (row.state === 'received') {
-      store.apply(id, { event: { t: 'prepared' } }, now)
-      row = store.get(id)
-    }
-    if (row?.state === 'prepared' || row?.state === 'routed') {
-      store.apply(id, { event: { t: 'done', outcome: 'shadow' } }, now)
-    } else if (row?.state === 'waiting') {
-      // A queued message: its session is starting. It ends here as shadow; the queue in the router still delivers it.
-      store.apply(id, { event: { t: 'drop' }, set: { outcome: 'shadow' } }, now)
+  // Runs a change on the rows of an update. Never throws: a failure is logged and ignored, a disk failure is handled as in
+  // intake.
+  function guarded(keys: readonly string[], what: string, change: () => void): void {
+    if (broken) return
+    try {
+      change()
+    } catch (e) {
+      if (isDiskError(e)) diskFailure(keys[0] ?? '', e)
+      else deps.log(`intake: ${what} of ${keys[0]} not kept: ${reasonOf(e)}`)
     }
   }
 
-  // Never throws: a failed settle is logged and ignored, a disk failure is handled as in intake.
-  function settle(keys: string[]): void {
-    for (const key of keys) {
-      const id = rows.get(key)
-      if (id === undefined) continue
+  // The row of an update. An album has one row per file: the first leads, and the others end in it.
+  function leadRow(keys: readonly string[]): number | null {
+    const [lead, ...rest] = keys
+    const id = lead === undefined ? undefined : rows.get(lead)
+    if (id === undefined) return null
+    for (const key of rest) {
+      const other = rows.get(key)
+      if (other === undefined) continue
+      if (store.get(other)?.state === 'received') store.apply(other, { event: { t: 'merge', into: id } }, deps.now())
       rows.delete(key)
-      if (broken) continue
-      try {
-        settleRow(id)
-      } catch (e) {
-        if (isDiskError(e)) {
-          diskFailure(key, e)
-        } else {
-          deps.log(`intake: settle of ${key} failed, ignored: ${reasonOf(e)}`)
-        }
-      }
+    }
+    return id
+  }
+
+  // Moves a row on to `until`, through the states between. A row the owner's choice or a tap moves on is past its age limit.
+  function moveTo(id: number, until: 'prepared' | 'routed', target: SessionRef): InboxRow | null {
+    for (let step = 0; step < 6; step++) {
+      const row = store.get(id)
+      if (row === null || SETTLED.has(row.state) || row.state === until || row.state === 'routed') return row
+      const now = deps.now()
+      if (row.state === 'received') store.apply(id, { event: { t: 'prepared' } }, now)
+      else if (row.state === 'prepared' || row.reason === 'needs-choice') store.apply(id, { event: { t: 'routed', target } }, now)
+      else resumeRow(id, now)
+    }
+    return store.get(id)
+  }
+
+  function resumeRow(id: number, now: number): void {
+    try {
+      store.apply(id, { event: { t: 'resume' } }, now)
+    } catch (e) {
+      if (!(e instanceof StateError)) throw e
+      store.apply(id, { event: { t: 'send-now' } }, now)
     }
   }
 
-  return { intake, settle, close: () => store.close() }
+  function endRow(id: number, kind: 'done' | 'refuse', outcome: string): void {
+    const now = deps.now()
+    if (store.get(id)?.state === 'received') store.apply(id, { event: { t: 'prepared' } }, now)
+    const state = store.get(id)?.state
+    if (state === 'waiting') store.apply(id, { event: { t: 'drop' }, set: { outcome } }, now)
+    else if (state === 'prepared' && kind === 'refuse') store.apply(id, { event: { t: 'refuse', reason: outcome } }, now)
+    else if (state === 'prepared' || state === 'routed') store.apply(id, { event: { t: 'done', outcome } }, now)
+  }
+
+  function notePrepared(keys: readonly string[], p: PreparedMessage): void {
+    guarded(keys, 'the prepared text', () => {
+      const id = leadRow(keys)
+      if (id !== null && store.get(id)?.state === 'received') store.apply(id, { event: { t: 'prepared' }, set: { prepared: p } }, deps.now())
+    })
+  }
+
+  function noteOutcome(keys: readonly string[], outcome: Outcome, f: { reason?: string; target?: SessionRef }): void {
+    guarded(keys, `outcome ${outcome}`, () => {
+      const id = leadRow(keys)
+      if (id === null) return
+      const target = f.target ?? NO_TARGET
+      const wait = outcome === 'queued' ? WAITS[f.reason ?? ''] : undefined
+      if (outcome === 'delivered') {
+        if (moveTo(id, 'routed', target)?.state === 'routed') store.apply(id, { event: { t: 'handed', repeat: false } }, deps.now())
+      } else if (outcome === 'queued') {
+        if (wait === undefined) throw new Error(`no wait reason for "${f.reason}"`)
+        moveTo(id, wait === 'needs-choice' ? 'prepared' : 'routed', target)
+        store.wait(id, wait, f.target?.name ?? null, deps.now())
+      } else if (outcome === 'command' || outcome === 'addon') {
+        endRow(id, 'done', f.reason ? `${outcome}: ${f.reason}` : outcome)
+      } else {
+        endRow(id, 'refuse', f.reason ? `${outcome}: ${f.reason}` : outcome)
+      }
+      const state = store.get(id)?.state
+      if (state !== undefined && SETTLED.has(state) && keys[0] !== undefined) rows.delete(keys[0])
+    })
+  }
+
+  // The router is done with an update: a row that waits stays open with its reason, and any other row ends here.
+  function settle(keys: string[]): void {
+    guarded(keys, 'the end', () => {
+      const id = leadRow(keys)
+      const row = id === null ? null : store.get(id)
+      if (id === null || row === null || row.state === 'waiting') return
+      if (keys[0] !== undefined) rows.delete(keys[0])
+      if (SETTLED.has(row.state)) return
+      if (row.kind !== 'press') deps.log(`intake: ${keys[0]} ended without an outcome`)
+      endRow(id, 'done', row.kind === 'press' ? 'tap' : 'none')
+    })
+  }
+
+  // The rows an earlier run left open. Nothing is sent again in "shadow": they are said in the log and ended.
+  function endOldRows(): number {
+    const old = store.open()
+    guarded(['old rows'], 'the end', () => {
+      for (const r of old) {
+        deps.log(`intake: open at the last stop: ${r.intakeKey} ${r.state}${r.reason ? ` (${r.reason})` : ''}`)
+        endRow(r.id, 'done', CUT_OFF)
+      }
+    })
+    return old.length
+  }
+
+  return { intake, notePrepared, noteOutcome, settle, endOldRows, close: () => store.close() }
 }

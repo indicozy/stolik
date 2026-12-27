@@ -42,6 +42,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "test:crash": "node --test --experimental-strip-types test/crash*.test.ts",
+    "test:inbox": "STOLIK_TEST_INBOX=shadow npm test",
     "test": "node --test --experimental-strip-types test/*.test.ts && python3 -I -m unittest discover -s ml -p 'test_*.py' && python3 -I -m unittest discover -s test -p 'test_usage_*.py'",
     "prepack": "npm run build"
   },

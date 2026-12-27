@@ -1,6 +1,8 @@
 // In-memory ports for router tests (plan S11). No network, no files, no real timers: every port records what the
 // router asked for, and the test drives inbound messages, socket messages and the clock by hand.
-import type { Intake } from '../../src/router/intake.ts'
+import { makeIntake, type Intake } from '../../src/router/intake.ts'
+import { openMessages } from '../../src/adapters/messages-sqlite.ts'
+import { next } from '../../src/brain/inbox.ts'
 import type { IntakeFn } from '../../src/brain/chat-types.ts'
 import { REACTION_EMOJI, TELEGRAM_CAPABILITIES, toChatError } from '../../src/adapters/chat/telegram.ts'
 import type { TranscriptMeta } from '../../src/brain/resume.ts'
@@ -309,6 +311,9 @@ export class FakeChat implements ChatPort {
   }
 
   private intakeFn: IntakeFn | null = null
+  // Tests use the same message id again for new messages: every update gets a key of its own then.
+  uniqueKeys = false
+  private keyCount = 0
   setIntake(fn: IntakeFn): void {
     this.intakeFn = fn
   }
@@ -345,7 +350,8 @@ export class FakeChat implements ChatPort {
       const albumKey = m.album ? `fake:a:${m.messageId}` : null
       const files = m.album ?? [{ messageId: m.messageId }]
       const kind = m.kind === 'edited' ? 'edit' as const : 'message' as const
-      const keys = files.map((f) => `fake:${kind}:${full.chat.id}:${f.messageId}`)
+      const once = this.uniqueKeys ? `:${++this.keyCount}` : ''
+      const keys = files.map((f) => `fake:${kind}:${full.chat.id}:${f.messageId}${once}`)
       const verdicts = files.map((f, i) => this.intakeFn!({ kind, intakeKey: keys[i]!, inbound: { ...full, messageId: f.messageId }, albumKey }))
       if (verdicts.includes('drop')) return
       full.intakeKeys = keys
@@ -357,7 +363,7 @@ export class FakeChat implements ChatPort {
     if (!this.callbackFn) throw new Error('router has not started')
     const full: ButtonPress = { ...c, chat: c.chat ?? { kind: 'dm', id: '' as ChatId, thread: null } }
     if (this.intakeFn) {
-      const key = `fake:press:${c.pressId}`
+      const key = `fake:press:${c.pressId}${this.uniqueKeys ? `:${++this.keyCount}` : ''}`
       if (this.intakeFn({ kind: 'press', intakeKey: key, press: full }) === 'drop') return
       full.intakeKeys = [key]
     }
@@ -848,6 +854,21 @@ export class FakeLogger implements Logger {
 }
 
 // A router wired to fakes. Call `start()` on it before driving messages. `chatLog` is optional: without it nothing is logged.
+// STOLIK_TEST_INBOX=shadow runs any test file with the message store on. Every message must then end in a settled row or
+// wait with a reason; one that does not fails the test process.
+function suiteIntake(chat: FakeChat): Intake | undefined {
+  if (process.env.STOLIK_TEST_INBOX !== 'shadow') return undefined
+  chat.uniqueKeys = true
+  const bad = (text: string): void => {
+    process.stderr.write(`message store: ${text}\n`)
+    process.exitCode = 1
+  }
+  const log = (m: string): void => {
+    if (/ended without an outcome|not kept/.test(m)) bad(m)
+  }
+  return makeIntake(openMessages(':memory:', { next }), { now: () => Date.now(), log, notice: bad, alert: bad, fatal: bad })
+}
+
 export function harness(opts: {
   groupId?: ChatId | null; ownerUserId?: string; chatLog?: ChatLogPort; addons?: AddonsPort; e2e?: E2e
   startWhenNoSession?: boolean; quotaRefusal?: () => Promise<string | null>; claudeModel?: string | null
@@ -887,7 +908,8 @@ export function harness(opts: {
   const audit = new FakeAudit()
   const logger = new FakeLogger()
   const ml: Pick<MlPort, 'transcribe' | 'close'> = { transcribe: async () => '', close: () => {} }
-  if (opts.intake) chat.setIntake(opts.intake.intake)
+  const intake = opts.intake ?? suiteIntake(chat)
+  if (intake) chat.setIntake(intake.intake)
   const router = new Router({
     ownerId: opts.ownerUserId ?? OWNER,
     groupId: opts.groupId ?? null,
@@ -898,7 +920,7 @@ export function harness(opts: {
     outboundFiles: opts.outboundFiles,
     idleCloseMinutes: opts.idleCloseMinutes,
     closeButton: opts.closeButton,
-    intake: opts.intake,
+    intake,
     maxSpawnedSessions: opts.maxSpawnedSessions,
     socketPath: '/fake/router.sock',
     chat,

@@ -19,6 +19,8 @@ import { say, sayStatus } from './send.ts'
 import { inboundTarget } from './topics.ts'
 import { dropTopicNext, SPAWN_TIMEOUT_MS, type Prepared, type SpawnQueue } from './shared.ts'
 import { flowOf, logStart, settle } from './outcome.ts'
+import { WAIT_STARTING } from './intake.ts'
+import type { SessionRef } from '../brain/messages-types.ts'
 import { hasDeliverableBody, type Session } from './state.ts'
 import type { Router } from './core.ts'
 import type { AcquireResult } from './backends.ts'
@@ -111,6 +113,11 @@ export type StartChoice = { profile?: string; readOnly?: boolean }
 
 // `real` is the resolved project folder (a realpath, see resolveProject). The profile names the engine (claude, opencode)
 // and its model; a read-only start runs the engine's plan mode. Returns the tmux session name when one was started, else null.
+// The session a start will make, as the message store names it.
+function startingRef(q: SpawnQueue): SessionRef {
+  return { agent: q.agent, name: q.project, cwd: q.real, backendSessionId: null, spawnToken: q.token, key: null }
+}
+
 export async function spawnFor(
   router: Router,
   project: string,
@@ -124,7 +131,7 @@ export async function spawnFor(
   const queued = router.spawns.get(real)
   if (queued) {
     queued.items.push({ m, content, prepared })
-    settle(router, m, 'queued', { session: project, reason: 'session starting' })
+    settle(router, m, 'queued', { session: project, reason: WAIT_STARTING, target: startingRef(queued) })
     await sayStatus(router, `${project} is still starting; your message will be delivered when it connects.`, m.messageId, inboundTarget(router, m))
     return null
   }
@@ -156,7 +163,7 @@ export async function spawnFor(
   const spec: StartSpec = { project, dir: real, profile: startingProfile(router, profile), readOnly: start.readOnly === true || profile.readOnly, spawnToken: token }
   const q: SpawnQueue = { startedAt: router.clock.now(), project, real, agent: profile.engine, tmuxName: '', items: [{ m, content, prepared }], timer: null, token, panePid: null, spec, profile: profile.name }
   router.spawns.set(real, q)
-  settle(router, m, 'queued', { session: project, reason: 'session starting' })
+  settle(router, m, 'queued', { session: project, reason: WAIT_STARTING, target: startingRef(q) })
   dropTopicNext(router, (n) => n.real === real)
   options.onQueued?.(q)
   if (profile.backend) {

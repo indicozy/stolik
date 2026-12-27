@@ -9,7 +9,7 @@ import { MESSAGES_FILE, openMessages } from '../src/adapters/messages-sqlite.ts'
 import type { ChatId, MessageId } from '../src/brain/chat-types.ts'
 import { next } from '../src/brain/inbox.ts'
 import type { InboxRow, IntakeItem, MessagesStore } from '../src/brain/messages-types.ts'
-import { makeIntake, openIntake } from '../src/router/intake.ts'
+import { WAIT_CHOICE, WAIT_STARTING, makeIntake, openIntake } from '../src/router/intake.ts'
 import { parseTgConfig } from '../src/config.ts'
 import { tgChat, tgMsg, tgThread } from '../src/adapters/chat/tg-ids.ts'
 import { FakeConn, flush, harness, textFrom } from './helpers/fakes.ts'
@@ -19,10 +19,10 @@ const T0 = 1_800_000_000_000
 const DM = 'tg:1' as ChatId
 const GROUP = 'tg:-1001' as ChatId
 
-function setup(s: MessagesStore = openMessages(':memory:', { next, now: () => T0 })) {
+function setup(s: MessagesStore = openMessages(':memory:', { next, now: () => T0 }), now: () => number = () => T0) {
   const calls = { logs: [] as string[], notices: [] as string[], alerts: [] as string[], fatals: [] as string[] }
   const intake = makeIntake(s, {
-    now: () => T0,
+    now,
     log: (m) => calls.logs.push(m),
     notice: (t) => calls.notices.push(t),
     alert: (t) => calls.alerts.push(t),
@@ -31,11 +31,11 @@ function setup(s: MessagesStore = openMessages(':memory:', { next, now: () => T0
   return { s, intake, calls }
 }
 
-test('the same update twice is one row; a second delivery is handled while open and dropped once settled', () => {
+test('the same update twice is one row, and only the first is handled, before and after its end', () => {
   const { s, intake, calls } = setup()
   const item = message('tg:m:-1001:5', '5')
   assert.equal(intake.intake(item), 'handle')
-  assert.equal(intake.intake(item), 'handle')
+  assert.equal(intake.intake(item), 'drop')
   assert.equal(s.open().length, 1)
   intake.settle(['tg:m:-1001:5'])
   assert.equal(intake.intake(item), 'drop')
@@ -55,7 +55,7 @@ test('a message number in a DM and in a group is two rows', () => {
 test('the same edit update twice is one row', () => {
   const { s, intake } = setup()
   assert.equal(intake.intake(edit('tg:e:9', '5', 'first')), 'handle')
-  assert.equal(intake.intake(edit('tg:e:9', '5', 'first')), 'handle')
+  assert.equal(intake.intake(edit('tg:e:9', '5', 'first')), 'drop')
   assert.equal(s.open().length, 1)
 })
 
@@ -66,10 +66,10 @@ test('two edits of one message in one second are two rows', () => {
   assert.equal(s.open().length, 2)
 })
 
-test('a known open press is handled again, and one row is kept', () => {
+test('a press that is being handled is not handled twice', () => {
   const { s, intake } = setup()
   assert.equal(intake.intake(press('dc:c:77', '5')), 'handle')
-  assert.equal(intake.intake(press('dc:c:77', '5')), 'handle')
+  assert.equal(intake.intake(press('dc:c:77', '5')), 'drop')
   assert.equal(s.open().length, 1)
 })
 
@@ -127,23 +127,75 @@ test('settling an album of three settles every file row', () => {
   intake.settle(keys)
   for (const id of ids) {
     const row = s.get(id)
-    assert.equal(row?.state, 'done')
-    assert.equal(row?.outcome, 'shadow')
+    assert.equal(row?.state, id === ids[0] ? 'done' : 'merged')
+    assert.equal(row?.mergedInto, id === ids[0] ? null : ids[0])
     assert.notEqual(row?.settledAt, null)
   }
 })
 
-test('a message that is only queued (its session is starting) settles as shadow', () => {
+const KEY = 'tg:m:-1001:9'
+const states = (s: MessagesStore, id = 1) => [s.get(id)?.state, s.get(id)?.reason, s.get(id)?.outcome]
+
+test('a delivered message keeps its text and its session, and ends as handed', () => {
   const { s, intake } = setup()
-  assert.equal(intake.intake(message('tg:m:-1001:9', '9', 'hi', GROUP)), 'handle')
-  const id = s.open()[0]!.id
-  s.apply(id, { event: { t: 'prepared' }, set: { prepared: { body: 'hi', meta: {} } } }, T0)
-  s.apply(id, { event: { t: 'routed', target: SESSION } }, T0)
-  s.wait(id, 'starting', null, T0)
-  intake.settle(['tg:m:-1001:9'])
-  const row = s.get(id)
-  assert.equal(row?.outcome, 'shadow')
-  assert.notEqual(row?.settledAt, null)
+  intake.intake(message(KEY, '9'))
+  intake.notePrepared([KEY], { body: 'hi', meta: { user: 'o' } })
+  intake.noteOutcome([KEY], 'delivered', { target: SESSION })
+  intake.settle([KEY])
+  assert.deepEqual(states(s), ['handed', null, null])
+  assert.deepEqual([s.get(1)?.prepared?.body, s.get(1)?.target], ['hi', SESSION])
+})
+
+test('a message for a session that is starting stays open with its reason, then ends with the start', () => {
+  for (const [outcome, end] of [['delivered', ['handed', null, null]], ['failed', ['dropped', null, 'failed: start failed']], ['command', ['dropped', null, 'command: start failed']]] as const) {
+    const { s, intake } = setup()
+    intake.intake(message(KEY, '9'))
+    intake.notePrepared([KEY], { body: 'hi', meta: {} })
+    intake.noteOutcome([KEY], 'queued', { reason: WAIT_STARTING, target: SESSION })
+    intake.settle([KEY])
+    assert.deepEqual(states(s), ['waiting', 'starting', null])
+    intake.noteOutcome([KEY], outcome, { reason: 'start failed', target: SESSION })
+    assert.deepEqual(states(s), end)
+  }
+})
+
+test('a choice made late is kept as delivered, and a choice that starts a session waits for the start', () => {
+  let at = T0
+  const { s, intake } = setup(undefined, () => at)
+  intake.intake(message(KEY, '9'))
+  intake.notePrepared([KEY], { body: 'hi', meta: {} })
+  intake.noteOutcome([KEY], 'queued', { reason: WAIT_CHOICE })
+  assert.deepEqual(states(s), ['waiting', 'needs-choice', null])
+  at += 60 * 60_000
+  intake.noteOutcome([KEY], 'queued', { reason: WAIT_STARTING, target: SESSION })
+  assert.deepEqual(states(s), ['waiting', 'starting', null])
+  intake.noteOutcome([KEY], 'delivered', { target: SESSION })
+  assert.deepEqual(states(s), ['handed', null, null])
+  assert.deepEqual(s.waits(1).map((w) => w.reason), ['needs-choice', 'starting'])
+})
+
+test('a refusal keeps why, and a message the router lost track of is said in the log', () => {
+  const { s, intake, calls } = setup()
+  intake.intake(message(KEY, '9'))
+  intake.noteOutcome([KEY], 'refused', { reason: 'locked' })
+  assert.deepEqual(states(s), ['refused', null, 'refused: locked'])
+  intake.intake(message('tg:m:-1001:10', '10'))
+  intake.settle(['tg:m:-1001:10'])
+  assert.deepEqual(states(s, 2), ['done', null, 'none'])
+  assert.ok(calls.logs.some((l) => l.includes('tg:m:-1001:10 ended without an outcome')))
+})
+
+test('rows left open by the last run are said and ended at the next start', () => {
+  const { s, intake } = setup()
+  intake.intake(message(KEY, '9'))
+  intake.noteOutcome([KEY], 'queued', { reason: WAIT_STARTING, target: SESSION })
+  intake.intake(message('tg:m:-1001:10', '10'))
+  const again = setup(s)
+  assert.equal(again.intake.endOldRows(), 2)
+  assert.deepEqual(s.open(), [])
+  assert.ok(again.calls.logs.some((l) => l.includes(`${KEY} waiting (starting)`)))
+  // The chat app sends an update again when the router died in the middle of it.
+  assert.equal(again.intake.intake(message('tg:m:-1001:10', '10')), 'handle')
 })
 
 test('off makes no file; shadow opens the store in the state folder', () => {
@@ -176,14 +228,12 @@ async function routerWith(s: MessagesStore = openMessages(':memory:', { next, no
   return { ...made, ...h }
 }
 
-test('through the router: a message is stored, handled, and its row settles as shadow', async () => {
+test('through the router: a message is stored and its row ends with its outcome', async () => {
   const { s, chat } = await routerWith()
   await chat.inbound(textFrom('hello', { messageId: tgMsg(10) }))
   const rows = rowsOf(s)
   assert.equal(rows.length, 1)
-  assert.equal(rows[0]?.state, 'done')
-  assert.equal(rows[0]?.outcome, 'shadow')
-  assert.notEqual(rows[0]?.settledAt, null)
+  assert.deepEqual([rows[0]?.state, rows[0]?.reason], ['waiting', 'needs-choice'], 'no session is open: the owner picks')
 })
 
 test('through the router: the same update twice is handled once', async () => {
@@ -194,7 +244,7 @@ test('through the router: the same update twice is handled once', async () => {
   assert.ok(calls.logs.some((l) => l.startsWith('intake: duplicate')), 'the second delivery is dropped as a duplicate')
 })
 
-test('through the router: a handler that throws still settles its row, and the error goes on', async () => {
+test('through the router: a handler that throws still ends its row, and the error goes on', async () => {
   const { s, chat, router } = await routerWith()
   // The first thing the owner's message does is record its trace: failing there fails the handler.
   ;(router.chatTrace as unknown as { set: () => void }).set = () => {
@@ -203,24 +253,22 @@ test('through the router: a handler that throws still settles its row, and the e
   await assert.rejects(chat.inbound(textFrom('hello', { messageId: tgMsg(10) })), /handler failed/)
   const rows = rowsOf(s)
   assert.equal(rows.length, 1)
-  assert.equal(rows[0]?.outcome, 'shadow')
+  assert.equal(rows[0]?.outcome, 'none')
   assert.notEqual(rows[0]?.settledAt, null)
 })
 
-test('through the router: an album of three settles three rows', async () => {
+test('through the router: an album of three is one message, with its files merged into the first row', async () => {
   const { s, chat } = await routerWith()
   const album = [10, 11, 12].map((n) => ({ messageId: tgMsg(n), kind: 'photo' as const }))
   await chat.inbound({ ...textFrom('three', { messageId: tgMsg(10) }), kind: 'photo', album })
   const rows = rowsOf(s)
   assert.equal(rows.length, 3)
-  for (const row of rows) {
-    assert.equal(row.outcome, 'shadow')
-    assert.notEqual(row.settledAt, null)
-  }
+  assert.deepEqual(rows.slice(1).map((x) => [x.state, x.mergedInto]), [['merged', rows[0]?.id], ['merged', rows[0]?.id]])
+  assert.notEqual(rows[0]?.settledAt, null)
 })
 
 const HOME_GROUP = -1001234567890
-test('through the router: a message for a session that is starting settles', async () => {
+test('through the router: a message for a session that is starting waits for it', async () => {
   const { s, chat, router, agent, platform } = await routerWith(undefined, HOME_GROUP)
   const PROJ = `${process.env.HOME ?? '/home'}/proj`
   platform.dirs.add(PROJ)
@@ -234,8 +282,7 @@ test('through the router: a message for a session that is starting settles', asy
   await flush()
   assert.ok(router.spawns.get(PROJ), 'the message is queued for the starting session')
   const row = rowsOf(s).find((r) => r.messageId === tgMsg(70))
-  assert.equal(row?.outcome, 'shadow')
-  assert.notEqual(row?.settledAt, null)
+  assert.deepEqual([row?.state, row?.reason, row?.target?.name], ['waiting', 'starting', 'proj'])
 })
 
 test('through the router: a bad item gives one notice, and the next message is handled', async () => {
@@ -263,14 +310,13 @@ test('through the router: a bad item gives one notice, and the next message is h
   assert.equal(calls.notices.length, 1)
   const rows = rowsOf(real)
   assert.equal(rows[0]?.state, 'refused')
-  assert.equal(rows[1]?.state, 'done')
-  assert.equal(rows[1]?.outcome, 'shadow')
+  assert.equal(rows[1]?.reason, 'needs-choice')
 })
 
 test('through the router: a tap is stored and settled, and stopping the router closes the store', async () => {
   const { s, chat, router } = await routerWith()
   await chat.callback({ pressId: 'p1', data: 'x', message: tgMsg(1), from: 'tg:1' as never })
-  assert.deepEqual(rowsOf(s).map((r) => [r.kind, r.outcome]), [['press', 'shadow']])
+  assert.deepEqual(rowsOf(s).map((r) => [r.kind, r.outcome]), [['press', 'tap']])
   await router.stop()
   assert.throws(() => s.get(1), /not open/)
 })

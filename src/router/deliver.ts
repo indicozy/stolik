@@ -12,7 +12,8 @@ import { inboxDir, voiceInboxPath } from './handlers/notes.ts'
 import type { VoiceEcho } from './voice-echo.ts'
 import { sendVoiceEcho, transcribeVoice } from './voice.ts'
 import { emit, errMsg } from './log.ts'
-import { noteProblem, settle, settleNotDelivered } from './outcome.ts'
+import { WAIT_HELD } from './intake.ts'
+import { noteProblem, sessionRef, settle, settleNotDelivered } from './outcome.ts'
 import { SESSION_BACKEND, say, traceInbound } from './send.ts'
 import { inboundTarget, sendTarget } from './topics.ts'
 import { MAX_INBOUND_BYTES, notConnected, metaSafe, type Prepared } from './shared.ts'
@@ -57,9 +58,10 @@ export async function prepare(router: Router, m: Inbound, routed: string): Promi
     if (router.ownerAlias !== null) meta.user = metaSafe(router.ownerAlias)
   }
   if (m.forwarded) meta.forwarded = 'true'
-  if (m.kind === 'text') return { body: routed, meta }
-  const body = await mediaBody(router, m, routed, meta)
-  return body === null ? null : { body, meta }
+  const body = m.kind === 'text' ? routed : await mediaBody(router, m, routed, meta)
+  if (body === null) return null
+  router.intake?.notePrepared(m.intakeKeys ?? [], { body, meta })
+  return { body, meta }
 }
 
 // Where an incoming file is downloaded. With a chat log: a reserved file in its attachments folder (the path relative to
@@ -343,7 +345,7 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
   pushHistory(s, 'user', p.body, router.secrets)
   router.audit.event({ event: 'inbound', session: s.name, kind: m.kind, length: p.body.length, forwarded: m.forwarded, busy })
   track(router, s, m.messageId, busy ? 'queued' : 'seen')
-  settle(router, m, 'delivered', { session: s.name })
+  settle(router, m, 'delivered', { session: s.name, target: sessionRef(s) })
   return true
 }
 
@@ -369,7 +371,7 @@ async function holdForGate(router: Router, s: Session, m: Inbound, p: Prepared):
   if (!hit) return false
   router.holds.put({ sessionKey: s.key, m, p, addon: hit.addon, heldAt: router.clock.now() })
   track(router, s, m.messageId, 'held')
-  settle(router, m, 'queued', { session: s.name, reason: 'held by gate' })
+  settle(router, m, 'queued', { session: s.name, reason: WAIT_HELD, target: sessionRef(s) })
   router.audit.event({ event: 'held', session: s.name, addon: hit.addon, kind: m.kind, length: p.body.length })
   return true
 }

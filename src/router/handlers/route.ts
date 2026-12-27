@@ -8,6 +8,7 @@
 // addon they say which addon would answer it (or "not installed"). New… opens the folder picker. Also the prefix
 // "new <project>:" (startNewFromPrefix) and a profile word such as "oc <project>:" (startProfileFromPrefix). Every decision is audited as a
 // `route` event.
+import { WAIT_CHOICE } from '../intake.ts'
 import { labelOf } from '../../brain/sessions.ts'
 import { basename, join } from 'node:path'
 import type { ButtonPress, Inbound } from '../../brain/chat-types.ts'
@@ -302,9 +303,8 @@ export async function forwardPlain(router: Router, s: Session, m: Inbound, prepa
 // session: New… and the modes only.
 export async function askWhich(router: Router, sessions: Session[], m: Inbound, prepared: Prepared): Promise<void> {
   const ordered = askOrder(sessions)
-  // The message waits for the owner's button tap: queued until a session is chosen (then delivered), else refused.
-  if (ordered.length > 0) settle(router, m, 'queued', { reason: 'waiting for a session choice' })
-  else settle(router, m, 'refused', { reason: 'no session' })
+  // The message waits for the owner's tap: an open session, or New… when there is none.
+  settle(router, m, 'queued', { reason: WAIT_CHOICE })
   const id = newRouteId()
   const text = ordered.length > 0 ? ASK_TEXT : NO_SESSION_TEXT
   const rows = ordered.length > 0 ? routeRows(id, ordered) : idleRows(id)

@@ -3,7 +3,7 @@
 // it sends are laid out for the chat app (buttons capability), their data kept in the host's token table (tokens.ts),
 // and come back as `ax:<token>`, routed to the addon. The request handler is wired in app.ts.
 import { randomUUID } from 'node:crypto'
-import { settle } from './outcome.ts'
+import { openInbound, settle } from './outcome.ts'
 import { basename, join } from 'node:path'
 import type { ButtonPress, Inbound, ReactKind } from '../brain/chat-types.ts'
 import type { Capabilities, ChatId, MessageId, UserId } from '../brain/chat-types.ts'
@@ -241,6 +241,8 @@ export class AddonBridge implements UsagePort {
     // Stored like a message from the chat, under a key of its own: an addon may start two sessions for one message.
     const intakeKey = `int:${addon}:${messageId}:${randomUUID()}`
     if (this.r.intake?.intake({ kind: 'message', intakeKey, inbound: m, albumKey: null }) === 'drop') return { ok: false, error: 'the message could not be stored' }
+    m.intakeKeys = [intakeKey]
+    openInbound(m)
     try {
       await spawnFor(this.r, basename(real), real, m, prompt)
     } finally {

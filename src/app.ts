@@ -149,7 +149,9 @@ function openMessageIntake(
     const store = openIntake(mode, STATE_DIR, { redact: (s) => redact(s, secrets) })
     if (store === null) return undefined
     for (const n of store.notices) say(n)
-    return makeIntake(store, { now: () => Date.now(), log, notice: say, alert: logWarn, fatal })
+    const intake = makeIntake(store, { now: () => Date.now(), log, notice: say, alert: logWarn, fatal })
+    intake.endOldRows()
+    return intake
   } catch (e) {
     logWarn(`message store not opened: ${errMsg(e)}`)
     say(`The message store could not be opened (${errMsg(e)}). Messages are handled without it.`)

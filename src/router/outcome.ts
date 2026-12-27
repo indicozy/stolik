@@ -4,13 +4,20 @@
 // queued message delivered by a register) settles it under the message's own flow (flowOf).
 import type { Inbound } from '../brain/chat-types.ts'
 import type { GateDrop } from '../ports.ts'
+import type { SessionRef } from '../brain/messages-types.ts'
+import type { Session } from '../brain/sessions.ts'
 import { currentTrace, newTraceId, runTraced } from '../brain/observe.ts'
 import type { Router } from './core.ts'
 import { emit } from './log.ts'
 
 export type Outcome = 'delivered' | 'queued' | 'command' | 'addon' | 'refused' | 'dropped' | 'failed'
 
-export type OutcomeFields = { session?: string; reason?: string }
+// `target` is for the message store only; it is not logged.
+export type OutcomeFields = { session?: string; reason?: string; target?: SessionRef }
+
+export function sessionRef(s: Session): SessionRef {
+  return { agent: s.agent, name: s.name, cwd: s.cwd, backendSessionId: s.backendSessionId, spawnToken: s.backendKey ?? null, key: String(s.key) }
+}
 
 type Slot = { trace: string; any: boolean; final: boolean; queued: boolean; problem: string | null }
 const slots = new WeakMap<Inbound, Slot>()
@@ -49,6 +56,7 @@ export function settle(router: Router, m: Inbound, outcome: Outcome, fields: Out
     s.final = true
   }
   s.any = true
+  router.intake?.noteOutcome(m.intakeKeys ?? [], outcome, fields)
   const extra: Record<string, string> = {}
   if (fields.session !== undefined) extra.session = fields.session
   if (fields.reason !== undefined) extra.reason = fields.reason
