@@ -15,6 +15,7 @@ import { goOnLate, SAME_SESSION_MS, SESSIONS_BACK_MS } from '../src/router/repla
 import { FakeConn, FakeStore, flush, harness, textFrom, writeDownload } from './helpers/fakes.ts'
 import { SqliteStore } from '../src/adapters/store-sqlite.ts'
 import { sandboxPaths } from './helpers/store-contract.ts'
+import { press } from './helpers/messages-contract.ts'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -760,11 +761,6 @@ function addonsOf(general: () => Promise<unknown>, reply: () => Promise<boolean>
 const buttonData = (text: string, rows: Array<Array<{ text: string; data: string }>> | undefined): string =>
   rows?.flat().find((b) => b.text === text)?.data ?? ''
 
-// The notice that asks the owner, and its keyboard rows.
-function askedNotice(h: H, words: string) {
-  return h.chat.sent.find((m) => m.text.includes(words))
-}
-
 test('a choice that ends in a read-only start stays a read-only start: after a crash during it, Retry gives the one read-only start', async () => {
   const s = newStore()
   const first = await run(s)
@@ -888,3 +884,18 @@ for (const step of ['command:answer', 'command:/allow', 'command:/deny']) {
     assert.equal(s.open().length, 0, 'the row ends after the notice')
   })
 }
+
+// A button tap cut off by a restart is told once, and its row ends: the sweeps and the next restart do not say it again.
+test('a button tap cut off by a restart is told once, and its row ends', async () => {
+  const s = newStore()
+  const first = await run(s)
+  first.intake.intake(press('dc:c:77', '5'))
+  const h = await run(s, { late: 11 * MIN })
+  await pass(h, SESSIONS_BACK_MS)
+  await pass(h, 5 * MIN)
+  const h2 = await run(s, { late: 11 * MIN })
+  await pass(h2, SESSIONS_BACK_MS)
+  const said = [...h.chat.sent, ...h2.chat.sent].filter((m) => m.text.includes('cut off a button'))
+  assert.equal(said.length, 1, 'one notice')
+  assert.equal(s.open().filter((r) => r.kind === 'press').length, 0, 'no open press row')
+})
