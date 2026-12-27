@@ -111,6 +111,9 @@ export function validPid(v: unknown): number | null {
   return typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : null
 }
 
+// ctl commands that a Claude session may not send (see gateMessage).
+const GATED_FROM_SESSION = new Set(['unlock', 'pair', 'pair_confirm'])
+
 export type Gate = { ok: true } | { ok: false; reason: string; reply?: object }
 
 // Decides whether one socket message is dispatched. `peer` is the connection's pid, or null when unknown (then the
@@ -128,9 +131,10 @@ export function gateMessage(
       return { ok: false, reason: `${String(msg.t)}: claudePid ${claimed} is not the caller or its parent (caller ${peer})` }
     }
   }
-  // Unlock is refused from inside a Claude session, so a session cannot lift the kill switch it is under. Lock is allowed.
-  if (msg.t === 'ctl' && msg.cmd === 'unlock' && peer !== null && checks.isClaudeSession(peer)) {
-    return { ok: false, reason: 'ctl unlock refused: caller runs inside a Claude session', reply: { t: 'ctl_result', ok: false, error: 'unlock refused from inside a Claude session' } }
+  // Unlock and pairing are refused from inside a Claude session, so a session cannot lift the kill switch it is under
+  // or make a new owner. Lock is allowed.
+  if (msg.t === 'ctl' && GATED_FROM_SESSION.has(msg.cmd) && peer !== null && checks.isClaudeSession(peer)) {
+    return { ok: false, reason: `ctl ${msg.cmd} refused: caller runs inside a Claude session`, reply: { t: 'ctl_result', ok: false, error: `${msg.cmd} refused from inside a Claude session` } }
   }
   return { ok: true }
 }

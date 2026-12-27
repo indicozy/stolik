@@ -88,6 +88,16 @@ test('gateMessage: ctl unlock from inside a Claude session is refused with a rep
   assert.equal(gateMessage({ t: 'ctl', cmd: 'unlock' }, null, { claimHolds: always, isClaudeSession: always }).ok, true, 'unknown peer: as before')
 })
 
+test('gateMessage: pair and pair_confirm from inside a Claude session are refused with a reply; a shell outside Claude may pair', () => {
+  for (const cmd of ['pair', 'pair_confirm']) {
+    const inside = gateMessage({ t: 'ctl', cmd }, 100, { claimHolds: always, isClaudeSession: always })
+    assert.equal(inside.ok, false, `${cmd} from a session`)
+    assert.equal(inside.ok === false && inside.reply && (inside.reply as any).ok, false, `${cmd} reply is a failure`)
+    assert.equal(gateMessage({ t: 'ctl', cmd }, 100, { claimHolds: always, isClaudeSession: never }).ok, true, `${cmd} from a shell`)
+    assert.equal(gateMessage({ t: 'ctl', cmd }, null, { claimHolds: always, isClaudeSession: always }).ok, true, `${cmd}, unknown peer: as before`)
+  }
+})
+
 // ---- a real connection (Linux) ---------------------------------------------
 
 const onLinux = process.platform === 'linux'
