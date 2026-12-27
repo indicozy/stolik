@@ -41,6 +41,7 @@ export type ParentMsg = {
   refuseSends: boolean
   registerNow: boolean
   registerToken: string | null
+  burst: boolean
 }
 export type ChildMsg = { t: 'hello' } | { t: 'settled' }
 

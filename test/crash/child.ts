@@ -7,6 +7,7 @@ import { appendFileSync, existsSync, mkdirSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { SqliteStore } from '../../src/adapters/store-sqlite.ts'
 import { tgMsg } from '../../src/adapters/chat/tg-ids.ts'
+import { KeyedSerial } from '../../src/adapters/chat/telegram.ts'
 import { makeIntake, openIntake, type Intake } from '../../src/router/intake.ts'
 import { FakeConn, flush, harness, textFrom, writeDownload } from '../helpers/fakes.ts'
 import { JOURNAL_FILE, type ChildMsg, type FakeUpdate, type JournalRec, type ParentMsg } from './world.ts'
@@ -121,6 +122,11 @@ async function run(m: ParentMsg): Promise<void> {
   }
   const h = harness({ intake, store, ml })
   now = () => h.clock.now()
+  // The real chat hands every inbound message, new or requeued, to one queue per chat and topic (telegram.ts receive).
+  // The fake chat would call the handler at once, so a new message could overtake a recovered one; the same queue here.
+  const serial = new KeyedSerial()
+  const onInbound = h.chat.onInbound.bind(h.chat)
+  h.chat.onInbound = fn => onInbound(m => serial.run(`${m.chat.id}|${m.chat.thread ?? ''}`, () => fn(m)))
   if (m.startAt !== null && m.startAt > h.clock.now()) h.clock.advance(m.startAt - h.clock.now())
 
   // The outside world is recorded before the router can reach it. The real calls still run, so the fakes keep their state.
@@ -147,6 +153,12 @@ async function run(m: ParentMsg): Promise<void> {
     if (m.registerNow) h.clock.setTimer(() => register(h, spec.spawnToken, 4343), REGISTER_AFTER_START_MS)
     return name
   }
+  // A stop of a session's process (stopClaude in close.ts) is a SIGTERM to its pid; the SIGKILL after it is the same stop.
+  const signal = h.platform.signal.bind(h.platform)
+  h.platform.signal = (pid, sig) => {
+    if (sig === 'SIGTERM') journal({ t: 'killed', name: `pid ${pid}`, at: now() })
+    return signal(pid, sig)
+  }
   const killSession = h.agent.killSession.bind(h.agent)
   h.agent.killSession = name => {
     journal({ t: 'killed', name, at: now() })
@@ -164,14 +176,18 @@ async function run(m: ParentMsg): Promise<void> {
 
   // The updates go one at a time. Each one is journaled as given, then handed to the chat, and the handling is waited
   // for before the next one.
+  // A burst: every update is handed in at once, as the chat does (intake at once, handling in the queue).
   const chain = (async () => {
+    const handled: Promise<void>[] = []
     for (const u of items) {
       journal({ t: 'given', id: u.id, at: now() })
       const inbound = u.voice
         ? textFrom('', { messageId: tgMsg(u.id), kind: 'voice', fileRef: 'f1' })
         : textFrom(u.text, { messageId: tgMsg(u.id) })
-      await h.chat.inbound(inbound)
+      if (m.burst) handled.push(h.chat.inbound(inbound))
+      else await h.chat.inbound(inbound)
     }
+    await Promise.all(handled)
   })()
   chain.catch(e => {
     process.stderr.write(`update feed failed: ${String(e)}\n`)

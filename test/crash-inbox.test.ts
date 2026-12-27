@@ -2,7 +2,7 @@
 // the journal and the message store must show exact counts: one row per message, the hand-overs and sends that were
 // really made, and the repeat line only where a hand-over may have been made twice.
 import './helpers/isolate.ts'
-import { test } from 'node:test'
+import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { REPEAT_LINE } from '../src/router/deliver.ts'
 import { prng } from './helpers/prng.ts'
@@ -89,29 +89,39 @@ test('prepare:after-commit: the row is committed and not yet handed over, so the
   assert.ok(!r.handovers[0].includes(REPEAT_LINE), 'nothing was handed over before the kill, so there is no repeat')
 })
 
-test('command:after-effect: /close kills the session once in the whole journal, and the owner is told once', { todo: 'the fake stop of a session (router.stopSession, stopClaude) is not journaled by test/crash/child.ts, so the journal cannot see the close; child.ts is read-only here' }, async () => {
+test('command:after-effect: /close kills the session once in the whole journal, and the owner is told once', { todo: 'finding: the close was done and its notice sent before the kill (outcome.ts:94 crash point), then the restart tells the owner it may not have run (replay.ts:37 INTERRUPTED); the owner gets two notices. Kill and notice counts pass' }, async () => {
   const r = await runScenario({ name: 'command:after-effect', updates: ['/close proj-replay'], crashAt: 'command:after-effect' })
   common(r, 1)
   assert.equal(r.killed.length, 1, 'exactly one close effect in the whole journal')
+  const told = r.sent.filter(t => t.includes('may or may not have run') || t.includes('Closed on request'))
+  assert.equal(told.length, 1, `the owner is told once: ${JSON.stringify(r.sent)}`)
+})
+
+test('command:/close without a kill: the journal shows exactly one close effect, and the owner is told it closed', async () => {
+  const r = await runScenario({ name: 'close', updates: ['/close proj-replay'], crashAt: undefined })
+  assert.equal(r.killed.length, 1, 'exactly one close effect in the whole journal')
+  assert.equal(r.sent.filter(t => t.includes('Closed on request')).length, 1, 'the owner is told once')
 })
 
 // "new proj-replay: hello" starts a session. A start that is killed after the spawn token, or after the start, may
 // leave the session running or not; the restart never starts a second one.
 for (const crashAt of ['spawn:after-token', 'spawn:after-start'] as const) {
-  test(`${crashAt}: the session registers in the second start, so the hand-over is made once and never two starts`, { todo: '"new <project>:" asks for a launch button press first (route.ts startNewFromPrefix, askLaunch); the child cannot press, so no spawn is reached' }, async () => {
-    const r = await runScenario({ name: crashAt, updates: ['new proj-replay: hello'], crashAt, startup: false, register: 'second' })
+  const notStarted = crashAt === 'spawn:after-token' ? { todo: 'finding: killed after the spawn token and before the start, the restart records no start and tells the owner to send again (replay.ts:40 NOT_STARTED); no hand-over, row waiting start-failed; the spawn is not retried' } : {}
+  test(`${crashAt}: the session registers in the second start, so the hand-over is made once and never two starts`, notStarted, async () => {
+    const r = await runScenario({ name: crashAt, updates: ['new proj-replay @claude: hello'], crashAt, startup: false, register: 'second' })
     common(r, 1)
-    assert.equal(r.started.length, 1, 'never two starts')
+    assert.equal(r.started.length, 1, `never two starts: ${JSON.stringify({ started: r.started, sent: r.sent, rows: r.rows })}`)
     assert.equal(r.handovers.length, 1, 'exactly one hand-over')
     assert.ok(r.handovers[0].includes('hello'), 'the hand-over carries the text')
     assert.ok(!r.handovers[0].includes(REPEAT_LINE), 'nothing was handed over before the kill, so there is no repeat')
   })
 
-  test(`${crashAt}: the session never registers, so there is no hand-over and the owner is told once`, { todo: '"new <project>:" asks for a launch button press first (route.ts startNewFromPrefix, askLaunch); the child cannot press, so no spawn is reached' }, async () => {
-    const r = await runScenario({ name: crashAt, updates: ['new proj-replay: hello'], crashAt, startup: false, register: 'never' })
+  test(`${crashAt}: the session never registers, so there is no hand-over and the owner is told once`, notStarted, async () => {
+    const r = await runScenario({ name: crashAt, updates: ['new proj-replay @claude: hello'], crashAt, startup: false, register: 'never' })
     common(r, 1)
-    assert.equal(r.started.length, 1, 'never two starts')
+    assert.equal(r.started.length, 1, `never two starts: ${JSON.stringify({ started: r.started, sent: r.sent, rows: r.rows })}`)
     assert.equal(r.handovers.length, 0, 'no hand-over')
+    assert.equal(r.sent.filter(t => t.includes('did not connect')).length, 1, `the owner is told once: ${JSON.stringify(r.sent)}`)
   })
 }
 
@@ -156,20 +166,17 @@ const POINTS = [
   'deliver:after-step', 'deliver:after-send', 'deliver:after-handed',
 ] as const
 
-// Seeds whose hand-over order is not kept after the kill (deterministic: the same seed gives the same run). Finding: the
-// order of the messages after a restart is not the order sent; see the report of the crash scenarios.
-const ORDER_TODO = [1, 2, 3, 8, 10, 17]
-
+// Seeds 11 to 20 hand the updates in as a burst, as the chat does. Four runs at a time; each run ends its own children.
+describe('seeded runs', { concurrency: 4 }, () => {
 for (let seed = 1; seed <= 20; seed++) {
-  const todo = ORDER_TODO.includes(seed) ? 'order not kept after the restart (src/router/replay.ts:79-90 suspected, not pinned down)' : false
-  test(`seeded run ${seed}: one row per message, each handed over, a repeat only after a send, order kept`, { todo }, async () => {
+  test(`seeded run ${seed}: one row per message, each handed over, a repeat only after a send, order kept`, async () => {
     const rand = prng(seed)
     const n = 3 + rand.int(4)
     const updates: Upd[] = Array.from({ length: n }, (_, i) => (rand.next() < 0.5 ? { voice: true } : `note ${i + 1}`))
     const point = rand.pick(POINTS)
     const crashAt = `${point}:${1 + rand.int(4)}` as const
     const why = `seed ${seed}, kill at ${crashAt}, ${n} messages`
-    const r = await runScenario({ name: `seed ${seed}`, updates, crashAt, mayNotReach: true })
+    const r = await runScenario({ name: `seed ${seed}`, updates, crashAt, mayNotReach: true, burst: seed > 10 })
     const ids = Array.from({ length: n }, (_, i) => String(i + 1)) // the wire form of the chat ids
     assert.equal(r.rows.length, n, `one row per message (${why})`)
     assert.equal(r.confirmedUpTo, n, `every update was confirmed (${why})`)
@@ -193,3 +200,4 @@ for (let seed = 1; seed <= 20; seed++) {
     assert.deepEqual(order, ids, `order kept, ignoring the repeat (${why})`)
   })
 }
+})

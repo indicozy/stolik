@@ -22,7 +22,7 @@ export type Upd = string | { voice: true }
 // every send of the second start. `startup: false`: no session of the folder is registered at the first start, so a text
 // such as "new proj-replay: ..." starts one. `register`: in which child a started session registers (default 'first').
 // `thirdStart`: a third normal start after the second. `mayNotReach`: the kill point may not be passed; then it is a
-// normal run.
+// normal run. `burst`: the updates are handed in at once, not one after the other, as the chat takes them in.
 export type Scenario = {
   name: string
   updates: Upd[]
@@ -33,11 +33,12 @@ export type Scenario = {
   register?: 'first' | 'second' | 'never'
   thirdStart?: boolean
   mayNotReach?: boolean
+  burst?: boolean
 }
 
 // What one start of a child does: whether the folder's session registers at the start, whether the chat refuses sends,
 // whether a started session registers in this start, and the ms the child was down before it (from the last journal time).
-export type StartPlan = { startup: boolean; refuseSends: boolean; register: 'now' | 'later' | 'never'; gapMs: number }
+export type StartPlan = { startup: boolean; refuseSends: boolean; register: 'now' | 'later' | 'never'; gapMs: number; burst: boolean }
 
 export type RowOut = { id: number; message_id: string; state: string; reason: string | null; step: string | null }
 
@@ -67,9 +68,7 @@ const TIMEOUT_MS = 15_000
 export const RESTART_GAP_MS = 60_000
 
 // The start plan of a start that is not the first: no crash, a normal run.
-const NORMAL: StartPlan = { startup: true, refuseSends: false, register: 'never', gapMs: RESTART_GAP_MS }
-// Children this harness started and has not seen exit.
-const live = new Set<ChildProcess>()
+const NORMAL: StartPlan = { startup: true, refuseSends: false, register: 'never', gapMs: RESTART_GAP_MS, burst: false }
 
 // The XDG folders of a child, inside its state folder. They are made by the caller before the child starts.
 function xdgEnv(stateDir: string): NodeJS.ProcessEnv {
@@ -83,7 +82,8 @@ function xdgEnv(stateDir: string): NodeJS.ProcessEnv {
 
 // Starts one child on the folder and feeds it the updates it has not confirmed yet, until it settles or exits. The
 // environment is built here, from nothing else: no chat token, and the kill point only when asked for.
-export function launchChild(stateDir: string, updates: FakeUpdate[], crashAt?: string, plan: StartPlan = NORMAL): Promise<ChildRun> {
+// `live`: the children of the caller that have not exited yet; the caller ends them.
+export function launchChild(stateDir: string, updates: FakeUpdate[], crashAt?: string, plan: StartPlan = NORMAL, live = new Set<ChildProcess>()): Promise<ChildRun> {
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH ?? '',
     HOME: process.env.HOME ?? '',
@@ -133,6 +133,7 @@ export function launchChild(stateDir: string, updates: FakeUpdate[], crashAt?: s
           registerNow: plan.register === 'now',
           // A session started by an earlier start registers now, with its token, when this start is the one it waits for.
           registerToken: plan.register === 'later' && folded.started.length > 0 ? folded.started[folded.started.length - 1] : null,
+          burst: plan.burst,
         }
         child.send(msg)
       } else if (m.t === 'settled') {
@@ -184,10 +185,13 @@ export async function runScenario(s: Scenario): Promise<Report> {
   const stateDir = makeStateDir()
   const updates: FakeUpdate[] = s.updates.map((u, i) => (typeof u === 'string' ? { id: i + 1, text: u } : { id: i + 1, text: '', voice: true }))
   const register = s.register ?? 'first'
-  const first: StartPlan = { startup: s.startup ?? true, refuseSends: false, register: register === 'first' ? 'now' : 'never', gapMs: RESTART_GAP_MS }
-  const second: StartPlan = { startup: s.startup ?? true, refuseSends: s.refuseSends === true, register: register === 'second' ? 'later' : 'never', gapMs: s.downFor ?? RESTART_GAP_MS }
+  const burst = s.burst === true
+  const first: StartPlan = { startup: s.startup ?? true, refuseSends: false, register: register === 'first' ? 'now' : 'never', gapMs: RESTART_GAP_MS, burst }
+  const second: StartPlan = { startup: s.startup ?? true, refuseSends: s.refuseSends === true, register: register === 'second' ? 'later' : 'never', gapMs: s.downFor ?? RESTART_GAP_MS, burst }
+  // The children of this scenario: only these are ended at its end, so scenarios run at once do not kill each other.
+  const live = new Set<ChildProcess>()
   try {
-    const one = await launchChild(stateDir, updates, s.crashAt, first)
+    const one = await launchChild(stateDir, updates, s.crashAt, first, live)
     const crashed = one.signal === 'SIGKILL'
     if (s.crashAt && !crashed && !s.mayNotReach) {
       throw new Error(`${s.name}: expected SIGKILL at ${s.crashAt}, got ${describe(one)}`)
@@ -197,12 +201,12 @@ export async function runScenario(s: Scenario): Promise<Report> {
       throw new Error(`${s.name}: the child did not settle, got ${describe(one)}`)
     }
     if (crashed) {
-      const two = await launchChild(stateDir, updates, undefined, second)
+      const two = await launchChild(stateDir, updates, undefined, second, live)
       if (!two.settled || two.signal !== null || two.code !== 0) {
         throw new Error(`${s.name}: the restarted child did not settle, got ${describe(two)}`)
       }
       if (s.thirdStart) {
-        const three = await launchChild(stateDir, updates, undefined, { ...NORMAL, startup: second.startup, gapMs: RESTART_GAP_MS })
+        const three = await launchChild(stateDir, updates, undefined, { ...NORMAL, startup: second.startup, gapMs: RESTART_GAP_MS, burst }, live)
         if (!three.settled || three.signal !== null || three.code !== 0) {
           throw new Error(`${s.name}: the third child did not settle, got ${describe(three)}`)
         }
