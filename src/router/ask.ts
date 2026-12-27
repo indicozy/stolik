@@ -3,6 +3,8 @@
 // targeting. The I/O wiring (sending, editing, releasing the hook connection) lives in handlers/ask.ts.
 import type { AskDecision } from '../adapters/channel/protocol.ts'
 import { MINUTE, TG_TEXT_LIMIT, chunkText, redact, type Rows } from './state.ts'
+import { TG_FIT, PERMISSION_CUT_NOTE, PERMISSION_REDACTED_NOTE, PERMISSION_CUT_REFUSAL, PERMISSION_REDACTED_REFUSAL, capWithTail, cutBySender, permissionRedacted } from '../brain/approvals.ts'
+import { measureOf, type Fit } from '../brain/chat-layout.ts'
 import type { MessageId } from '../brain/chat-types.ts'
 
 // A pending ask is released (the terminal dialog takes over) after this long without an answer.
@@ -15,8 +17,6 @@ export const ASK_MAX_OPTIONS = 30
 export const PLAN_FOOTER = '(or reply with feedback to reject and revise)'
 export const ASK_REJECT_MESSAGE = 'The user rejected the plan from Telegram.'
 export const PERM_DENY_MESSAGE = 'The user denied this tool call from Telegram.'
-// Characters of a permission prompt's detail shown in Telegram (the rest is cut, after redaction).
-export const PERM_DETAIL_CHARS = 1500
 
 export type AskOption = { label: string; description: string }
 export type AskQuestion = { question: string; header: string; options: AskOption[]; multiSelect: boolean }
@@ -183,11 +183,11 @@ export function planRows(askId: string): Rows {
   ]]
 }
 
-export function permRows(askId: string): Rows {
-  return [[
-    { text: '✅ Allow', data: `apm:${askId}:y` },
-    { text: '❌ Deny', data: `apm:${askId}:n` },
-  ]]
+// Allow is offered only when the whole request is in the message (`allow`); Deny is always offered.
+export function permRows(askId: string, allow = true): Rows {
+  const deny = { text: '❌ Deny', data: `apm:${askId}:n` }
+  if (!allow) return [[deny]]
+  return [[{ text: '✅ Allow', data: `apm:${askId}:y` }, deny]]
 }
 
 // The plan as Telegram messages: a heading, then the plan, redacted before splitting so a secret across a
@@ -201,11 +201,30 @@ export function planMessages(sessionName: string, plan: string, secrets: readonl
   return chunks
 }
 
-// A permission prompt as one message: the heading, then the detail. The detail is redacted before it is cut, so a
-// secret straddling the cut cannot slip through; the whole message then fits one Telegram message.
-export function permissionMessage(sessionName: string, toolName: string, detail: string, secrets: readonly string[] = [], limit: number = TG_TEXT_LIMIT): string {
-  const shown = fitText(redact(detail, secrets), Math.min(PERM_DETAIL_CHARS, limit))
-  return fitText(`🔐 [${sessionName}] wants to run ${toolName}\n\n${shown}`, limit)
+export type PermissionAsk = { text: string; full: boolean; redacted: boolean }
+
+// A permission prompt as one message: the heading, then the detail, measured with the chat's fit. The detail is redacted
+// before it is cut, so a secret straddling the cut cannot slip through. `full` is true only when the whole request is in
+// the message: not cut by the sender, not redacted, and within the fit. A cut or redacted request notes it at the end
+// (the redacted note last); the caller offers Deny only then.
+export function permissionAsk(sessionName: string, toolName: string, detail: string, secrets: readonly string[] = [], fit: Fit = TG_FIT): PermissionAsk {
+  const body = `🔐 [${sessionName}] wants to run ${toolName}\n\n${redact(detail, secrets)}`
+  const redacted = permissionRedacted({ tool_name: toolName, description: detail, input_preview: '' }, secrets)
+  const cut = cutBySender(detail)
+  const fits = measureOf(body, fit) <= fit.max
+  const full = !cut && !redacted && fits
+  const tail = (cut || !fits ? `\n\n${PERMISSION_CUT_NOTE}` : '') + (redacted ? `\n\n${PERMISSION_REDACTED_NOTE}` : '')
+  return { text: capWithTail(body, tail, fit, fit.max), full, redacted }
+}
+
+// The refusal a hook-path Allow gets when the request is not whole in the chat (null when it may be allowed).
+export function permissionAskRefusal(view: PermissionAsk): string | null {
+  if (view.full) return null
+  return view.redacted ? PERMISSION_REDACTED_REFUSAL : PERMISSION_CUT_REFUSAL
+}
+
+export function permissionMessage(sessionName: string, toolName: string, detail: string, secrets: readonly string[] = [], fit: Fit = TG_FIT): string {
+  return permissionAsk(sessionName, toolName, detail, secrets, fit).text
 }
 
 // ---------- callback data ----------

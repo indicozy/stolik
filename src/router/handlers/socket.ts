@@ -18,7 +18,7 @@ import { closeSession } from '../close.ts'
 import { advance } from '../reactions.ts'
 import { announceTerminated, inTopic, onSessionRegistered, sendTarget } from '../topics.ts'
 import { notifyCrash } from './resume.ts'
-import { detachedSession, markNotification, markPrompt, markStop, notificationText, permissionPromptText, permissionRedacted, firstViewComplete, shouldDeliverReply, stopForwardText, SPAWN_FLUSH_DELAY_MS, validSessionId, type PermissionDetails, type Session } from '../state.ts'
+import { detachedSession, markNotification, markPrompt, markStop, notificationText, permissionPromptText, permissionRedacted, firstViewComplete, chatFit, shouldDeliverReply, stopForwardText, SPAWN_FLUSH_DELAY_MS, validSessionId, type PermissionDetails, type Session } from '../state.ts'
 import type { RecentPerm } from '../shared.ts'
 import type { Router } from '../core.ts'
 import { UNKNOWN_AWAY_NOTE } from '../../brain/away.ts'
@@ -241,7 +241,7 @@ export async function onPermissionRequest(router: Router, conn: SocketConn, msg:
       if (oldest) syncPendingMarker(router, oldest.session.pid)
     }
     // The entry and its marker go in before the send, so a PostToolUse that arrives during the send finds them (finding 18).
-    const shown = firstViewComplete(details, router.secrets)
+    const shown = firstViewComplete(details, router.secrets, chatFit(router.chat), text)
     const entry: PendingPerm = { session: s, messageId: null, text, details, redacted, shown, expanded: false, createdAt: router.clock.now(), reminded: false }
     router.pending.set(requestId, entry)
     syncPendingMarker(router, s.pid)

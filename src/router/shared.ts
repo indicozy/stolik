@@ -73,6 +73,8 @@ export type PendingAsk = {
   reminded: boolean
   // Raised by a session that has a phone turn (hasPhoneTurn): forwarded at the desk too, and kept there PHONE_ASK_HOLD_MS.
   phoneRaised: boolean
+  // A permission request that is not whole in the chat: the reason a hook-path Allow is refused (Deny is still offered).
+  refusal?: string
 }
 
 // A session has a phone turn (Session.phoneTurn): a message from the phone started it, and no desk prompt has ended it.
