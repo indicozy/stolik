@@ -1,4 +1,5 @@
 // Router housekeeping: boot announcement, the periodic sweep, approval reminders and expiry.
+import { dropOldCloseButtons } from './close-button.ts'
 import { RESUME_PENDING_TTL_MS } from '../../brain/resume.ts'
 import { TRACE_KEEP_MS } from '../../brain/observe.ts'
 import { ASK_TTL_MS } from '../ask.ts'
@@ -110,6 +111,7 @@ export function sweep(router: Router): void {
       router.logger.log(`trace map prune failed: ${errMsg(e)}`)
     }
   }
+  dropOldCloseButtons(router)
   // Sessions of non-interactive claude runs are dropped (they exit on their own anyway).
   for (const s of router.registry.list()) {
     // The backend is read before the session leaves the registry (agentFor falls back to Claude for a missing key).

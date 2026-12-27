@@ -1,4 +1,5 @@
 // Router socket handlers: messages from channel servers and hooks (register, reply, permission, hook, notify, ctl).
+import { noteAnswer, offerCloseButton } from './close-button.ts'
 import type { AskMsg, ChClose, ChPermReq, ChRegister, ChReply, ChTurn, HookMsg, NotifyMsg } from '../../adapters/channel/protocol.ts'
 import type { SocketConn } from '../../ports.ts'
 import type { MessageId, SendTarget } from '../../brain/chat-types.ts'
@@ -205,6 +206,7 @@ export async function onReply(router: Router, conn: SocketConn, msg: ChReply): P
     if ('error' in out) return reply({ ok: false, delivered: false, error: out.error })
     const sent = await sendForSession(router, s, text, kind, out.paths, 'reply', 'markdown', level)
     if (sent.deduped) return reply({ ok: false, delivered: false, error: 'not sent: an identical message was already sent in this turn' })
+    if (kind === 'response') noteAnswer(router, s, sent.messageIds)
     reply({ ok: true, delivered: true, messageIds: sent.messageIds.map(wireNum) })
   } catch (e) {
     reply({ ok: false, delivered: false, error: errMsg(e) })
@@ -364,7 +366,7 @@ export async function onTurnEnded(
   let forwarded = false
   if (text) {
     try {
-      await sendForSession(router, s, text, 'response', [], 'hook')
+      noteAnswer(router, s, (await sendForSession(router, s, text, 'response', [], 'hook')).messageIds)
       forwarded = true
     } catch (e) {
       router.logger.log(`stop forward failed: ${errMsg(e)}`)
@@ -375,11 +377,14 @@ export async function onTurnEnded(
   // message queued during the turn (phoneQueued) is still waiting for its own turn: its pendingTg stays, and so does the
   // phone turn; the next Stop clears them.
   const queued = s.phoneQueued && s.pendingTg !== null && !s.pendingTg.replied
+  // Read before the reset: a message of the owner still waits for its turn, so this answer is not the last one.
+  const more = s.phoneQueued || p.keepPending === true
   s.phoneTurn = s.phoneQueued
   s.phoneQueued = false
   s.taskTurn = false
   if (!p.keepPending && !queued) s.pendingTg = null
   advance(router, s, 'stop')
+  offerCloseButton(router, s, more)
 }
 
 // A tool finished. When it is the call of a pending permission prompt of this session, that prompt was answered at the
