@@ -13,6 +13,7 @@ export type TraceSink = {
   recordTrace(r: TraceRecord): void
   tracesForMessage(messageId: MessageId): TraceRecord[]
   pruneTraces(beforeMs: number): void
+  inboundTracesSince(atMs: number): TraceRecord[]
 }
 
 type SendOpts = { replyTo?: MessageId; perm?: PermKeyboard; rows?: Rows; silent?: boolean; priority?: Priority; quiet?: boolean; format?: 'markdown' } & SendTarget

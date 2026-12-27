@@ -23,7 +23,7 @@ import { Router, type DeskPort } from '../../src/router/core.ts'
 import type { E2e } from '../../src/router/e2e.ts'
 import type { ResolvedProfiles } from '../../src/brain/profiles.ts'
 import type { Backends } from '../../src/router/backends.ts'
-import type { AddonsPort, ChatLogPort } from '../../src/ports.ts'
+import type { AddonsPort, ChatLogPort, TraceRecord } from '../../src/ports.ts'
 
 export const OWNER = 'tg:111'
 export const HOME = '/home/u'
@@ -391,6 +391,8 @@ export class FakeChat implements ChatPort {
 
 export class FakeStore implements StorePort {
   liveButtons = ''
+  // The trace map (recordTrace and friends), kept as a plain list.
+  traceList: TraceRecord[] = []
   msgMap = ''
   locked = false
   model: string | null = null
@@ -507,6 +509,25 @@ export class FakeStore implements StorePort {
 
   attachmentExists(_fileName: string): boolean {
     return false
+  }
+
+  // ---------- trace map ----------
+
+  recordTrace(r: TraceRecord): void {
+    this.traceList.push(r)
+  }
+
+  tracesForMessage(messageId: MessageId): TraceRecord[] {
+    return this.traceList.filter((t) => t.messageId === messageId).sort((a, b) => a.at - b.at)
+  }
+
+  // The inbound traces at or after atMs, oldest first (the order of the store's query).
+  inboundTracesSince(atMs: number): TraceRecord[] {
+    return this.traceList.filter((t) => t.dir === 'in' && t.at >= atMs).sort((a, b) => a.at - b.at)
+  }
+
+  pruneTraces(beforeMs: number): void {
+    this.traceList = this.traceList.filter((t) => t.at >= beforeMs)
   }
 }
 
@@ -905,6 +926,8 @@ export function harness(opts: {
   discord?: boolean
   // The opencode desk port for /oc and /close (a stub in the test). Absent: the desk is off.
   desk?: DeskPort
+  // The store the router runs on (a test keeps one across runs). Absent: a new FakeStore.
+  store?: FakeStore
 } = {}): {
   router: Router
   chat: FakeChat
@@ -916,7 +939,7 @@ export function harness(opts: {
   logger: FakeLogger
 } {
   const chat = new FakeChat({ discord: opts.discord === true })
-  const store = new FakeStore()
+  const store = opts.store ?? new FakeStore()
   const platform = new FakePlatform()
   const agent = new FakeAgent()
   const clock = new FakeClock()
@@ -940,6 +963,7 @@ export function harness(opts: {
     socketPath: '/fake/router.sock',
     chat,
     store,
+    traces: store,
     platform,
     agent,
     ml,

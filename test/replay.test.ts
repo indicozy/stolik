@@ -11,7 +11,11 @@ import type { MessagesStore } from '../src/brain/messages-types.ts'
 import { makeIntake, type IntakeMode } from '../src/router/intake.ts'
 import { REPEAT_LINE } from '../src/router/deliver.ts'
 import { SAME_SESSION_MS, SESSIONS_BACK_MS } from '../src/router/replay.ts'
-import { FakeConn, flush, harness, textFrom, writeDownload } from './helpers/fakes.ts'
+import { FakeConn, FakeStore, flush, harness, textFrom, writeDownload } from './helpers/fakes.ts'
+import { SqliteStore } from '../src/adapters/store-sqlite.ts'
+import { sandboxPaths } from './helpers/store-contract.ts'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 const PROJ = `${process.env.HOME ?? '/home'}/proj-replay`
 const GROUP = tgChat(-1001234567890)
@@ -24,11 +28,24 @@ function newStore(): MessagesStore {
   return openMessages(':memory:', { next })
 }
 
-// One run of the router on the store. `late` moves its clock on, as if the stop had lasted that long.
-async function run(s: MessagesStore, opts: { mode?: IntakeMode; late?: number; group?: boolean } = {}) {
+// The trace map of a store: a run is a new router, but its traces stay in the state folder.
+const traceStores = new WeakMap<MessagesStore, FakeStore>()
+function tracesOf(s: MessagesStore): FakeStore {
+  let t = traceStores.get(s)
+  if (!t) {
+    t = new FakeStore()
+    traceStores.set(s, t)
+  }
+  return t
+}
+
+// One run of the router on the store. `late` moves its clock on, as if the stop had lasted that long. `before` changes the
+// fake chat or router before the start.
+async function run(s: MessagesStore, opts: { mode?: IntakeMode; late?: number; group?: boolean; before?: (h: ReturnType<typeof harness>) => void } = {}) {
   let now = (): number => 0
   const intake = makeIntake(s, { now: () => now(), log: () => {}, notice: () => {}, alert: () => {}, fatal: () => {} }, opts.mode ?? 'on')
-  const h = harness({ intake, groupId: opts.group ? GROUP : null })
+  const h = harness({ intake, groupId: opts.group ? GROUP : null, store: tracesOf(s) })
+  opts.before?.(h)
   now = () => h.clock.now()
   h.clock.advance(opts.late ?? 0)
   h.platform.dirs.add(PROJ)
@@ -268,4 +285,146 @@ test('a lock set while the message is being prepared still stops it', async () =
   assert.equal(downloads, 1)
   assert.deepEqual(got(h), [])
   assert.equal(s.open().length, 0)
+})
+
+const HOUR = 60 * MIN
+const gapLines = (h: H): string[] => h.chat.sent.map((m) => m.text).filter((t) => t.includes('did not write its messages'))
+const gapRows = (h: H): string[] => h.chat.sent.map((m) => m.text).filter((t) => t.startsWith('Another version of stolik ran in between. Nothing'))
+
+test('a plain crash is no gap: the open message is handled, and nothing is said about another version', async () => {
+  const s = newStore()
+  const first = await run(s)
+  first.chat.onInbound(() => never)
+  void first.chat.inbound(textFrom('hello', { messageId: tgMsg(10) }))
+  const h = await run(s)
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS)
+  assert.deepEqual(got(h), ['hello'])
+  assert.equal(gapLines(h).length, 0)
+  assert.equal(gapRows(h).length, 0)
+})
+
+test('a trace with no row is a gap: nothing is sent by itself, and the owner is told once', async () => {
+  const s = newStore()
+  const first = await run(s)
+  first.chat.onInbound(() => never)
+  void first.chat.inbound(textFrom('hello', { messageId: tgMsg(10) }))
+  // The other build handled a message and wrote no row for it.
+  tracesOf(s).recordTrace({ messageId: tgMsg(11), dir: 'in', trace: 'other-build', at: first.clock.now() })
+  const h = await run(s)
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS)
+  assert.deepEqual(got(h), [])
+  assert.equal(gapLines(h).length, 1)
+  assert.equal(gapRows(h).length, 1, 'the open message gets its own line, with the gap text')
+  assert.equal(row(s, 10)?.askedAt !== null, true)
+  const again = await run(s)
+  await connect(again)
+  await pass(again, SESSIONS_BACK_MS)
+  assert.deepEqual(got(again), [])
+  assert.equal(gapLines(again).length, 0, 'the owner is not told twice')
+  assert.equal(gapRows(again).length, 0)
+})
+
+test('the same number in another chat with an old row is still a gap', async () => {
+  const s = newStore()
+  const first = await run(s, { group: true })
+  first.chat.onInbound(() => never)
+  void first.chat.inbound(textFrom('old', { messageId: tgMsg(10), chat: { kind: 'home', id: GROUP, thread: tgThread(100) } }))
+  first.clock.advance(HOUR + 5 * MIN)
+  void first.chat.inbound(textFrom('new', { messageId: tgMsg(12) }))
+  // A DM message with the same number as the group's, handled by a build that wrote no row for it.
+  tracesOf(s).recordTrace({ messageId: tgMsg(10), dir: 'in', trace: 'dm-build', at: first.clock.now() })
+  const h = await run(s, { group: true, late: first.clock.now() - 1_700_000_000_000 + 2 * MIN })
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS)
+  assert.deepEqual(got(h), [])
+  assert.equal(gapLines(h).length, 1)
+})
+
+test('a row of the same number from the hour before is not a gap for the trace of that message', async () => {
+  const s = newStore()
+  const first = await run(s)
+  first.chat.onInbound(() => never)
+  void first.chat.inbound(textFrom('hello', { messageId: tgMsg(10) }))
+  first.clock.advance(30 * MIN)
+  void first.chat.inbound(textFrom('again', { messageId: tgMsg(12) }))
+  tracesOf(s).recordTrace({ messageId: tgMsg(10), dir: 'in', trace: 'same-build', at: first.clock.now() })
+  const h = await run(s, { late: 30 * MIN + 2 * MIN })
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS)
+  assert.equal(gapLines(h).length, 0)
+  // The old 'hello' is 32 minutes late: it is said, not sent. Only 'again' goes on.
+  assert.deepEqual(got(h), ['again'])
+})
+
+test('an addon-made message has a row and no inbound trace: no gap', async () => {
+  const s = newStore()
+  const first = await run(s)
+  first.intake.intake({ kind: 'message', intakeKey: 'int:addon:55:x', inbound: textFrom('from addon', { messageId: tgMsg(55) }), albumKey: null })
+  first.chat.onInbound(() => never)
+  void first.chat.inbound(textFrom('hello', { messageId: tgMsg(10) }))
+  const h = await run(s)
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS)
+  assert.equal(gapLines(h).length, 0)
+  assert.equal(h.chat.sent.filter((m) => m.text.includes('did not write')).length, 0)
+})
+
+test('an edit is a row with the message id: its trace is no gap', async () => {
+  const s = newStore()
+  const first = await run(s)
+  first.chat.onInbound(() => never)
+  void first.chat.inbound(textFrom('hello', { messageId: tgMsg(30) }))
+  first.intake.intake({ kind: 'edit', intakeKey: 'edit:30', inbound: textFrom('hello again', { messageId: tgMsg(30) }), albumKey: null })
+  tracesOf(s).recordTrace({ messageId: tgMsg(30), dir: 'in', trace: 'edit', at: first.clock.now() })
+  const h = await run(s)
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS)
+  assert.equal(gapLines(h).length, 0)
+})
+
+test('an update sent again after a crash is no gap', async () => {
+  const s = newStore()
+  const first = await run(s)
+  first.chat.onInbound(() => never)
+  void first.chat.inbound(textFrom('hello', { messageId: tgMsg(40) }))
+  const h = await run(s, { late: 5 * MIN })
+  await connect(h)
+  await h.chat.inbound(textFrom('hello', { messageId: tgMsg(40) }))
+  await pass(h, SESSIONS_BACK_MS)
+  assert.deepEqual(got(h), ['hello'])
+  const third = await run(s, { late: 6 * MIN })
+  await connect(third)
+  await pass(third, SESSIONS_BACK_MS)
+  assert.equal(gapLines(third).length, 0)
+  assert.deepEqual(got(third), [])
+})
+
+test('a notice that failed is told at the next start', async () => {
+  const s = newStore()
+  const first = await run(s)
+  first.chat.onInbound(() => never)
+  void first.chat.inbound(textFrom('old', { messageId: tgMsg(10) }))
+  const failing = await run(s, { late: 11 * MIN, before: (h) => { h.chat.sendText = async () => { throw new Error('chat down') } } })
+  await pass(failing, SESSIONS_BACK_MS)
+  assert.equal(row(s, 10)?.askedAt, null, 'a notice that did not go out is not marked as told')
+  const h = await run(s, { late: 11 * MIN })
+  await pass(h, SESSIONS_BACK_MS)
+  assert.equal(h.chat.sent.filter((m) => m.text.includes('more than 10 minutes old')).length, 1)
+  assert.notEqual(row(s, 10)?.askedAt, null)
+})
+
+test('a store opened and closed next to a messages.db leaves messages.db and its -wal and -shm byte-identical', () => {
+  const box = sandboxPaths('sidecar')
+  try {
+    mkdirSync(box.paths.stateDir, { recursive: true })
+    const files = ['messages.db', 'messages.db-wal', 'messages.db-shm'].map((f) => join(box.paths.stateDir, f))
+    files.forEach((f, i) => writeFileSync(f, Buffer.from(`sidecar file ${i}`)))
+    const before = files.map((f) => readFileSync(f))
+    new SqliteStore(box.paths).close()
+    assert.deepEqual(files.map((f) => readFileSync(f)), before)
+  } finally {
+    box.cleanup()
+  }
 })

@@ -359,6 +359,8 @@ export interface DbStorePort {
   recordTrace(r: TraceRecord): void
   tracesForMessage(messageId: MessageId): TraceRecord[]
   pruneTraces(beforeMs: number): void
+  // The inbound traces at or after atMs, oldest first: the replay check reads them at a start.
+  inboundTracesSince(atMs: number): TraceRecord[]
 
   // Newest first, at most `limit`.
   listRouterDecisions(limit: number): RouterDecisionRecord[]

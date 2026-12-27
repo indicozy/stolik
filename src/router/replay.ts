@@ -9,15 +9,18 @@ import type { AlbumItem, Inbound } from '../brain/chat-types.ts'
 import type { InboxRow, SessionRef } from '../brain/messages-types.ts'
 import type { Session } from '../brain/sessions.ts'
 import { isOwnerUser } from '../brain/approvals.ts'
+import { AUTO_DELIVER_MS } from '../brain/inbox.ts'
+import type { MessagesStore } from '../brain/messages-types.ts'
 import { newTraceId, runTraced } from '../brain/observe.ts'
 import type { Router } from './core.ts'
 import { prepare, send } from './deliver.ts'
 import { onInbound } from './handlers/inbound.ts'
 import { openInbound, settle, settleNotDelivered } from './outcome.ts'
-import { say } from './send.ts'
+import { say, sayChecked } from './send.ts'
 import { LOCK_TEXT, SPAWN_TIMEOUT_MS } from './shared.ts'
 import { hasDeliverableBody, SPAWN_FLUSH_DELAY_MS } from './state.ts'
 import { inboundTarget } from './topics.ts'
+import type { TraceSink } from './traced-chat.ts'
 
 // Sessions that outlived the router connect again within this time (a channel tries at least every 15 s); before it a
 // message would find no session.
@@ -38,10 +41,25 @@ const NOT_STARTED = 'The session that was starting for this did not connect afte
 const NOT_BACK = 'The session this was going to did not come back after the restart. It may have arrived there. Send it again if it is needed.'
 
 const NOT_ASKED = 'A restart dropped this while it waited. Nothing was sent. Send it again if it is still needed.'
+const GAP = 'Another version of stolik ran in between. Nothing was sent by itself. Send it again if it is still needed.'
+const GAP_SUMMARY = 'Another version of stolik ran in between and did not write its messages. The ones listed below were not sent by themselves.'
+
+// A trace has its row within this long before it (same message id, any chat). An older row with the same number is another message.
+const ROW_WINDOW_MS = 60 * 60_000
+
+// A gap: another version of stolik handled a message since the open ones came in, and wrote no row for it. Only the open
+// messages that would still go on by themselves count, so a start that already told the owner does not keep saying it.
+export function gapDetected(messages: MessagesStore, traces: TraceSink | null, now: number): boolean {
+  if (!traces) return false
+  const young = messages.open().filter((r) => r.kind !== 'press' && !(r.state === 'waiting' && r.askedAt !== null) && (r.lateOk || now - r.receivedAt < AUTO_DELIVER_MS))
+  if (young.length === 0) return false
+  const since = Math.min(...young.map((r) => r.receivedAt))
+  return traces.inboundTracesSince(since).some((t) => !messages.hasRowIn(t.messageId, t.at - ROW_WINDOW_MS, t.at))
+}
 
 // What the owner is told about a message that does not go on by itself.
-function whyOf(row: InboxRow): string {
-  if (row.reason === 'stale') return row.isRepeat ? MAYBE_LATE : STALE
+function whyOf(row: InboxRow, gap: boolean): string {
+  if (row.reason === 'stale') return gap ? GAP : row.isRepeat ? MAYBE_LATE : STALE
   if (row.reason === 'starting' || row.reason === 'start-failed') return NOT_STARTED
   if (row.reason === 'not-connected') return NOT_BACK
   return row.reason === 'interrupted' || row.kind === 'press' ? INTERRUPTED : NOT_ASKED
@@ -51,12 +69,14 @@ function whyOf(row: InboxRow): string {
 export function replayAtStart(router: Router): void {
   const intake = router.intake
   if (!intake?.replays) return
+  // Worked out before the rows are claimed: a gap keeps the open messages from going on by themselves.
+  const gap = gapDetected(intake.messages, router.traces, router.clock.now())
   const state: State = { jobs: new Map(), starting: new Map(), startedAt: router.clock.now() }
   states.set(router, state)
   const tell: InboxRow[] = []
   const again: InboxRow[] = []
   const queue: Array<{ id: number; m: Inbound; job: Job }> = []
-  for (const { row, action } of intake.recover()) {
+  for (const { row, action } of intake.recover(gap)) {
     if (action === 'replay') again.push(row)
     else if (action === 'redeliver-labelled') queue.push({ id: row.id, m: inboundOf(row), job: { how: 'repeat', row } })
     else if (row.reason === 'starting' && row.spawnToken !== null) {
@@ -70,7 +90,11 @@ export function replayAtStart(router: Router): void {
     router.chat.requeue?.(m)
   }
   if (state.starting.size > 0) router.clock.setTimer(() => void startsOver(router, state), SPAWN_TIMEOUT_MS)
-  for (const row of tell) void tellOwner(router, row, whyOf(row))
+  if (gap) {
+    router.logger.log(`another version of stolik ran in between: ${tell.length} open message(s) not sent by themselves`)
+    if (tell.length > 0) void say(router, GAP_SUMMARY)
+  }
+  for (const row of tell) void tellOwner(router, row, whyOf(row, gap))
   if (queue.length + tell.length + state.starting.size > 0) {
     router.logger.log(`after the restart: ${queue.length} message(s) handled again, ${state.starting.size} start(s) awaited, ${tell.length} left to the owner`)
   }
@@ -157,8 +181,7 @@ async function tellOwner(router: Router, row: InboxRow, text: string): Promise<v
     return
   }
   const m = inboundOf(row)
-  await say(router, text, m.messageId, inboundTarget(router, m))
-  router.intake?.noteAsked(row.id)
+  if (await sayChecked(router, text, m.messageId, inboundTarget(router, m))) router.intake?.noteAsked(row.id)
 }
 
 function inboundOf(row: InboxRow): Inbound {
