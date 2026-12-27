@@ -152,6 +152,17 @@ async function cmdTrace(args: string[]): Promise<number> {
   return runTraceCommand(args, out, err)
 }
 
+async function cmdUpdate(args: string[]): Promise<number> {
+  const { parseUpdateArgs, realUpdateDeps, runUpdate } = await import('./update.ts')
+  const parsed = parseUpdateArgs(args)
+  if (typeof parsed === 'string') {
+    err(parsed)
+    return 2
+  }
+  const { STATE_DIR } = await import('../config.ts')
+  return runUpdate(parsed, await realUpdateDeps(STATE_DIR, out, err))
+}
+
 async function cmdMigrate(): Promise<number> {
   const { planMigration, runMigration, oldServiceRunning } = await import('./migrate.ts')
   if (planMigration({ home: homedir(), env: process.env }).length === 0) {
@@ -167,7 +178,7 @@ async function cmdMigrate(): Promise<number> {
 }
 
 const USAGE =
-  'usage: stolik setup | migrate | service install|uninstall|status [--name N] [--start|--stop] | addon add|list|remove|consent ... | doctor [--json] | logs [--addon N] [--level L] [--since 10m] [--trace ID] [-f] | trace <traceId|telegramMessageId> | chat get <id|tg:id|t.me link> [--chain N] | chat recent [-n 20] [--session NAME] [--grep TEXT] [--since 2h] [--full]\n'
+  'usage: stolik setup | migrate | update [--now] [--wait MIN] [--rollback] | service install|uninstall|status [--name N] [--start|--stop] | addon add|list|remove|consent ... | doctor [--json] | logs [--addon N] [--level L] [--since 10m] [--trace ID] [-f] | trace <traceId|telegramMessageId> | chat get <id|tg:id|t.me link> [--chain N] | chat recent [-n 20] [--session NAME] [--grep TEXT] [--since 2h] [--full]\n'
 
 export async function runCli(argv: string[]): Promise<number> {
   const [command, ...args] = argv
@@ -176,6 +187,8 @@ export async function runCli(argv: string[]): Promise<number> {
       return cmdSetup(args)
     case 'migrate':
       return cmdMigrate()
+    case 'update':
+      return cmdUpdate(args)
     case 'service':
       return cmdService(args)
     case 'addon':
