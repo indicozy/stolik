@@ -10,7 +10,7 @@ import { ASK_EXPIRE_MS, next } from '../src/brain/inbox.ts'
 import type { MessagesStore } from '../src/brain/messages-types.ts'
 import { makeIntake, type IntakeMode } from '../src/router/intake.ts'
 import { SESSIONS_BACK_MS } from '../src/router/replay.ts'
-import { FakeConn, FakeStore, flush, harness, textFrom } from './helpers/fakes.ts'
+import { FakeAgent, FakeConn, FakeStore, flush, harness, textFrom } from './helpers/fakes.ts'
 
 const PROJ = `${process.env.HOME ?? '/home'}/proj-late`
 const GROUP = tgChat(-1001234567890)
@@ -146,7 +146,8 @@ test('a send-on that fails in the hand-over is said under the message, and the o
   const name = h.router.registry.list()[0]?.name ?? ''
   await pass(h, SESSIONS_BACK_MS)
   const id = row(s, 10)?.id ?? 0
-  s.patch(id, { target: { agent: 'claude', name, cwd: PROJ, backendSessionId: null, spawnToken: null, key: null } }, h.clock.now())
+  // The row names the session it was given to, by its key (a row with no key matches no session now).
+  s.patch(id, { target: { agent: 'claude', name, cwd: PROJ, backendSessionId: null, spawnToken: null, key: String(h.router.registry.list()[0]?.key) } }, h.clock.now())
   const notice = askedNotice(h, 'more than 10 minutes old')
   assert.ok(notice, 'the owner is asked')
   const send = notice.opts?.rows?.[0]?.[0]?.data ?? ''
@@ -216,4 +217,158 @@ test('a late button whose message waited 24 hours is ended with one line, and a 
   assert.equal(h.chat.sent.length, sent, 'a later tap sends nothing')
   assert.equal(h.chat.rowEdits.length, edits, 'a later tap edits nothing')
   assert.equal(got(h).length, delivered, 'a later tap delivers nothing')
+})
+
+// What the owner is told when the session a message was for is gone and its rights are not known.
+const GONE = "The session this was for is gone, and I don't know which rights it had. Send it again to start a new one."
+
+// Every start the fake agent gets, with its StartSpec (not only its argv).
+function recording(): { specs: Array<Parameters<FakeAgent['startSession']>[0]>; before: (h: ReturnType<typeof harness>) => void } {
+  const specs: Array<Parameters<FakeAgent['startSession']>[0]> = []
+  return {
+    specs,
+    before: (h) => {
+      const start = h.agent.startSession.bind(h.agent)
+      h.agent.startSession = async (spec) => {
+        specs.push(spec)
+        return start(spec)
+      }
+    },
+  }
+}
+
+// Sets the session a message was meant for, as the store keeps it across a restart. `start` is left out when undefined.
+function meantFor(s: MessagesStore, n: number, start: { profile: string; readOnly: boolean } | undefined, now: number): void {
+  const r = row(s, n)
+  assert.ok(r, 'the row exists')
+  const target = { agent: 'claude' as const, name: 'proj-late', cwd: PROJ, backendSessionId: null, spawnToken: null, key: null, ...(start ? { start } : {}) }
+  s.patch(r.id, { target }, now)
+}
+
+// An old message with no session to go to: the owner is asked, and the tap is returned.
+async function askedAbout(s: MessagesStore, n: number, start: { profile: string; readOnly: boolean } | undefined, late: number) {
+  const first = await run(s)
+  first.chat.onInbound(() => never)
+  void first.chat.inbound(textFrom('old', { messageId: tgMsg(n) }))
+  await flush()
+  meantFor(s, n, start, first.clock.now())
+  return late
+}
+
+test('Send now for a message meant for a read-only session starts a read-only one', async () => {
+  const s = newStore()
+  await askedAbout(s, 10, { profile: 'claude', readOnly: true }, 11 * MIN)
+  const rec = recording()
+  const h = await run(s, { late: 11 * MIN, before: rec.before })
+  await pass(h, SESSIONS_BACK_MS)
+  const notice = askedNotice(h, 'more than 10 minutes old')
+  assert.ok(notice, 'the owner is asked')
+  await tap(h, notice.opts?.rows?.[0]?.[0]?.data ?? '', notice.id, 'pa1')
+  await flush()
+  assert.equal(rec.specs.length, 1, 'one start')
+  assert.equal(rec.specs[0]?.readOnly, true, 'the start is read-only')
+  assert.deepEqual(h.agent.startedSessions[0]?.extra, ['--permission-mode', 'plan'], 'the argv is plan mode')
+  assert.equal(got(h).filter((c) => c.includes('old')).length, 0, 'nothing is sent before the session connects')
+})
+
+test('a message meant for a read-only session is not given to a connected session with other rights', async () => {
+  const s = newStore()
+  await askedAbout(s, 10, { profile: 'claude', readOnly: true }, 11 * MIN)
+  const h = await run(s, { late: 11 * MIN })
+  await pass(h, SESSIONS_BACK_MS)
+  const notice = askedNotice(h, 'more than 10 minutes old')
+  assert.ok(notice, 'the owner is asked')
+  // A session of this folder that the router did not start with read-only rights.
+  await connect(h, { claudePid: 4242 })
+  await tap(h, notice.opts?.rows?.[0]?.[0]?.data ?? '', notice.id, 'pa2')
+  await flush()
+  assert.equal(got(h).filter((c) => c.includes('old')).length, 0, 'the message is not delivered')
+})
+
+test('a message whose row has no start starts nothing and says the session is gone', async () => {
+  const s = newStore()
+  await askedAbout(s, 10, undefined, 11 * MIN)
+  const h = await run(s, { late: 11 * MIN })
+  await pass(h, SESSIONS_BACK_MS)
+  const notice = askedNotice(h, 'more than 10 minutes old')
+  assert.ok(notice, 'the owner is asked')
+  await tap(h, notice.opts?.rows?.[0]?.[0]?.data ?? '', notice.id, 'pa3')
+  await flush()
+  assert.equal(h.agent.startedSessions.length, 0, 'no start')
+  assert.ok(h.chat.sent.some((m) => m.text === GONE), 'the owner is told')
+  assert.equal(row(s, 10)?.state, 'refused', 'the message is refused')
+})
+
+test('a message whose profile no longer exists starts nothing', async () => {
+  const s = newStore()
+  await askedAbout(s, 10, { profile: 'no-such-profile', readOnly: false }, 11 * MIN)
+  const h = await run(s, { late: 11 * MIN })
+  await pass(h, SESSIONS_BACK_MS)
+  const notice = askedNotice(h, 'more than 10 minutes old')
+  assert.ok(notice, 'the owner is asked')
+  await tap(h, notice.opts?.rows?.[0]?.[0]?.data ?? '', notice.id, 'pa4')
+  await flush()
+  assert.equal(h.agent.startedSessions.length, 0, 'no start')
+  assert.ok(h.chat.sent.some((m) => m.text === GONE), 'the owner is told')
+})
+
+test('another session in the same folder does not get a message meant for a session that is gone', async () => {
+  const s = newStore()
+  await askedAbout(s, 10, undefined, 11 * MIN)
+  const h = await run(s, { late: 11 * MIN })
+  await pass(h, SESSIONS_BACK_MS)
+  const notice = askedNotice(h, 'more than 10 minutes old')
+  assert.ok(notice, 'the owner is asked')
+  await connect(h, { claudePid: 4242 })
+  await tap(h, notice.opts?.rows?.[0]?.[0]?.data ?? '', notice.id, 'pa5')
+  await flush()
+  assert.equal(got(h).filter((c) => c.includes('old')).length, 0, 'the one session in the folder gets nothing')
+})
+
+test('Retry on a start that never connected starts one read-only session, and gives it the message once', async () => {
+  const s = newStore()
+  const first = await run(s, { group: true })
+  await connect(first)
+  await first.chat.inbound(textFrom('/new fix it', { messageId: tgMsg(60), chat: { kind: 'home', id: GROUP, thread: tgThread(100) } }))
+  await flush()
+  meantFor(s, 60, { profile: 'claude', readOnly: true }, first.clock.now())
+  const rec = recording()
+  const h = await run(s, { group: true, before: rec.before })
+  await pass(h, 95_000)
+  const notice = askedNotice(h, 'did not connect after the restart')
+  assert.ok(notice, 'the owner is told')
+  await tap(h, notice.opts?.rows?.[0]?.[0]?.data ?? '', notice.id, 'pa6', { kind: 'home', id: GROUP, thread: tgThread(100) })
+  await flush()
+  assert.equal(rec.specs.length, 1, 'exactly one start')
+  assert.equal(rec.specs[0]?.readOnly, true, 'the start is read-only')
+  assert.equal(rec.specs[0]?.dir, PROJ, 'in the same folder')
+  const token = rec.specs[0]?.spawnToken ?? ''
+  h.agent.receive(new FakeConn(), { t: 'register', claudePid: 4343, cwd: PROJ, spawnToken: token })
+  await flush()
+  await pass(h, SESSIONS_BACK_MS)
+  assert.equal(got(h).filter((c) => c.includes('fix it')).length, 1, 'the message is given once')
+  assert.equal(rec.specs.length, 1, 'still one start')
+})
+
+test('a tap while the router is locked delivers nothing, and the same tap works after the unlock', async () => {
+  const s = newStore()
+  const first = await run(s)
+  first.chat.onInbound(() => never)
+  void first.chat.inbound(textFrom('old', { messageId: tgMsg(10) }))
+  await flush()
+  const h = await run(s, { late: 11 * MIN })
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS)
+  const notice = askedNotice(h, 'more than 10 minutes old')
+  assert.ok(notice, 'the owner is asked')
+  const send = notice.opts?.rows?.[0]?.[0]?.data ?? ''
+  h.router.locked = true
+  await tap(h, send, notice.id, 'pl1')
+  await flush()
+  assert.equal(got(h).filter((c) => c.includes('old')).length, 0, 'nothing is delivered while locked')
+  assert.equal(row(s, 10)?.state, 'waiting', 'the message still waits')
+  h.router.locked = false
+  await tap(h, send, notice.id, 'pl2')
+  await flush()
+  assert.equal(got(h).filter((c) => c.includes('old')).length, 1, 'delivered once after the unlock')
 })

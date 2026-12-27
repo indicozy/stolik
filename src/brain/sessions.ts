@@ -42,6 +42,9 @@ export type Session = {
   agent: AgentKind
   // The profile the router started the session with (see profiles.ts). 'claude' for a session it did not start.
   profile: string
+  // The profile and read-only choice the router started the session with. Unset for a session it did not start, or one
+  // restored from disk without it. (`start` is the process start time, so this is named apart.)
+  startedWith?: { profile: string; readOnly: boolean }
   // The spawn token of the backend slot this session holds (router/backends.ts), set when its router start registers.
   backendKey?: string
   pid: number | null

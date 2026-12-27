@@ -116,7 +116,7 @@ export type StartChoice = { profile?: string; readOnly?: boolean }
 // and its model; a read-only start runs the engine's plan mode. Returns the tmux session name when one was started, else null.
 // The session a start will make, as the message store names it.
 function startingRef(q: SpawnQueue): SessionRef {
-  return { agent: q.agent, name: q.project, cwd: q.real, backendSessionId: null, spawnToken: q.token, key: null }
+  return { agent: q.agent, name: q.project, cwd: q.real, backendSessionId: null, spawnToken: q.token, key: null, start: { profile: q.profile, readOnly: q.spec.readOnly } }
 }
 
 export async function spawnFor(
@@ -299,6 +299,7 @@ export async function flushSpawn(router: Router, s: Session, q: SpawnQueue): Pro
   if (q.resumeOf !== undefined) router.resumingIds.delete(q.resumeOf)
   s.spawned = true
   s.profile = q.profile
+  s.startedWith = { profile: q.profile, readOnly: q.spec.readOnly }
   s.backendKey = q.token
   if (q.tmuxName) router.tmuxBySession.set(s.key, q.tmuxName)
   logStart(router, q.project, q.startedAt, null, s.name)

@@ -17,7 +17,7 @@ export type Outcome = 'delivered' | 'queued' | 'command' | 'addon' | 'refused' |
 export type OutcomeFields = { session?: string; reason?: string; target?: SessionRef; content?: string; repeat?: boolean }
 
 export function sessionRef(s: Session): SessionRef {
-  return { agent: s.agent, name: s.name, cwd: s.cwd, backendSessionId: s.backendSessionId, spawnToken: s.backendKey ?? null, key: String(s.key) }
+  return { agent: s.agent, name: s.name, cwd: s.cwd, backendSessionId: s.backendSessionId, spawnToken: s.backendKey ?? null, key: String(s.key), ...(s.startedWith ? { start: s.startedWith } : {}) }
 }
 
 type Slot = { trace: string; any: boolean; final: boolean; queued: boolean; problem: string | null }

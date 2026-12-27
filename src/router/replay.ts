@@ -146,6 +146,10 @@ export function goOnLate(router: Router, row: InboxRow): void {
   router.chat.requeue?.(m)
 }
 
+const GONE_START = "The session this was for is gone, and I don't know which rights it had. Send it again to start a new one."
+const OTHER_RIGHTS = 'The session this was for has other rights than the message was meant for, so it is not sent. Send it again to start a new one.'
+const OTHER_STARTING = 'Another session is starting in this folder with other rights. Send it again when it is ready.'
+
 // A message the owner sent on from a button. It goes to the session it was being given to, else to a start of its own.
 // An error is thrown to the caller, which logs it and tells the owner under the message.
 async function goLate(router: Router, m: Inbound, row: InboxRow): Promise<void> {
@@ -154,14 +158,33 @@ async function goLate(router: Router, m: Inbound, row: InboxRow): Promise<void> 
   // The reason is read from the row before the tap: the tap's send-now has cleared it in the store.
   if (row.reason === 'interrupted' || !target) return onInbound(router, m, { replay: true })
   const s = sessionOf(router, target)
-  if (s) return give(router, s, m, fresh, fresh.isRepeat)
+  // A message that was meant for a start's rights goes to a session with those rights only.
+  if (s && (!target.start || sameStart(s.startedWith, target.start))) return give(router, s, m, fresh, fresh.isRepeat)
   openInbound(m)
+  if (s) return refuse(router, m, 'other rights', OTHER_RIGHTS)
   if (await refusedNow(router, m)) return
+  // The rights are never guessed: a row without them, or for a profile that is gone, starts nothing.
+  const start = target.start
+  if (!start || !router.profiles.profiles.get(start.profile)) return refuse(router, m, 'start unknown', GONE_START)
+  // A start already queued for the folder joins only when it has the same rights.
+  const queued = router.spawns.get(target.cwd)
+  if (queued && (queued.profile !== start.profile || queued.spec.readOnly !== start.readOnly)) return refuse(router, m, 'other start', OTHER_STARTING)
   const p = fresh.prepared ?? (await prepare(router, m, m.text))
   if (!p) return settleNotDelivered(router, m)
   // Asked again: the download and the transcription take time, and the router may have been locked meanwhile.
   if (await refusedNow(router, m)) return
-  await spawnFor(router, basename(target.cwd), target.cwd, m, p.body, p)
+  await spawnFor(router, basename(target.cwd), target.cwd, m, p.body, p, { profile: start.profile, readOnly: start.readOnly })
+}
+
+// The session a message was meant for has the rights it was started with, or the message is not given to it.
+function sameStart(have: Session['startedWith'], want: NonNullable<SessionRef['start']>): boolean {
+  return have !== undefined && have.profile === want.profile && have.readOnly === want.readOnly
+}
+
+// The message is refused for `reason`, and the owner is told under it.
+async function refuse(router: Router, m: Inbound, reason: string, text: string): Promise<void> {
+  settle(router, m, 'refused', { reason })
+  await say(router, text, m.messageId, inboundTarget(router, m))
 }
 
 async function giveAgain(router: Router, m: Inbound, row: InboxRow): Promise<void> {
@@ -212,6 +235,8 @@ export function claimAwaited(router: Router, s: Session, token: string | null): 
   state.starting.delete(token)
   s.spawned = true
   s.backendKey = token
+  const start = items.find((x) => x.row.target?.start)?.row.target?.start
+  if (start) s.startedWith = start
   router.clock.setTimer(() => void (async () => {
     for (const { m, row } of items) await runTraced(newTraceId(), () => give(router, s, m, row, false), m.messageId)
   })().catch((e: unknown) => router.logger.log(`waiting messages not delivered: ${(e as Error).message}`)), SPAWN_FLUSH_DELAY_MS)
@@ -266,16 +291,14 @@ function albumItem(m: Inbound): AlbumItem {
   return { messageId: m.messageId, kind: m.kind as AlbumItem['kind'], fileRef: m.fileRef, fileName: m.fileName, fileSize: m.fileSize }
 }
 
-// The connected session a message was being given to: the same process, else the same start, else the only one of its
-// kind in the folder.
+// The connected session a message was being given to: the same process in the same folder, else the same start, else the
+// same backend session in the folder. Never the only session of the folder: another session there is not the target.
 function sessionOf(router: Router, t: SessionRef): Session | null {
   const up = router.registry.list().filter((s) => s.agent === t.agent && router.agentFor(s.key).isConnected(s.key))
-  const same = up.find((s) => String(s.key) === t.key) ?? up.find((s) => t.spawnToken !== null && s.backendKey === t.spawnToken)
+  const same = up.find((s) => String(s.key) === t.key && s.cwd === t.cwd) ?? up.find((s) => t.spawnToken !== null && s.backendKey === t.spawnToken)
   if (same) return same
-  const there = up.filter((s) => s.cwd === t.cwd)
-  return t.backendSessionId !== null
-    ? (there.find((s) => s.backendSessionId === t.backendSessionId) ?? null)
-    : there.length === 1 ? (there[0] ?? null) : null
+  if (t.backendSessionId === null) return null
+  return up.find((s) => s.cwd === t.cwd && s.backendSessionId === t.backendSessionId) ?? null
 }
 
 function pause(router: Router, ms: number): Promise<void> {

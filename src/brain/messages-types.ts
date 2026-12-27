@@ -22,6 +22,9 @@ export type SessionRef = {
   backendSessionId: string | null
   spawnToken: string | null
   key: string | null
+  // The profile and read-only choice the session was started with. Optional: rows on disk may lack it. A message is only
+  // ever started again with these rights, never with the default ones.
+  start?: { profile: string; readOnly: boolean }
 }
 
 // What a chat adapter hands in before anything else happens to an update. The key is unique per update.
