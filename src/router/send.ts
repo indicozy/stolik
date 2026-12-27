@@ -1,7 +1,7 @@
 // Router outbound: sends to Telegram through each session's outbound ledger, file rules, the message map and its save.
 import { labelOf } from '../brain/sessions.ts'
 import { isAbsolute } from 'node:path'
-import { envFilePath, legacyEnvFile } from '../config.ts'
+import { legacyEnvFile, notifyEnvFile, secretsFilePaths } from '../config.ts'
 import type { Kind } from '../adapters/channel/protocol.ts'
 import { errMsg } from './log.ts'
 import { outboundKeys, type OutboundSource, type Part } from './outbound.ts'
@@ -21,12 +21,19 @@ import { contextStamp } from '../brain/msgmap.ts'
 // Realpaths of the secrets files the router reads (the resolved secrets file and the legacy one). A file that does not
 // exist has no realpath, so its path is used as given.
 export function secretFilesOf(router: Router): string[] {
-  const paths = [legacyEnvFile(router.home)]
-  // An invalid STOLIK_ENV_FILE is reported at start; here it only means there is no secrets path to add.
+  // An invalid STOLIK_ENV_FILE is reported at start; here it only means the router's secrets path is not added.
+  let secrets: string[]
   try {
-    paths.unshift(envFilePath(process.env, router.home))
-  } catch {}
-  return paths.map((p) => router.platform.realpath(p) ?? p)
+    secrets = secretsFilePaths(process.env, router.home)
+  } catch {
+    secrets = [notifyEnvFile(router.home)]
+  }
+  return [...secrets, legacyEnvFile(router.home)].map((p) => router.platform.realpath(p) ?? p)
+}
+
+// The folders the file rules place a file in: the path as written, and the router's state and attachments folders.
+function outboundPlaces(router: Router, written: string): { written: string; stateDir: string; inboxDir: string } {
+  return { written, stateDir: router.stateDir, inboxDir: router.inboxDir }
 }
 
 // Resolves paths to realpaths and applies the outbound file rules. The realpath is what gets sent.
@@ -46,7 +53,7 @@ export function resolveOutboundFiles(router: Router, files: string[]): { paths: 
       const app = router.chat.capabilities.displayName
       return { error: `refused: larger than ${mb} MB${app === 'Telegram' ? '' : ` (the ${app} upload limit)`}` }
     }
-    const verdict = fileAllowed(real, router.home, secretFilesOf(router))
+    const verdict = fileAllowed(real, router.home, secretFilesOf(router), outboundPlaces(router, f))
     if (!verdict.ok) {
       router.audit.event({ event: 'refused_file', reason: verdict.reason })
       return { error: verdict.reason }
@@ -196,7 +203,7 @@ export function mentionedImages(router: Router, text: string, explicit: readonly
       const st = router.platform.fileInfo(real)
       if (!st?.isFile) { router.logger.debug(`image skipped (not a regular file): ${real}`); continue }
       if (st.size > AUTO_IMAGE_MAX_BYTES) { router.logger.debug(`image skipped (over 10 MB): ${real}`); continue }
-      const verdict = fileAllowed(real, home, secretFilesOf(router))
+      const verdict = fileAllowed(real, home, secretFilesOf(router), outboundPlaces(router, p))
       if (!verdict.ok) { router.logger.debug(`image skipped (${verdict.reason}): ${real}`); continue }
       have.add(real)
       out.push(real)

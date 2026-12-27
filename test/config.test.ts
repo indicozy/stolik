@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { defaultStateDir, envFilePath, expandHome, gpuEnv, loadConfig, loadTgConfig, OLD_STATE_DIR, parseTgConfig, pinned, pinPrefix, tgConfigPath } from '../src/config.ts'
+import { defaultStateDir, envFilePath, expandHome, gpuEnv, loadConfig, loadTgConfig, OLD_STATE_DIR, parseTgConfig, pinned, pinPrefix, secretsFilePaths, tgConfigPath } from '../src/config.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const LOG_ROOT = '~/Documents/notes/telegram'
@@ -240,4 +240,10 @@ test('parseTgConfig: logLevel takes debug, info, warn or error; logsTopic takes 
   assert.equal(parseTgConfig({ logsTopic: false }).logsTopic, false)
   assert.throws(() => parseTgConfig({ logLevel: 'verbose' }), /logLevel/)
   assert.throws(() => parseTgConfig({ logsTopic: 'yes' }), /logsTopic/)
+})
+
+test('secretsFilePaths lists the secrets file the loader reads and telegram-notify.env', () => {
+  assert.deepEqual(secretsFilePaths({}, '/home/x'), ['/home/x/.config/stolik.env', '/home/x/.config/telegram-notify.env'])
+  assert.deepEqual(secretsFilePaths({ STOLIK_ENV_FILE: '~/trial.env' }, '/home/x'), ['/home/x/trial.env', '/home/x/.config/telegram-notify.env'])
+  assert.throws(() => secretsFilePaths({ STOLIK_ENV_FILE: 'relative.env' }, '/home/x'), /STOLIK_ENV_FILE/)
 })

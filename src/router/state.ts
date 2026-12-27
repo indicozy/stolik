@@ -2,7 +2,7 @@
 // presence evaluation, safety checks and Telegram text helpers. No I/O. Callers pass `now` (epoch ms)
 // and any facts they need (live sessions, realpaths, the home dir).
 import { homedir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, normalize } from 'node:path'
 import type { Kind } from '../adapters/channel/protocol.ts'
 import { MINUTE, REDACTED, cutAt, redact } from '../brain/common.ts'
 import { TEXT_MARGIN, chunkText } from '../brain/chat-layout.ts'
@@ -689,13 +689,17 @@ export function isInsideDir(real: string, base: string): boolean {
 }
 
 const DENY_DIRS = ['.ssh', '.gnupg', '.aws', '.kube', '.docker', '.config/gcloud', '.password-store']
-const DENY_EXACT = ['.claude.json', '.claude/.credentials.json', '.config/gh/hosts.yml']
+const DENY_EXACT = ['.claude.json', '.claude/.credentials.json', '.config/gh/hosts.yml', '.config/opencode/service.json']
 // Matched on the file name alone, so a copy in another folder is refused too.
 const DENY_BASENAME: RegExp[] = [
   /^\.env/i,
+  // A name that ends in .env or .env.<something>: app.env, web.env.local.
+  /\.env(\.[^/]+)?$/i,
   /\.(pem|key|p12|pfx|kdbx)$/i,
   /^id_(rsa|ed25519|ecdsa|dsa)/i,
   /stolik\.env|telegram-notify\.env|tg-bridge\.env/i,
+  // The opencode server list (opencode-servers.json) with its backups and renamed copies.
+  /^opencode-servers\b/i,
   /^\.(netrc|git-credentials|npmrc)$/i,
   /^\.?(bash|zsh|sh|python|node_repl|psql|mysql|sqlite3?)_history$/i,
   /^\.histfile$/i,
@@ -703,15 +707,36 @@ const DENY_BASENAME: RegExp[] = [
   /^(stolik|tg-bridge)\.db([-.].*)?$/i,
 ]
 
-// Outbound file denylist. `real` is the realpath of the file, `home` the user's home dir. `secretFiles` are the realpaths
-// of the secrets files the router reads (the resolved secrets file and the legacy one): a file is refused when it is one.
-export function fileAllowed(real: string, home: string, secretFiles: readonly string[] = []): { ok: true } | { ok: false; reason: string } {
+// Matched on the whole path, in any folder: the gh CLI's token file.
+const DENY_SUFFIX: RegExp[] = [/(^|\/)gh\/hosts\.yml$/]
+
+// Outbound file rules. `real` is the realpath of the file, `home` the user's home dir. `secretFiles` are the realpaths
+// of the secrets files the router reads: a file is refused when it is one. `where` (all optional):
+//   written: the path as the sender gave it, checked against the home deny folders and files as well as the realpath,
+//     so a link from elsewhere into ~/.ssh is refused;
+//   stateDir: the router's state folder (realpath). Everything inside it is refused, except a file inside inboxDir
+//     (the received attachments, a realpath) when that folder lies inside the state folder.
+export function fileAllowed(
+  real: string,
+  home: string,
+  secretFiles: readonly string[] = [],
+  where: { written?: string; stateDir?: string; inboxDir?: string } = {},
+): { ok: true } | { ok: false; reason: string } {
   const h = home.endsWith('/') ? home.slice(0, -1) : home
+  const written = where.written === undefined ? real : normalize(where.written)
+  const seen = (dir: string): boolean => isInsideDir(real, dir) || isInsideDir(written, dir)
+  if (where.stateDir !== undefined && seen(where.stateDir)) {
+    const inInbox = where.inboxDir !== undefined && isInsideDir(real, where.inboxDir)
+    if (!inInbox) return { ok: false, reason: 'refused: inside the router state folder' }
+  }
   for (const d of DENY_DIRS) {
-    if (isInsideDir(real, `${h}/${d}`)) return { ok: false, reason: `refused: inside ~/${d}` }
+    if (seen(`${h}/${d}`)) return { ok: false, reason: `refused: inside ~/${d}` }
   }
   for (const e of DENY_EXACT) {
-    if (real === `${h}/${e}`) return { ok: false, reason: `refused: ~/${e} holds credentials` }
+    if (real === `${h}/${e}` || written === `${h}/${e}`) return { ok: false, reason: `refused: ~/${e} holds credentials` }
+  }
+  for (const re of DENY_SUFFIX) {
+    if (re.test(real) || re.test(written)) return { ok: false, reason: 'refused: file holds credentials' }
   }
   if (secretFiles.includes(real)) return { ok: false, reason: 'refused: the router secrets file' }
   const base = basename(real)

@@ -308,6 +308,8 @@ export async function buildRouter(cfg: Config): Promise<Router> {
     // Redacted from every outbound text.
     secrets,
     home,
+    stateDir: STATE_DIR,
+    inboxDir: INBOX_DIR,
     socketPath: SOCKET_PATH,
     chat,
     store,

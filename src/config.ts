@@ -66,6 +66,17 @@ export function envFilePath(env: NodeJS.ProcessEnv = process.env, home: string =
   return expandHome(override, home)
 }
 
+// The notify secrets file (~/.config/telegram-notify.env), read by the loader for TG_CHAT and TG_TOKEN.
+export function notifyEnvFile(home: string = homedir()): string {
+  return join(home, '.config', 'telegram-notify.env')
+}
+
+// Every secrets file loadConfig reads: the router's (STOLIK_ENV_FILE or ~/.config/stolik.env), then telegram-notify.env.
+// The outbound file rules (router/send.ts) refuse these by path. Throws when STOLIK_ENV_FILE is invalid.
+export function secretsFilePaths(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string[] {
+  return [envFilePath(env, home), notifyEnvFile(home)]
+}
+
 // The Telegram owner: the user id of the owner's own account, which is also the number of their private chat with the
 // bot. One rule, in this order: chat.telegram.ownerUserId, then the top-level ownerUserId (older configs), then TG_CHAT
 // (secrets file, then telegram-notify.env). Null when none is set: a fresh install, before pairing.
@@ -76,9 +87,8 @@ export function resolveTelegramOwner(tg: TgConfig, bridgeChat: string | undefine
 // Throws ConfigError when the token is missing. The chat id is TG_CHAT (secrets file, then telegram-notify.env), else the
 // owner's user id: in a private chat they are the same number. A missing owner is not an error (pairing-only mode).
 export function loadConfig(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): Config {
-  const envFile = envFilePath(env, home)
+  const [envFile, notifyPath] = secretsFilePaths(env, home)
   const bridge = parseEnvFile(envFile)
-  const notifyPath = join(home, '.config', 'telegram-notify.env')
   const notify = parseEnvFile(notifyPath)
   const token = bridge.STOLIK_TOKEN
   const cfgPath = tgConfigPath(env, home)
@@ -142,7 +152,11 @@ export const LEGACY_ENV_PREFIX = 'TG_BRIDGE_'
 // legacy tg-bridge name, read only by the migration
 export const LEGACY_UNIT = 'tg-bridge.service'
 
-export const INBOX_DIR = join(homedir(), '.cache', 'stolik', 'inbox')
+// The received-attachments folder: the Telegram files the router downloads for sessions and notes.
+export function inboxDirOf(home: string = homedir()): string {
+  return join(home, '.cache', 'stolik', 'inbox')
+}
+export const INBOX_DIR = inboxDirOf()
 // Notes saved from "note" messages (outside git, permanent). See router/notes.ts.
 export const NOTES_DIR = join(homedir(), 'Documents', 'notes')
 // Works from both src/config.ts and dist/config.js: the repo root is one level above either folder.

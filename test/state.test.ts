@@ -1084,3 +1084,49 @@ test('ROUTE_PENDING_TTL_MS: 30 minutes, the same window as an approval prompt', 
   assert.equal(ROUTE_PENDING_TTL_MS, 30 * MINUTE)
   assert.equal(ROUTE_PENDING_TTL_MS, PERMISSION_TTL_MS)
 })
+
+test('fileAllowed refuses everything inside the router state folder, except the attachments folder', () => {
+  const STATE = `${HOME}/.local/state/stolik`
+  const where = { stateDir: STATE, inboxDir: `${HOME}/.cache/stolik/inbox` }
+  assert.equal(fileAllowed(`${STATE}/digest/state.json`, HOME, [], where).ok, false)
+  assert.equal(fileAllowed(`${STATE}/shot.png`, HOME, [], where).ok, false)
+  assert.equal(fileAllowed(`${STATE}-old/shot.png`, HOME, [], where).ok, true, 'a folder that only starts with the same name')
+  assert.equal(fileAllowed(`${HOME}/.cache/stolik/inbox/12_photo.jpg`, HOME, [], where).ok, true, 'a received attachment')
+  assert.equal(fileAllowed(`${HOME}/proj/shot.png`, HOME, [], where).ok, true, 'an image in a project')
+  assert.equal(fileAllowed('/tmp/shot.png', HOME, [], where).ok, true, 'a file in the temp folder')
+  const inside = { stateDir: STATE, inboxDir: `${STATE}/inbox` }
+  assert.equal(fileAllowed(`${STATE}/inbox/12_photo.jpg`, HOME, [], inside).ok, true, 'an inbox inside the state folder')
+  assert.equal(fileAllowed(`${STATE}/digest/state.json`, HOME, [], inside).ok, false, 'the rest of the state folder stays refused')
+  assert.equal(fileAllowed(`${HOME}/proj/x.png`, HOME, [], { written: `${STATE}/x.png`, stateDir: STATE, inboxDir: where.inboxDir }).ok, false)
+  assert.equal(fileAllowed(`${STATE}/x.png`, HOME, [], { written: `${HOME}/proj/x.png`, stateDir: STATE, inboxDir: where.inboxDir }).ok, false, 'a link from a project into the state folder')
+})
+
+test('fileAllowed refuses service.json, opencode server files and copies, any .env name, and gh hosts.yml anywhere', () => {
+  const ok = (p: string) => fileAllowed(p, HOME).ok
+  assert.equal(ok(`${HOME}/.config/opencode/service.json`), false)
+  assert.equal(ok(`${HOME}/proj/service.json`), true, 'a service.json elsewhere is not the opencode one')
+  assert.equal(ok(`${HOME}/.config/opencode/opencode-servers.json`), false)
+  assert.equal(ok(`${HOME}/proj/opencode-servers.json`), false, 'a copy elsewhere')
+  assert.equal(ok(`${HOME}/proj/opencode-servers.json.bak`), false, 'a backup copy')
+  assert.equal(ok(`${HOME}/proj/opencode-servers-old.json`), false, 'a renamed copy')
+  assert.equal(ok(`${HOME}/proj/app.env`), false)
+  assert.equal(ok(`${HOME}/proj/.env`), false)
+  assert.equal(ok(`${HOME}/proj/.env.production`), false)
+  assert.equal(ok(`${HOME}/proj/web.env.local`), false)
+  assert.equal(ok(`${HOME}/proj/environment.txt`), true)
+  assert.equal(ok(`${HOME}/other/gh/hosts.yml`), false)
+  assert.equal(ok('/srv/gh/hosts.yml'), false)
+  assert.equal(ok(`${HOME}/proj/hosts.yml`), true)
+  assert.equal(ok(`${HOME}/proj/gh-hosts.yml`), true)
+})
+
+test('fileAllowed checks the path as written too: a link into a home deny folder is refused', () => {
+  const link = (real: string, written: string) => fileAllowed(real, HOME, [], { written }).ok
+  assert.equal(link('/srv/keys/id.txt', `${HOME}/.ssh/id.txt`), false, 'the written path is in ~/.ssh')
+  assert.equal(link('/srv/keys/x.txt', `${HOME}/.aws/x.txt`), false, 'the written path is in ~/.aws')
+  assert.equal(link(`${HOME}/.ssh/id.txt`, `${HOME}/proj/id.txt`), false, 'the real path is in ~/.ssh')
+  assert.equal(link('/srv/x.txt', `${HOME}/proj/../.ssh/x.txt`), false, 'a dot-dot in the written path is resolved')
+  assert.equal(link('/srv/claude.json', `${HOME}/.claude.json`), false, 'an exact credential file, as written')
+  assert.equal(link('/srv/hosts.yml', `${HOME}/.config/gh/hosts.yml`), false)
+  assert.equal(link('/srv/x.txt', `${HOME}/proj/x.txt`), true, 'a link from a project to a plain file is allowed')
+})
