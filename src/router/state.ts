@@ -690,6 +690,8 @@ export function isInsideDir(real: string, base: string): boolean {
 
 const DENY_DIRS = ['.ssh', '.gnupg', '.aws', '.kube', '.docker', '.config/gcloud', '.password-store']
 const DENY_EXACT = ['.claude.json', '.claude/.credentials.json', '.config/gh/hosts.yml', '.config/opencode/service.json']
+// The home folders and files the rules refuse, relative to home. The caller resolves them (fileAllowed `denied`).
+export const DENY_HOME: readonly string[] = [...DENY_DIRS, ...DENY_EXACT]
 // Matched on the file name alone, so a copy in another folder is refused too.
 const DENY_BASENAME: RegExp[] = [
   /^\.env/i,
@@ -710,41 +712,48 @@ const DENY_BASENAME: RegExp[] = [
 // Matched on the whole path, in any folder: the gh CLI's token file.
 const DENY_SUFFIX: RegExp[] = [/(^|\/)gh\/hosts\.yml$/i]
 
+// A path as a file system that ignores case compares it: letters that differ only in case or in form are the same.
+function foldCase(p: string): string {
+  return p.normalize('NFKC').toUpperCase().toLowerCase()
+}
+
 // Outbound file rules. `real` is the realpath of the file, `home` the user's home dir. `secretFiles` are the realpaths
 // of the secrets files the router reads: a file is refused when it is one. `where` (all optional):
 //   written: the path as the sender gave it, checked against the home deny folders and files as well as the realpath,
 //     so a link from elsewhere into ~/.ssh is refused;
 //   stateDir: the router's state folder, as configured and as resolved (one or both). Everything inside it is refused,
 //     except a file inside inboxDir (the received attachments, a realpath) when that folder lies inside the state folder.
-// The refuse rules compare without case, on every platform. The attachments exception is an allow rule: case-sensitive.
+//   denied: the realpaths of the DENY_HOME entries, by entry, so a file in a folder that ~/.ssh links to is refused.
+// The refuse rules compare without case (foldCase), on every platform. The attachments exception is an allow rule: case-sensitive.
 export function fileAllowed(
   real: string,
   home: string,
   secretFiles: readonly string[] = [],
-  where: { written?: string; stateDir?: string | readonly string[]; inboxDir?: string } = {},
+  where: { written?: string; stateDir?: string | readonly string[]; inboxDir?: string; denied?: ReadonlyMap<string, string> } = {},
 ): { ok: true } | { ok: false; reason: string } {
   const h = home.endsWith('/') ? home.slice(0, -1) : home
   const written = where.written === undefined ? real : normalize(where.written)
-  const lower = (p: string): string => p.toLowerCase()
-  const seen = (dir: string): boolean => isInsideDir(lower(real), lower(dir)) || isInsideDir(lower(written), lower(dir))
+  const paths = [foldCase(real), foldCase(written)]
+  const seen = (dir: string): boolean => paths.some((p) => isInsideDir(p, foldCase(dir)))
+  const same = (file: string): boolean => paths.includes(foldCase(file))
+  // A home entry as configured, and as resolved when the caller gave it.
+  const forms = (entry: string): string[] => [`${h}/${entry}`, where.denied?.get(entry) ?? `${h}/${entry}`]
   const states = where.stateDir === undefined ? [] : typeof where.stateDir === 'string' ? [where.stateDir] : where.stateDir
   if (states.some(seen)) {
     const inInbox = where.inboxDir !== undefined && isInsideDir(real, where.inboxDir)
     if (!inInbox) return { ok: false, reason: 'refused: inside the router state folder' }
   }
   for (const d of DENY_DIRS) {
-    if (seen(`${h}/${d}`)) return { ok: false, reason: `refused: inside ~/${d}` }
+    if (forms(d).some(seen)) return { ok: false, reason: `refused: inside ~/${d}` }
   }
   for (const e of DENY_EXACT) {
-    if (lower(real) === lower(`${h}/${e}`) || lower(written) === lower(`${h}/${e}`)) {
-      return { ok: false, reason: `refused: ~/${e} holds credentials` }
-    }
+    if (forms(e).some(same)) return { ok: false, reason: `refused: ~/${e} holds credentials` }
   }
   for (const re of DENY_SUFFIX) {
-    if (re.test(real) || re.test(written)) return { ok: false, reason: 'refused: file holds credentials' }
+    if (paths.some((p) => re.test(p))) return { ok: false, reason: 'refused: file holds credentials' }
   }
-  if (secretFiles.some((f) => lower(f) === lower(real))) return { ok: false, reason: 'refused: the router secrets file' }
-  const base = basename(real)
+  if (secretFiles.some(same)) return { ok: false, reason: 'refused: the router secrets file' }
+  const base = basename(foldCase(real))
   for (const re of DENY_BASENAME) {
     if (re.test(base)) return { ok: false, reason: 'refused: file looks like a secret or credential file' }
   }

@@ -196,6 +196,19 @@ test('a state folder reached through a symlink is refused', async () => {
   assert.equal(chat.files.find((f) => f.path.endsWith('shot.png')), undefined)
 })
 
+test('a credential folder that is a link: a file given by the folder it points to is refused', async () => {
+  const { chat, agent, conn, platform } = await groupWithSession(4242, { stateDir: STATE, inboxDir: INBOX })
+  platform.links.set(`${HOME}/.ssh`, '/data/keys')
+  platform.links.set(`${HOME}/.claude.json`, '/data/claude-state.json')
+  platform.dirs.add('/data/keys')
+  for (const f of ['/data/keys/config', '/DATA/keys/config', '/data/claude-state.json']) platform.files.set(f, { isFile: true, size: 10 })
+  for (const f of ['/data/keys/config', '/DATA/keys/config', `${HOME}/.ssh/config`, '/data/claude-state.json']) {
+    agent.receive(conn, { t: 'reply', reqId: `k-${f}`, text: '', files: [f], kind: 'response' })
+    await flush()
+    assert.equal(chat.files.length, 0, `${f} is refused`)
+  }
+})
+
 test('an attachment in a symlinked inbox passes', async () => {
   const LINK = `${HOME}/inbox-link`
   const REAL_INBOX = `${STATE}/inbox`
@@ -245,6 +258,26 @@ test('outboundFiles strict: a file in the session folder, the attachments folder
     assert.equal(reply?.ok, false)
     assert.match(String(reply?.error), /outboundFiles/)
   }
+})
+
+test('outboundFiles strict: a folder that holds home, or a sender without a process, gives no session folder', async () => {
+  const { chat, agent, platform } = await groupWithSession(4242, { outboundFiles: 'strict', stateDir: STATE, inboxDir: INBOX })
+  platform.files.set(`${PROJ}/out.txt`, { isFile: true, size: 10 })
+  for (const [pid, cwd] of [[5001, '/'], [5002, HOME]] as const) {
+    platform.dirs.add(cwd)
+    const conn = new FakeConn()
+    agent.receive(conn, { t: 'register', claudePid: pid, cwd })
+    await flush()
+    agent.receive(conn, { t: 'reply', reqId: `h${pid}`, text: '', files: [`${PROJ}/out.txt`], kind: 'response' })
+    await flush()
+    assert.match(String(conn.sent.find((m) => m.reqId === `h${pid}`)?.error), /no session folder is known/, cwd)
+  }
+  const conn = new FakeConn()
+  platform.dirs.add('/srv')
+  platform.files.set('/srv/notes.txt', { isFile: true, size: 10 })
+  agent.receive(conn, { t: 'notify', claudePid: null, cwd: '/srv', text: 'x', files: ['/srv/notes.txt'], kind: 'requested' })
+  await flush()
+  assert.equal(chat.files.length, 0)
 })
 
 test('outboundFiles denylist (default): a file outside the session folder is still sent', async () => {

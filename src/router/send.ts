@@ -7,7 +7,7 @@ import type { Kind } from '../adapters/channel/protocol.ts'
 import { errMsg } from './log.ts'
 import { outboundKeys, type OutboundSource, type Part } from './outbound.ts'
 import type { Rows } from './state.ts'
-import { AUTO_IMAGE_MAX_BYTES, fileAllowed, strictRootAllowed, findImagePaths, formatForSession, isImagePath, textLimit, markSent, pushHistory, type Session, type SessionFormat, type SessionKey, type MsgEntry } from './state.ts'
+import { AUTO_IMAGE_MAX_BYTES, DENY_HOME, fileAllowed, isInsideDir, strictRootAllowed, findImagePaths, formatForSession, isImagePath, textLimit, markSent, pushHistory, type Session, type SessionFormat, type SessionKey, type MsgEntry } from './state.ts'
 import { newChatLine, type ChatLineInput, type ChatTrace } from '../brain/chatlog.ts'
 import { redact } from '../brain/common.ts'
 import type { Router } from './core.ts'
@@ -38,9 +38,23 @@ function resolvedOr(router: Router, path: string): string {
 }
 
 // The folders the file rules place a file in: the path as written, the router's state folder (as configured and as
-// resolved) and its attachments folder (resolved: a received attachment is compared by its realpath).
-function outboundPlaces(router: Router, written: string): { written: string; stateDir: string[]; inboxDir: string } {
-  return { written, stateDir: [router.stateDir, resolvedOr(router, router.stateDir)], inboxDir: resolvedOr(router, router.inboxDir) }
+// resolved), its attachments folder (resolved: a received attachment is compared by its realpath) and the refused home
+// folders and files (resolved: they may be links).
+function outboundPlaces(router: Router, written: string): NonNullable<Parameters<typeof fileAllowed>[3]> {
+  return {
+    written,
+    stateDir: [router.stateDir, resolvedOr(router, router.stateDir)],
+    inboxDir: resolvedOr(router, router.inboxDir),
+    denied: new Map(DENY_HOME.map((entry) => [entry, resolvedOr(router, `${router.home}/${entry}`)])),
+  }
+}
+
+// The session's folder as a strict root. None for a sender without a process (its folder is only a claim), and none for a
+// folder that holds the home folder (home itself, /home, /): that would allow almost everything.
+function sessionRoot(router: Router, s: Session): string | null {
+  if (!s.cwd || s.pid === null) return null
+  const root = resolvedOr(router, s.cwd)
+  return isInsideDir(resolvedOr(router, router.home), root) ? null : root
 }
 
 // The file rules for one file: the refuse rules, then in strict mode (config outboundFiles) the folder roots: the session's
@@ -49,7 +63,7 @@ function fileVerdict(router: Router, s: Session, written: string, real: string):
   const verdict = fileAllowed(real, router.home, secretFilesOf(router), outboundPlaces(router, written))
   if (!verdict.ok || router.outboundFiles !== 'strict') return verdict
   return strictRootAllowed(real, {
-    session: s.cwd ? resolvedOr(router, s.cwd) : null,
+    session: sessionRoot(router, s),
     inbox: resolvedOr(router, router.inboxDir),
     temp: resolvedOr(router, tmpdir()),
   })

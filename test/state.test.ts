@@ -1175,3 +1175,11 @@ test('fileAllowed checks the path as written too: a link into a home deny folder
   assert.equal(link('/srv/hosts.yml', `${HOME}/.config/gh/hosts.yml`), false)
   assert.equal(link('/srv/x.txt', `${HOME}/proj/x.txt`), true, 'a link from a project to a plain file is allowed')
 })
+
+test('fileAllowed: a letter that folds to an ASCII one is compared as that letter', () => {
+  // U+017F (long s) and U+212A (Kelvin sign).
+  for (const f of ['/home/u/.\u017fsh/config', '/home/u/.\u212aube/config', '/srv/server.\u212aey', '/srv/gh/ho\u017fts.yml']) {
+    assert.equal(fileAllowed(f, '/home/u').ok, false, f)
+  }
+  assert.equal(fileAllowed('/srv/\u017fketch.png', '/home/u').ok, true)
+})
