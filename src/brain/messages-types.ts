@@ -170,3 +170,46 @@ export type ButtonRow = NewButton & {
   createdAt: number
   settledAt: number | null
 }
+
+// One row of the waits history. `endedBy` is set when the wait ends; an open wait has no end.
+export type WaitEnd = 'event' | 'owner' | 'timeout' | 'restart'
+export type WaitRecord = {
+  id: number
+  inboxId: number
+  reason: WaitReason
+  detail: string | null
+  since: number
+  endedAt: number | null
+  endedBy: WaitEnd | null
+}
+
+// The message store (messages.db). Every write is one transaction. Reads return copies.
+export interface MessagesStore {
+  // Set-aside or damaged files and other things the owner must hear about. Empty on a normal start.
+  readonly notices: string[]
+  intake(item: IntakeItem, now: number): IntakeVerdict
+  get(id: number): InboxRow | null
+  // The message row (kind 'message') with this chat message id. Edits and presses share the id and are not returned.
+  byMessage(chatId: ChatId, messageId: MessageId): InboxRow | null
+  open(): InboxRow[]
+  openFor(convKey: string): InboxRow[]
+  // Open rows whose spawn token is this one.
+  bySpawnToken(token: string): InboxRow[]
+  // Applies one change: the state comes from the next function, the change's columns and the waits history follow in
+  // the same transaction. Throws StateError when the next function refuses the change; nothing is written then.
+  apply(id: number, change: InboxChange, now: number): InboxRow
+  setStep(id: number, step: string | null, now: number): void
+  // apply with a wait event: closes the open wait and opens one with this reason.
+  wait(id: number, reason: WaitReason, detail: string | null, now: number): void
+  // Closes the open wait, if any. The row's state does not change.
+  endWait(id: number, by: WaitEnd, now: number): void
+  waits(id: number): WaitRecord[]
+  // Waiting rows, not asked yet, whose open wait began at least olderThanMs before now.
+  due(now: number, olderThanMs: number): InboxRow[]
+  heartbeat(now: number): void
+  lastAlive(): number
+  markStop(clean: boolean, now: number): void
+  // Deletes the settled rows older than keepMs (all three tables), then checkpoints the WAL.
+  prune(now: number, keepMs: number): { inbox: number; outbox: number; buttons: number }
+  close(): void
+}

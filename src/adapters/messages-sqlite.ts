@@ -1,0 +1,546 @@
+// The message store (`messages.db` in the state folder), via node:sqlite like stolik.db. The inbox is here; the outbox and
+// the buttons have their tables already, their methods come with their own change. Each write is one transaction. The
+// state rules are not here: the `next` the caller passes decides the state that follows a change (brain/inbox.ts).
+// A file this build cannot use is moved aside with a notice, and an empty one starts: the store never refuses to open.
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, renameSync, statSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { join } from 'node:path'
+import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
+import type { ChatId, MessageId, ThreadId } from '../brain/chat-types.ts'
+import type {
+  InboxChange, InboxKind, InboxNext, InboxPatch, InboxRow, InboxState, InboxStep, IntakeItem, IntakeVerdict,
+  MessagesStore, WaitEnd, WaitReason, WaitRecord,
+} from '../brain/messages-types.ts'
+
+export const MESSAGES_FILE = 'messages.db'
+
+// The schema this build writes and reads. A file whose min_reader is above it is set aside.
+const SCHEMA_VERSION = 1
+
+// SQLite primary result codes: corrupt, and not a database.
+const SQLITE_CORRUPT = 11
+const SQLITE_NOTADB = 26
+
+export class StateError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'StateError'
+  }
+}
+
+export type MessagesOptions = {
+  next: InboxNext
+  redact?: (s: string) => string
+  readOnly?: boolean
+  now?: () => number
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS meta (
+  schema_version INTEGER NOT NULL,
+  min_reader     INTEGER NOT NULL,
+  created_at     INTEGER NOT NULL,
+  last_alive_at  INTEGER NOT NULL,
+  last_stop      TEXT
+);
+CREATE TABLE IF NOT EXISTS inbox (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  intake_key    TEXT    NOT NULL UNIQUE,
+  platform      TEXT    NOT NULL,
+  kind          TEXT    NOT NULL CHECK (kind IN ('message','edit','press')),
+  conv_key      TEXT    NOT NULL,
+  chat_id       TEXT    NOT NULL,
+  thread_id     TEXT,
+  message_id    TEXT,
+  album_key     TEXT,
+  merged_into   INTEGER REFERENCES inbox(id) ON DELETE SET NULL,
+  edit_of       INTEGER REFERENCES inbox(id) ON DELETE SET NULL,
+  payload       TEXT    NOT NULL,
+  state         TEXT    NOT NULL CHECK (state IN
+                  ('received','prepared','routed','waiting','handed','read','answered',
+                   'refused','expired','dropped','done','merged')),
+  reason        TEXT,
+  step          TEXT,
+  step_at       INTEGER,
+  target        TEXT,
+  spawn_token   TEXT,
+  prepared      TEXT,
+  files         TEXT,
+  transcript_raw TEXT,
+  is_repeat     INTEGER NOT NULL DEFAULT 0,
+  late_ok       INTEGER NOT NULL DEFAULT 0,
+  asked_at      INTEGER,
+  notice_id     TEXT,
+  outcome       TEXT,
+  trace         TEXT,
+  attempts      INTEGER NOT NULL DEFAULT 0,
+  received_at   INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL,
+  settled_at    INTEGER
+);
+CREATE INDEX IF NOT EXISTS inbox_open    ON inbox (conv_key, id)        WHERE settled_at IS NULL;
+CREATE INDEX IF NOT EXISTS inbox_settled ON inbox (settled_at)          WHERE settled_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS inbox_message ON inbox (chat_id, message_id);
+CREATE INDEX IF NOT EXISTS inbox_spawn   ON inbox (spawn_token)         WHERE spawn_token IS NOT NULL AND settled_at IS NULL;
+CREATE INDEX IF NOT EXISTS inbox_album   ON inbox (album_key)           WHERE album_key IS NOT NULL AND settled_at IS NULL;
+CREATE TABLE IF NOT EXISTS waits (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  inbox_id  INTEGER NOT NULL REFERENCES inbox(id) ON DELETE CASCADE,
+  reason    TEXT    NOT NULL CHECK (reason IN
+              ('starting','not-connected','needs-choice','held','quota','locked','rate-limit',
+               'transcription-failed','download-failed','start-failed','backend-down','stale','interrupted')),
+  detail    TEXT,
+  since     INTEGER NOT NULL,
+  ended_at  INTEGER,
+  ended_by  TEXT
+);
+CREATE INDEX IF NOT EXISTS waits_open ON waits (inbox_id) WHERE ended_at IS NULL;
+CREATE TABLE IF NOT EXISTS outbox (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  idem_key    TEXT    NOT NULL,
+  body_key    TEXT    NOT NULL,
+  source      TEXT    NOT NULL,
+  klass       TEXT    NOT NULL CHECK (klass IN ('answer','notice')),
+  session     TEXT,
+  turn        INTEGER,
+  inbox_id    INTEGER,
+  target      TEXT    NOT NULL,
+  reply_to    TEXT,
+  format      TEXT,
+  level       TEXT,
+  buttons     INTEGER REFERENCES buttons(id) ON DELETE SET NULL,
+  state       TEXT    NOT NULL CHECK (state IN ('pending','sending','sent','failed','dropped')),
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  next_try_at INTEGER,
+  last_error  TEXT,
+  created_at  INTEGER NOT NULL,
+  settled_at  INTEGER
+);
+CREATE INDEX IF NOT EXISTS outbox_open    ON outbox (next_try_at)           WHERE settled_at IS NULL;
+CREATE INDEX IF NOT EXISTS outbox_dedup   ON outbox (idem_key, created_at);
+CREATE INDEX IF NOT EXISTS outbox_settled ON outbox (settled_at)            WHERE settled_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS outbox_parts (
+  outbox_id   INTEGER NOT NULL REFERENCES outbox(id) ON DELETE CASCADE,
+  seq         INTEGER NOT NULL,
+  kind        TEXT    NOT NULL CHECK (kind IN ('text','file','photo')),
+  body        TEXT,
+  path        TEXT,
+  optional    INTEGER NOT NULL DEFAULT 0,
+  state       TEXT    NOT NULL CHECK (state IN ('pending','sending','sent','unknown','failed','skipped')),
+  message_id  TEXT,
+  started_at  INTEGER,
+  sent_at     INTEGER,
+  error       TEXT,
+  PRIMARY KEY (outbox_id, seq)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS buttons (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind        TEXT    NOT NULL,
+  ref         TEXT    NOT NULL,
+  message_id  TEXT,
+  dm          INTEGER NOT NULL DEFAULT 0,
+  inbox_id    INTEGER REFERENCES inbox(id)  ON DELETE SET NULL,
+  outbox_id   INTEGER REFERENCES outbox(id) ON DELETE SET NULL,
+  payload     TEXT    NOT NULL,
+  state       TEXT    NOT NULL CHECK (state IN ('live','claimed','done','expired','void')),
+  claimed_by  TEXT,
+  press_key   TEXT,
+  result      TEXT,
+  created_at  INTEGER NOT NULL,
+  expires_at  INTEGER NOT NULL,
+  settled_at  INTEGER,
+  UNIQUE (kind, ref)
+);
+CREATE INDEX IF NOT EXISTS buttons_live    ON buttons (expires_at) WHERE state = 'live';
+CREATE INDEX IF NOT EXISTS buttons_message ON buttons (message_id);
+`
+
+type NodeSqlite = { DatabaseSync: new (path: string, options?: { readOnly?: boolean }) => DatabaseSync }
+let sqliteModule: NodeSqlite | null = null
+
+// Loads node:sqlite without its experimental-feature warning (the same as the stolik.db adapter does).
+function loadSqlite(): NodeSqlite {
+  if (sqliteModule) return sqliteModule
+  const emit = process.emitWarning
+  process.emitWarning = ((warning: string | Error, ...rest: unknown[]) => {
+    const text = typeof warning === 'string' ? warning : warning.message
+    if (/SQLite is an experimental feature/.test(text)) return
+    return (emit as (...a: unknown[]) => void)(warning, ...rest)
+  }) as typeof process.emitWarning
+  try {
+    sqliteModule = createRequire(import.meta.url)('node:sqlite') as NodeSqlite
+  } finally {
+    process.emitWarning = emit
+  }
+  return sqliteModule
+}
+
+type Rec = Record<string, SQLOutputValue>
+
+const nullable = (v: SQLOutputValue): string | null => (v === null ? null : String(v))
+const nullableNum = (v: SQLOutputValue): number | null => (v === null ? null : Number(v))
+const json = <T>(v: SQLOutputValue): T | null => (v === null ? null : (JSON.parse(String(v)) as T))
+
+function toRow(r: Rec): InboxRow {
+  return {
+    id: Number(r.id),
+    intakeKey: String(r.intake_key),
+    platform: String(r.platform),
+    kind: String(r.kind) as InboxKind,
+    convKey: String(r.conv_key),
+    chatId: String(r.chat_id) as ChatId,
+    threadId: nullable(r.thread_id) as ThreadId | null,
+    messageId: nullable(r.message_id) as MessageId | null,
+    albumKey: nullable(r.album_key),
+    mergedInto: nullableNum(r.merged_into),
+    editOf: nullableNum(r.edit_of),
+    payload: JSON.parse(String(r.payload)) as InboxRow['payload'],
+    state: String(r.state) as InboxState,
+    reason: nullable(r.reason) as WaitReason | null,
+    step: nullable(r.step),
+    stepAt: nullableNum(r.step_at),
+    target: json<InboxRow['target']>(r.target),
+    spawnToken: nullable(r.spawn_token),
+    prepared: json<InboxRow['prepared']>(r.prepared),
+    files: json<InboxRow['files']>(r.files) ?? [],
+    transcriptRaw: nullable(r.transcript_raw),
+    isRepeat: Number(r.is_repeat) === 1,
+    lateOk: Number(r.late_ok) === 1,
+    askedAt: nullableNum(r.asked_at),
+    noticeId: nullable(r.notice_id) as MessageId | null,
+    outcome: nullable(r.outcome),
+    trace: nullable(r.trace),
+    attempts: Number(r.attempts),
+    receivedAt: Number(r.received_at),
+    updatedAt: Number(r.updated_at),
+    settledAt: nullableNum(r.settled_at),
+  }
+}
+
+function toWait(r: Rec): WaitRecord {
+  return {
+    id: Number(r.id),
+    inboxId: Number(r.inbox_id),
+    reason: String(r.reason) as WaitReason,
+    detail: nullable(r.detail),
+    since: Number(r.since),
+    endedAt: nullableNum(r.ended_at),
+    endedBy: nullable(r.ended_by) as WaitEnd | null,
+  }
+}
+
+// A file that holds damage: SQLite reports it as corrupt or not a database, or it fails quick_check.
+function isDamage(e: unknown): boolean {
+  const code = (e as { errcode?: unknown } | null | undefined)?.errcode
+  if (typeof code === 'number' && [SQLITE_CORRUPT, SQLITE_NOTADB].includes(code & 0xff)) return true
+  return e instanceof Error && /not a database|malformed|failed quick_check/.test(e.message)
+}
+
+type Problem = { kind: 'damaged' | 'newer'; text: string; openRows: number | null }
+
+// What keeps this build from using an open file: a failed quick_check, or a min_reader above this schema.
+function inspect(db: DatabaseSync): Problem | null {
+  const report = db.prepare('PRAGMA quick_check').all().map((r) => String(Object.values(r)[0]))
+  if (report.length !== 1 || report[0] !== 'ok') {
+    return { kind: 'damaged', text: `failed quick_check: ${report.join('; ')}`, openRows: null }
+  }
+  const table = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get()
+  if (!table) return null
+  const meta = db.prepare('SELECT min_reader FROM meta').get()
+  const minReader = Number(meta?.min_reader ?? 0)
+  if (minReader <= SCHEMA_VERSION) return null
+  let openRows: number | null = null
+  try {
+    openRows = Number(db.prepare('SELECT COUNT(*) AS n FROM inbox WHERE settled_at IS NULL').get()?.n ?? 0)
+  } catch {
+    openRows = null
+  }
+  return { kind: 'newer', text: `needs schema ${minReader}`, openRows }
+}
+
+class Messages implements MessagesStore {
+  readonly notices: string[] = []
+  private readonly db: DatabaseSync
+  private readonly next: InboxNext
+  private readonly redact: (s: string) => string
+  private readonly now: () => number
+  private readonly readOnly: boolean
+  private readonly file: string | null
+
+  constructor(stateDir: string, opts: MessagesOptions) {
+    this.next = opts.next
+    this.redact = opts.redact ?? ((s) => s)
+    this.now = opts.now ?? Date.now
+    this.readOnly = opts.readOnly === true
+    this.file = stateDir === ':memory:' ? null : join(stateDir, MESSAGES_FILE)
+    this.db = this.file === null ? this.init(new (loadSqlite().DatabaseSync)(':memory:'), true, false) : this.openFile(stateDir)
+  }
+
+  // Opens the file in the folder. A file this build cannot use is set aside, with a notice, and a new one starts; a
+  // read-only open leaves it alone and reads an empty store instead.
+  private openFile(dir: string): DatabaseSync {
+    const path = this.file as string
+    const Db = loadSqlite().DatabaseSync
+    if (!this.readOnly) ensurePrivateDir(dir)
+    if (!existsSync(path)) {
+      if (this.readOnly) return this.init(new Db(':memory:'), true, false)
+      createPrivateFile(path)
+      return this.init(new Db(path), true, true)
+    }
+    let problem: Problem | null = null
+    let db: DatabaseSync | null = null
+    try {
+      db = new Db(path, { readOnly: this.readOnly })
+      db.exec('PRAGMA busy_timeout = 5000')
+      problem = inspect(db)
+    } catch (e) {
+      if (!isDamage(e)) {
+        db?.close()
+        throw e
+      }
+      problem = { kind: 'damaged', text: (e as Error).message, openRows: null }
+    }
+    if (problem === null && db) return this.init(db, !this.readOnly, !this.readOnly)
+    db?.close()
+    if (problem === null) problem = { kind: 'damaged', text: 'could not be opened', openRows: null }
+    if (this.readOnly) {
+      this.notices.push(`${MESSAGES_FILE} could not be used by this build (${problem.text}). The read-only view is empty.`)
+      return this.init(new Db(':memory:'), true, false)
+    }
+    const moved = setAside(path, problem.kind, this.now())
+    this.notices.push(
+      problem.kind === 'newer'
+        ? `${MESSAGES_FILE} is from a newer build (${problem.text}). It was moved aside to ${moved} with ${problem.openRows ?? 'an unknown number of'} open row(s), and a new, empty file was started.`
+        : `${MESSAGES_FILE} could not be read (${problem.text}). It was moved aside to ${moved} and a new, empty file was started.`,
+    )
+    createPrivateFile(path)
+    return this.init(new Db(path), true, true)
+  }
+
+  // Sets the connection up. `create` writes the schema and the meta row; `wal` sets the journal mode (a file only).
+  private init(db: DatabaseSync, create: boolean, wal: boolean): DatabaseSync {
+    db.exec('PRAGMA busy_timeout = 5000')
+    if (wal) db.exec('PRAGMA journal_mode = WAL')
+    db.exec('PRAGMA synchronous = FULL')
+    db.exec('PRAGMA foreign_keys = ON')
+    if (!create) return db
+    db.exec(SCHEMA)
+    const at = this.now()
+    db.prepare(`INSERT INTO meta (schema_version, min_reader, created_at, last_alive_at)
+                SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM meta)`).run(SCHEMA_VERSION, SCHEMA_VERSION, at, at)
+    db.prepare('UPDATE meta SET last_stop = NULL, last_alive_at = ?').run(at)
+    return db
+  }
+
+  // One transaction. The meta row takes the time of the write, so the heartbeat follows every write.
+  private write<T>(at: number, body: () => T): T {
+    if (this.readOnly) throw new Error(`${MESSAGES_FILE} is open read-only`)
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const out = body()
+      this.db.prepare('UPDATE meta SET last_alive_at = ?').run(at)
+      this.db.exec('COMMIT')
+      return out
+    } catch (e) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {
+        // No transaction is open (SQLite rolled it back on its own).
+      }
+      throw e
+    }
+  }
+
+  private one(sql: string, ...args: (string | number | null)[]): InboxRow | null {
+    const r = this.db.prepare(sql).get(...args)
+    return r ? toRow(r) : null
+  }
+
+  private many(sql: string, ...args: (string | number | null)[]): InboxRow[] {
+    return this.db.prepare(sql).all(...args).map(toRow)
+  }
+
+  private mustGet(id: number): InboxRow {
+    const row = this.one('SELECT * FROM inbox WHERE id = ?', id)
+    if (!row) throw new Error(`no inbox row ${id}`)
+    return row
+  }
+
+  intake(item: IntakeItem, now: number): IntakeVerdict {
+    const press = item.kind === 'press'
+    const chat = item.kind === 'press' ? item.press.chat : item.inbound.chat
+    const messageId = item.kind === 'press' ? item.press.message : item.inbound.messageId
+    const albumKey = item.kind === 'press' ? null : item.albumKey
+    const payload = this.redact(JSON.stringify(item.kind === 'press' ? item.press : item.inbound))
+    const convKey = `${chat.id}|${chat.thread ?? ''}`
+    const platform = chat.id.split(':')[0] ?? ''
+    return this.write(now, () => {
+      const res = this.db.prepare(`INSERT INTO inbox
+          (intake_key, platform, kind, conv_key, chat_id, thread_id, message_id, album_key, payload, state, received_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'received', ?, ?)
+          ON CONFLICT(intake_key) DO NOTHING`).run(
+        item.intakeKey, platform, press ? 'press' : item.kind, convKey, chat.id, chat.thread, messageId, albumKey, payload, now, now,
+      )
+      const row = this.db.prepare('SELECT id, settled_at FROM inbox WHERE intake_key = ?').get(item.intakeKey)
+      if (!row) throw new Error(`intake row for ${item.intakeKey} is missing`)
+      return { fresh: Number(res.changes) === 1, settled: row.settled_at !== null, id: Number(row.id) }
+    })
+  }
+
+  get(id: number): InboxRow | null {
+    return this.one('SELECT * FROM inbox WHERE id = ?', id)
+  }
+
+  byMessage(chatId: ChatId, messageId: MessageId): InboxRow | null {
+    return this.one("SELECT * FROM inbox WHERE kind = 'message' AND chat_id = ? AND message_id = ? ORDER BY id LIMIT 1", chatId, messageId)
+  }
+
+  open(): InboxRow[] {
+    return this.many('SELECT * FROM inbox WHERE settled_at IS NULL ORDER BY id')
+  }
+
+  openFor(convKey: string): InboxRow[] {
+    return this.many('SELECT * FROM inbox WHERE settled_at IS NULL AND conv_key = ? ORDER BY id', convKey)
+  }
+
+  bySpawnToken(token: string): InboxRow[] {
+    return this.many('SELECT * FROM inbox WHERE settled_at IS NULL AND spawn_token = ? ORDER BY id', token)
+  }
+
+  apply(id: number, change: InboxChange, now: number): InboxRow {
+    return this.write(now, () => {
+      this.applyIn(id, change, now)
+      return this.mustGet(id)
+    })
+  }
+
+  // The body of apply, inside a transaction the caller holds.
+  private applyIn(id: number, change: InboxChange, now: number): void {
+    const row = this.mustGet(id)
+    const step: InboxStep = this.next(row, change.event, now)
+    if (!step.ok) throw new StateError(step.why)
+    const settledAt = step.settled ? (row.settledAt ?? now) : null
+    this.db.prepare('UPDATE inbox SET state = ?, reason = ?, settled_at = ?, updated_at = ? WHERE id = ?')
+      .run(step.state, step.reason, settledAt, now, id)
+    if (change.set) this.setColumns(id, change.set, now)
+    const open = this.db.prepare('SELECT id FROM waits WHERE inbox_id = ? AND ended_at IS NULL').get(id)
+    const opens = change.event.t === 'wait' && step.state === 'waiting' && step.reason !== null
+    if (open && (opens || step.state !== 'waiting')) this.closeWait(id, 'event', now)
+    if (opens && step.reason !== null) {
+      this.db.prepare('INSERT INTO waits (inbox_id, reason, detail, since) VALUES (?, ?, ?, ?)')
+        .run(id, step.reason, change.detail ?? null, now)
+    }
+  }
+
+  private setColumns(id: number, set: InboxPatch, now: number): void {
+    const cols: Array<[string, string | number | null]> = []
+    const put = (col: string, v: string | number | null): void => {
+      cols.push([col, v])
+    }
+    if (set.payload !== undefined) put('payload', this.redact(JSON.stringify(set.payload)))
+    if (set.target !== undefined) put('target', set.target === null ? null : JSON.stringify(set.target))
+    if (set.spawnToken !== undefined) put('spawn_token', set.spawnToken)
+    if (set.prepared !== undefined) put('prepared', set.prepared === null ? null : this.redact(JSON.stringify(set.prepared)))
+    if (set.files !== undefined) put('files', JSON.stringify(set.files))
+    if (set.transcriptRaw !== undefined) put('transcript_raw', set.transcriptRaw === null ? null : this.redact(set.transcriptRaw))
+    if (set.askedAt !== undefined) put('asked_at', set.askedAt)
+    if (set.noticeId !== undefined) put('notice_id', set.noticeId)
+    if (set.outcome !== undefined) put('outcome', set.outcome)
+    if (set.trace !== undefined) put('trace', set.trace)
+    if (set.attempts !== undefined) put('attempts', set.attempts)
+    if (set.editOf !== undefined) put('edit_of', set.editOf)
+    if (cols.length === 0) return
+    const sql = `UPDATE inbox SET ${cols.map(([c]) => `${c} = ?`).join(', ')}, updated_at = ? WHERE id = ?`
+    this.db.prepare(sql).run(...cols.map(([, v]) => v), now, id)
+  }
+
+  private closeWait(id: number, by: WaitEnd, now: number): void {
+    this.db.prepare('UPDATE waits SET ended_at = ?, ended_by = ? WHERE inbox_id = ? AND ended_at IS NULL').run(now, by, id)
+  }
+
+  setStep(id: number, step: string | null, now: number): void {
+    this.write(now, () => {
+      const res = this.db.prepare('UPDATE inbox SET step = ?, step_at = ?, updated_at = ? WHERE id = ?')
+        .run(step, step === null ? null : now, now, id)
+      if (Number(res.changes) !== 1) throw new Error(`no inbox row ${id}`)
+    })
+  }
+
+  wait(id: number, reason: WaitReason, detail: string | null, now: number): void {
+    this.write(now, () => this.applyIn(id, { event: { t: 'wait', reason }, ...(detail === null ? {} : { detail }) }, now))
+  }
+
+  endWait(id: number, by: WaitEnd, now: number): void {
+    this.write(now, () => this.closeWait(id, by, now))
+  }
+
+  waits(id: number): WaitRecord[] {
+    return this.db.prepare('SELECT * FROM waits WHERE inbox_id = ? ORDER BY id').all(id).map(toWait)
+  }
+
+  due(now: number, olderThanMs: number): InboxRow[] {
+    return this.many(`SELECT inbox.* FROM inbox
+        JOIN waits w ON w.inbox_id = inbox.id AND w.ended_at IS NULL
+        WHERE inbox.state = 'waiting' AND inbox.asked_at IS NULL AND w.since <= ?
+        ORDER BY inbox.id`, now - olderThanMs)
+  }
+
+  heartbeat(now: number): void {
+    this.write(now, () => undefined)
+  }
+
+  lastAlive(): number {
+    return Number(this.db.prepare('SELECT last_alive_at FROM meta').get()?.last_alive_at ?? 0)
+  }
+
+  markStop(clean: boolean, now: number): void {
+    this.write(now, () => {
+      this.db.prepare('UPDATE meta SET last_stop = ?').run(clean ? 'clean' : null)
+    })
+  }
+
+  prune(now: number, keepMs: number): { inbox: number; outbox: number; buttons: number } {
+    const cutoff = now - keepMs
+    const counts = this.write(now, () => {
+      const del = (table: string): number =>
+        Number(this.db.prepare(`DELETE FROM ${table} WHERE settled_at IS NOT NULL AND settled_at < ?`).run(cutoff).changes)
+      return { inbox: del('inbox'), outbox: del('outbox'), buttons: del('buttons') }
+    })
+    this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    return counts
+  }
+
+  close(): void {
+    this.db.close()
+  }
+}
+
+// A folder for the file: private (0700), made if missing.
+function ensurePrivateDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  if (process.platform !== 'win32' && (statSync(dir).mode & 0o077) !== 0) chmodSync(dir, 0o700)
+}
+
+// Creates an empty file private before SQLite opens it: its -wal and -shm get the same mode.
+function createPrivateFile(path: string): void {
+  closeSync(openSync(path, 'a', 0o600))
+  chmodSync(path, 0o600)
+}
+
+// Moves the file and its -wal and -shm aside, under a name that says why. Returns the new main file path.
+function setAside(path: string, kind: 'damaged' | 'newer', at: number): string {
+  const stamp = new Date(at).toISOString().replace(/[:.]/g, '-')
+  const label = kind === 'newer' ? 'newer' : 'corrupt'
+  let target = `${path}.${label}-${stamp}`
+  for (let n = 2; existsSync(target); n++) target = `${path}.${label}-${stamp}-${n}`
+  renameSync(path, target)
+  for (const side of ['-wal', '-shm']) {
+    if (existsSync(path + side)) renameSync(path + side, target + side)
+  }
+  return target
+}
+
+// Opens the message store in `stateDir` (':memory:' for a memory store). The folder is created private if missing.
+export function openMessages(stateDir: string, opts: MessagesOptions): MessagesStore {
+  return new Messages(stateDir, opts)
+}
