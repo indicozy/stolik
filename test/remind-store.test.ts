@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { LATE_MS, loadItems, newId, saveItems, takeDue, type Item } from '../src/addons/remind/store.ts'
+import { answerMissed, LATE_MS, loadItems, newId, saveItems, takeDue, type Item } from '../src/addons/remind/store.ts'
 
 const dir = mkdtempSync(join(process.env.XDG_STATE_HOME!, 'remind-store-'))
 const file = join(dir, 'remind', 'items.json')
@@ -127,4 +127,159 @@ test('newId gives 8 characters from a-z0-9, different each time', () => {
   const b = newId()
   assert.match(a, /^[a-z0-9]{8}$/)
   assert.notEqual(a, b)
+})
+
+const HOUR = 3_600_000
+const MIN = 60_000
+const at = (day: number, h: number, m: number) => new Date(2026, 10, day, h, m).getTime()
+
+// A task that is asked about when it is missed (the store never fires it by itself).
+const asked = (over: Partial<Item>): Item => ({
+  id: 'asked001',
+  kind: 'task',
+  text: 'summarise the inbox',
+  schedule: { kind: 'cron', expr: '0 9 * * *' },
+  nextRun: at(18, 9, 0),
+  createdAt: at(1, 9, 0),
+  dir: '/x/stolik',
+  missed: at(17, 9, 0),
+  ...over,
+})
+
+test('a once task 3 hours late is asked, not fired, and kept with its missed time', () => {
+  const task: Item = {
+    id: 'once0001',
+    kind: 'task',
+    text: 'summarise the inbox',
+    schedule: { kind: 'once', at: now - 3 * HOUR },
+    nextRun: now - 3 * HOUR,
+    createdAt: now - DAY,
+    dir: '/x/stolik',
+  }
+  const { fire, ask, keep } = takeDue([task], now)
+  assert.equal(fire.length, 0)
+  assert.deepEqual(
+    ask.map((i) => i.id),
+    ['once0001'],
+  )
+  assert.deepEqual(keep, [{ ...task, missed: now - 3 * HOUR }])
+})
+
+test('a once task 90 minutes late still fires on its own', () => {
+  const task: Item = {
+    id: 'once0002',
+    kind: 'task',
+    text: 'summarise the inbox',
+    schedule: { kind: 'once', at: now - 90 * MIN },
+    nextRun: now - 90 * MIN,
+    createdAt: now - DAY,
+    dir: '/x/stolik',
+  }
+  const { fire, ask, keep } = takeDue([task], now)
+  assert.equal(fire.length, 1)
+  assert.equal(ask.length, 0)
+  assert.equal(keep.length, 0)
+})
+
+test('an hourly task 40 minutes late is asked, 20 minutes late fires', () => {
+  const hourly: Item = {
+    id: 'hourly01',
+    kind: 'task',
+    text: 'check the queue',
+    schedule: { kind: 'cron', expr: '0 * * * *' },
+    nextRun: at(19, 9, 0),
+    createdAt: at(18, 9, 0),
+    dir: '/x/stolik',
+  }
+  const late40 = takeDue([hourly], at(19, 9, 40))
+  assert.equal(late40.fire.length, 0)
+  assert.equal(late40.ask.length, 1)
+  assert.equal(late40.keep[0]!.missed, at(19, 9, 0))
+  assert.equal(late40.keep[0]!.nextRun, at(19, 10, 0))
+
+  const late20 = takeDue([hourly], at(19, 9, 20))
+  assert.equal(late20.fire.length, 1)
+  assert.equal(late20.ask.length, 0)
+  assert.equal(late20.keep[0]!.nextRun, at(19, 10, 0))
+  assert.equal(late20.keep[0]!.missed, undefined)
+})
+
+test('an every-minute task 3 minutes late is asked, 90 seconds late fires', () => {
+  const every: Item = {
+    id: 'minute01',
+    kind: 'task',
+    text: 'ping',
+    schedule: { kind: 'cron', expr: '* * * * *' },
+    nextRun: at(19, 10, 0),
+    createdAt: at(18, 9, 0),
+    dir: '/x/stolik',
+  }
+  const late3 = takeDue([every], at(19, 10, 3))
+  assert.equal(late3.fire.length, 0)
+  assert.equal(late3.ask.length, 1)
+  const late90s = takeDue([every], at(19, 10, 1) + 30_000)
+  assert.equal(late90s.fire.length, 1)
+  assert.equal(late90s.ask.length, 0)
+})
+
+test('a marked once task neither fires nor is asked again, however late', () => {
+  const marked = asked({
+    id: 'once0003',
+    schedule: { kind: 'once', at: now - 3 * HOUR },
+    nextRun: now - 3 * HOUR,
+    missed: now - 3 * HOUR,
+  })
+  const r = takeDue([marked], now + DAY)
+  assert.equal(r.fire.length, 0)
+  assert.equal(r.ask.length, 0)
+  assert.deepEqual(r.keep, [marked])
+})
+
+test('a marked daily task fires on time the next day and the marker clears', () => {
+  const marked = asked({})
+  const next = at(18, 9, 0)
+  const r = takeDue([marked], next)
+  assert.equal(r.fire.length, 1)
+  assert.equal(r.ask.length, 0)
+  assert.equal(r.keep.length, 1)
+  assert.equal(r.keep[0]!.nextRun, at(19, 9, 0))
+  assert.equal(r.keep[0]!.missed, undefined)
+  assert.ok(!('missed' in r.keep[0]!))
+})
+
+test('a marked daily task missed again replaces the marker with the new missed time', () => {
+  const r = takeDue([asked({})], at(18, 14, 0))
+  assert.equal(r.fire.length, 0)
+  assert.equal(r.ask.length, 1)
+  assert.equal(r.keep[0]!.missed, at(18, 9, 0))
+  assert.equal(r.keep[0]!.nextRun, at(19, 9, 0))
+})
+
+test('answerMissed: a daily task keeps its next run and loses the marker, a once task is dropped', () => {
+  const daily = asked({})
+  const r = answerMissed([daily], daily.id)
+  assert.ok(r)
+  assert.equal(r.due.id, daily.id)
+  assert.equal(r.due.missed, undefined)
+  assert.equal(r.keep.length, 1)
+  assert.equal(r.keep[0]!.nextRun, at(18, 9, 0))
+  assert.ok(!('missed' in r.keep[0]!))
+
+  const once = asked({ id: 'once0004', schedule: { kind: 'once', at: at(17, 9, 0) }, nextRun: at(17, 9, 0) })
+  const o = answerMissed([once], once.id)
+  assert.ok(o)
+  assert.equal(o.due.id, 'once0004')
+  assert.deepEqual(o.keep, [])
+})
+
+test('answerMissed gives null for an unknown id, or an item with no open question', () => {
+  const daily = asked({ missed: undefined })
+  assert.equal(answerMissed([daily], daily.id), null)
+  assert.equal(answerMissed([], 'nothere1'), null)
+})
+
+test('an item saved before the missed field loads unchanged', () => {
+  const old = { id: 'oldone01', kind: 'task', text: 'summarise', schedule: { kind: 'cron', expr: '0 9 * * *' }, nextRun: now, createdAt: now - DAY, dir: '/x/stolik' }
+  writeFileSync(file, JSON.stringify([old]))
+  assert.deepEqual(loadItems(file), [old])
 })

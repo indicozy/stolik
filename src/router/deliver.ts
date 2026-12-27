@@ -319,6 +319,7 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
   s.phoneTurn = true
   // A message delivered mid-turn waits for the running turn's Stop, which must not end its phone turn (see onTurnEnded).
   s.phoneQueued = busy
+  s.taskTurn = m.origin === 'addon'
   traceInbound(router, m.messageId, {
     target: { type: 'session', name: s.name },
     topic_id: sendTarget(router, 'answer', s).thread ?? null,

@@ -289,7 +289,10 @@ export async function onHook(router: Router, conn: SocketConn, msg: HookMsg): Pr
       case 'UserPromptSubmit':
         markPrompt(s, now)
         // A prompt typed at the desk ends the phone turn. A channel delivery (from_channel) or an unknown prompt does not.
-        if (p.from_channel === false) s.phoneTurn = false
+        if (p.from_channel === false) {
+          s.phoneTurn = false
+          s.taskTurn = false
+        }
         return
       case 'Stop':
         await onTurnEnded(router, s, {
@@ -322,6 +325,7 @@ export async function onHook(router: Router, conn: SocketConn, msg: HookMsg): Pr
             s.pendingTg = null
             s.phoneTurn = false
             s.phoneQueued = false
+            s.taskTurn = false
           }
           advance(router, s, 'idle')
         }
@@ -351,6 +355,11 @@ export async function onTurnEnded(
     const away = await router.platform.isAway()
     text = stopForwardText(s, { stop_hook_active: p.stopHookActive, last_assistant_message: p.lastMessage }, away, now)
   }
+  // A task's turn that ends with exactly [SILENT] has nothing to report: the text is not forwarded.
+  if (s.taskTurn && (p.lastMessage ?? '').trim() === '[SILENT]') {
+    router.logger.log(`task finished with nothing to report: ${s.name}`)
+    text = null
+  }
   let forwarded = false
   if (text) {
     try {
@@ -367,6 +376,7 @@ export async function onTurnEnded(
   const queued = s.phoneQueued && s.pendingTg !== null && !s.pendingTg.replied
   s.phoneTurn = s.phoneQueued
   s.phoneQueued = false
+  s.taskTurn = false
   if (!p.keepPending && !queued) s.pendingTg = null
   advance(router, s, 'stop')
 }

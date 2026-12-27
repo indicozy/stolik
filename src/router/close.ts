@@ -43,6 +43,7 @@ export async function closeSession(router: Router, s: Session, reason: 'idle' | 
   s.pendingTg = null
   s.phoneTurn = false
   s.phoneQueued = false
+  s.taskTurn = false
   advance(router, s, 'idle')
   const others = stillOpenHere(router, s)
   const tail = others.length > 0 ? '/resume brings this one back.' : 'Send a message here to start a new session; /resume brings this one back.'
