@@ -4,7 +4,7 @@ import type { AskDecision, AskMsg } from '../../adapters/channel/protocol.ts'
 import type { ButtonPress } from '../../brain/chat-types.ts'
 import type { SocketConn } from '../../ports.ts'
 import { labelOf, procRef } from '../../brain/sessions.ts'
-import { ASK_REJECT_MESSAGE, PERM_DENY_MESSAGE, approveDecision, answersDecision, askToolName, denyDecision, denyFeedbackMessage, feedbackMessage, fitText, parseAskInput, permRows, permissionMessage, planMessages, planRows, questionRows, questionText, selectedLabels, toggleSelected, type AskCallback } from '../ask.ts'
+import { ASK_REJECT_MESSAGE, PERM_DENY_MESSAGE, approveDecision, answersDecision, askToolName, denyDecision, denyFeedbackMessage, feedbackMessage, fitText, parseAskInput, permRows, permissionAsk, permissionAskRefusal, planMessages, planRows, questionRows, questionText, selectedLabels, toggleSelected, type AskCallback } from '../ask.ts'
 import { errMsg } from '../log.ts'
 import { recordMsg } from '../send.ts'
 import { inTopic, sendTarget } from '../topics.ts'
@@ -12,7 +12,7 @@ import { logSessionOut, rememberRecentPerm } from '../approvals.ts'
 import { PENDING_CAP, ASK_CANCELLED_TEXT, hasPhoneTurn, newRouteId, lastMessageId, str, type PendingAsk, type Answer } from '../shared.ts'
 import { redact } from '../../brain/common.ts'
 import { callKey } from '../../brain/posttool.ts'
-import { APPROVAL_EXPIRED_TEXT, textLimit } from '../state.ts'
+import { APPROVAL_EXPIRED_TEXT, chatFit, textLimit } from '../state.ts'
 import type { Router } from '../core.ts'
 
 // Ends a PermissionRequest hook's connection. No decision = the terminal dialog shows.
@@ -104,12 +104,15 @@ export async function sendQuestion(router: Router, a: PendingAsk): Promise<void>
 export async function sendApproval(router: Router, a: PendingAsk): Promise<void> {
   if (a.input.tool === 'AskUserQuestion') return
   const isPlan = a.input.tool === 'ExitPlanMode'
+  const view = a.input.tool === 'Permission'
+    ? permissionAsk(labelOf(a.session), a.input.toolName, a.input.detail, router.secrets, chatFit(router.chat))
+    : null
+  // Set before the send: a tap that arrives during it must already see the refusal.
+  a.refusal = view ? (permissionAskRefusal(view) ?? undefined) : undefined
   const chunks = a.input.tool === 'ExitPlanMode'
     ? planMessages(labelOf(a.session), a.input.plan, router.secrets, textLimit(router.chat))
-    : a.input.tool === 'Permission'
-      ? [permissionMessage(labelOf(a.session), a.input.toolName, a.input.detail, router.secrets, textLimit(router.chat))]
-      : []
-  const rows = isPlan ? planRows(a.id) : permRows(a.id)
+    : view ? [view.text] : []
+  const rows = isPlan ? planRows(a.id) : permRows(a.id, view?.full ?? true)
   const kind = isPlan ? 'plan' : 'approval'
   const to = { ...sendTarget(router, kind, a.session), session: String(a.session.key) }
   const sent = await inTopic(router, a.session, to, (t) =>
@@ -138,6 +141,7 @@ export async function onAskCallback(router: Router, cb: ButtonPress, r: AskCallb
   }
   if (r.kind === 'perm') {
     if (a.input.tool !== 'Permission') return answer('Expired or already answered.')
+    if (r.allow && a.refusal) return answer(a.refusal)
     answer()
     if (r.allow) await resolveApproval(router, a, approveDecision(a.toolInput), '✅ Allowed', 'allowed')
     else await resolveApproval(router, a, denyDecision(PERM_DENY_MESSAGE), '❌ Denied', 'denied')

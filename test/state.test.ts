@@ -20,6 +20,9 @@ import {
   plainTarget, activeSessions, ACTIVE_WINDOW_MS, ROUTE_MODES, NEW_LABEL,
   HISTORY_LEN, HISTORY_CHARS, type Session, type RouteCtx, type ProjectResolution,
 } from '../src/router/state.ts'
+import { TG_FIT } from '../src/brain/approvals.ts'
+import type { Fit } from '../src/brain/chat-layout.ts'
+import type { PermissionDetails } from '../src/router/state.ts'
 import { OutboundLedger, outboundKeys } from '../src/router/outbound.ts'
 import { tgMsg, tgUser } from '../src/adapters/chat/tg-ids.ts'
 
@@ -768,18 +771,65 @@ test('a prompt whose full text was never shown cannot be allowed by text: See mo
 })
 
 test('firstViewComplete: false when the description or input is over its limit or the sender cut the input', () => {
-  assert.equal(firstViewComplete({ tool_name: 'Bash', description: 'd', input_preview: '{"command":"ls"}' }), true)
-  assert.equal(firstViewComplete({ tool_name: 'Bash', description: 'd'.repeat(PERMISSION_DESC_LIMIT), input_preview: '{}' }), true)
-  assert.equal(firstViewComplete({ tool_name: 'Bash', description: 'd'.repeat(PERMISSION_DESC_LIMIT + 1), input_preview: '{}' }), false)
-  assert.equal(firstViewComplete({ tool_name: 'Write', description: 'd', input_preview: JSON.stringify({ c: 'z'.repeat(PERMISSION_INPUT_LIMIT) }) }), false)
-  assert.equal(firstViewComplete({ tool_name: 'Bash', description: 'd', input_preview: 'echo hi …' }), false)
+  const fv = (d: PermissionDetails) => firstViewComplete(d, [], TG_FIT, permissionPromptText('s', d))
+  assert.equal(fv({ tool_name: 'Bash', description: 'd', input_preview: '{"command":"ls"}' }), true)
+  assert.equal(fv({ tool_name: 'Bash', description: 'd'.repeat(PERMISSION_DESC_LIMIT), input_preview: '{}' }), true)
+  assert.equal(fv({ tool_name: 'Bash', description: 'd'.repeat(PERMISSION_DESC_LIMIT + 1), input_preview: '{}' }), false)
+  assert.equal(fv({ tool_name: 'Write', description: 'd', input_preview: JSON.stringify({ c: 'z'.repeat(PERMISSION_INPUT_LIMIT) }) }), false)
+  assert.equal(fv({ tool_name: 'Bash', description: 'd', input_preview: 'echo hi …' }), false)
+})
+
+test('firstViewComplete: a sender cut marker in the description or the input, or a sender [REDACTED], is not complete', () => {
+  const ok = { tool_name: 'Bash', description: 'd', input_preview: '{"a":1}' }
+  const cases: PermissionDetails[] = [
+    { ...ok, description: 'run ⋯ 12 code points elided ⋯' },
+    { ...ok, input_preview: '{"c":"abc ⋯ 40 code points elided ⋯ def"}' },
+    { ...ok, input_preview: '{"c":"x (value unserializable)"}' },
+    { ...ok, description: 'trailing…' },
+    { ...ok, input_preview: '{"c":"abc…"}' },
+  ]
+  for (const d of cases) assert.equal(firstViewComplete(d, [], TG_FIT, permissionPromptText('s', d)), false, JSON.stringify(d))
+  assert.equal(firstViewComplete(ok, [], TG_FIT, permissionPromptText('s', ok)), true)
+  assert.equal(permissionRedacted({ ...ok, input_preview: '{"c":"[REDACTED]"}' }, []), true)
+  assert.equal(permissionRedacted({ ...ok, description: 'use [REDACTED] here' }, []), true)
+  assert.equal(permissionRedacted({ ...ok, input_preview: '{"c":"a…b"}' }, []), false)
+})
+
+test('firstViewComplete: the text as sent (label and notes included) must be within the chat measure', () => {
+  const d = { tool_name: 'Bash', description: 'd', input_preview: '{"a":1}' }
+  const text = permissionPromptText('s', d)
+  assert.equal(firstViewComplete(d, [], { max: text.length, format: 'plain' }, text), true)
+  assert.equal(firstViewComplete(d, [], { max: text.length - 1, format: 'plain' }, text), false)
+  const doubled: Fit = { max: text.length, format: 'plain', measure: (t) => t.length * 2 }
+  assert.equal(firstViewComplete(d, [], doubled, text), false)
 })
 
 test('expandedViewComplete: true only when the expanded text fits the chat limit and the sender did not cut', () => {
   assert.equal(expandedViewComplete({ tool_name: 'Bash', description: 'd', input_preview: '{"a":1}' }), true)
   assert.equal(expandedViewComplete({ tool_name: 'Write', description: 'd', input_preview: JSON.stringify({ c: 'z'.repeat(10_000) }) }), false)
   assert.equal(expandedViewComplete({ tool_name: 'Bash', description: 'd', input_preview: '{"a":1}…' }), false)
-  assert.equal(expandedViewComplete({ tool_name: 'Bash', description: 'd', input_preview: 'x'.repeat(2000) }, [], false, 1000), false)
+  assert.equal(expandedViewComplete({ tool_name: 'Bash', description: 'd', input_preview: 'x'.repeat(2000) }, [], { max: 1000, format: 'plain' }), false)
+  assert.equal(expandedViewComplete({ tool_name: 'Bash', description: 'd', input_preview: 'x'.repeat(2000) }, [], TG_FIT), true)
+})
+
+test('expandedViewComplete: measured with the chat measure, and a sender cut marker is not complete', () => {
+  const d = { tool_name: 'Bash', description: 'd', input_preview: 'x'.repeat(100) }
+  const body = expandedPermissionText(d, [], false, TG_FIT)
+  assert.equal(expandedViewComplete(d, [], { max: body.length, format: 'plain', measure: (t) => t.length * 2 }), false)
+  assert.equal(expandedViewComplete(d, [], { max: body.length * 2, format: 'plain', measure: (t) => t.length * 2 }), true)
+  assert.equal(expandedViewComplete({ ...d, description: 'x ⋯ 3 code points elided ⋯' }, [], TG_FIT), false)
+})
+
+test('expandedPermissionText: cut by the chat measure, the cut note last', () => {
+  const big = { tool_name: 'Write', description: 'd', input_preview: JSON.stringify({ content: 'z'.repeat(10_000) }) }
+  const fit: Fit = { max: 300, format: 'plain' }
+  const t = expandedPermissionText(big, [], false, fit)
+  assert.ok(t.endsWith(PERMISSION_CUT_NOTE))
+  assert.ok(Array.from(t).length <= 300)
+  const doubled: Fit = { max: 300, format: 'plain', measure: (x) => x.length * 2 }
+  const t2 = expandedPermissionText(big, [], false, doubled)
+  assert.ok(t2.endsWith(PERMISSION_CUT_NOTE))
+  assert.ok(doubled.measure!(t2, 'plain') <= 300)
 })
 
 test('expandedPermissionText ends with the approve-at-the-desk line when the expanded view is still cut', () => {

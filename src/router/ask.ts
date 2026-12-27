@@ -3,6 +3,8 @@
 // targeting. The I/O wiring (sending, editing, releasing the hook connection) lives in handlers/ask.ts.
 import type { AskDecision } from '../adapters/channel/protocol.ts'
 import { MINUTE, TG_TEXT_LIMIT, chunkText, redact, type Rows } from './state.ts'
+import { TG_FIT, PERMISSION_CUT_NOTE, PERMISSION_REDACTED_NOTE, PERMISSION_CUT_REFUSAL, PERMISSION_REDACTED_REFUSAL, capWithTail, cutBySender, permissionRedacted } from '../brain/approvals.ts'
+import { measureOf, type Fit } from '../brain/chat-layout.ts'
 import type { MessageId } from '../brain/chat-types.ts'
 
 // A pending ask is released (the terminal dialog takes over) after this long without an answer.
@@ -15,8 +17,6 @@ export const ASK_MAX_OPTIONS = 30
 export const PLAN_FOOTER = '(or reply with feedback to reject and revise)'
 export const ASK_REJECT_MESSAGE = 'The user rejected the plan from Telegram.'
 export const PERM_DENY_MESSAGE = 'The user denied this tool call from Telegram.'
-// Characters of a permission prompt's detail shown in Telegram (the rest is cut, after redaction).
-export const PERM_DETAIL_CHARS = 1500
 
 export type AskOption = { label: string; description: string }
 export type AskQuestion = { question: string; header: string; options: AskOption[]; multiSelect: boolean }
@@ -47,28 +47,30 @@ export function parseAskInput(toolName: string, toolInput: unknown): AskInput | 
 
 const PATH_TOOLS = new Set(['Edit', 'Write', 'Read', 'NotebookEdit'])
 
-// A short human summary of a tool call: the command for Bash (its description above it), the path or URL or query for
-// the file and web tools, and the whole input as JSON for anything else (MCP tools included). Not cut here: the message
-// builder redacts first and cuts after.
+// The field that sums up a call of each tool. It comes first, without its name.
+function headField(toolName: string): string | null {
+  if (toolName === 'Bash') return 'command'
+  if (PATH_TOOLS.has(toolName)) return 'file_path'
+  if (toolName === 'WebFetch') return 'url'
+  if (toolName === 'WebSearch') return 'query'
+  return null
+}
+
+// A tool call as text: for the known tools the command (its description above it), path, URL or query, then every other
+// field by name, so nothing the owner allows is left out. The whole input as JSON for anything else (MCP tools included).
+// Not cut here: the message builder redacts first and cuts after.
 export function permissionDetail(toolName: string, input: Record<string, unknown>): string {
-  const field = (key: string): string | null => (typeof input[key] === 'string' ? (input[key] as string) : null)
-  if (toolName === 'Bash') {
-    const command = field('command')
-    if (command !== null) {
-      const description = field('description')
-      return description ? `${description}\n${command}` : command
-    }
-  } else if (PATH_TOOLS.has(toolName)) {
-    const path = field('file_path')
-    if (path !== null) return path
-  } else if (toolName === 'WebFetch') {
-    const url = field('url')
-    if (url !== null) return url
-  } else if (toolName === 'WebSearch') {
-    const query = field('query')
-    if (query !== null) return query
+  const key = headField(toolName)
+  const head = key === null ? undefined : input[key]
+  if (key === null || typeof head !== 'string') return JSON.stringify(input, null, 1)
+  const lines = [head]
+  for (const [name, value] of Object.entries(input)) {
+    if (name === key || value === undefined) continue
+    if (toolName === 'Bash' && name === 'description' && typeof value === 'string') {
+      if (value) lines.unshift(value)
+    } else lines.push(typeof value === 'string' ? `${name}:\n${value}` : `${name}: ${JSON.stringify(value)}`)
   }
-  return JSON.stringify(input, null, 1)
+  return lines.join('\n')
 }
 
 // The tool an ask is about: the real tool name for a permission prompt, else the variant's own name.
@@ -183,11 +185,11 @@ export function planRows(askId: string): Rows {
   ]]
 }
 
-export function permRows(askId: string): Rows {
-  return [[
-    { text: '✅ Allow', data: `apm:${askId}:y` },
-    { text: '❌ Deny', data: `apm:${askId}:n` },
-  ]]
+// Allow is offered only when the whole request is in the message (`allow`); Deny is always offered.
+export function permRows(askId: string, allow = true): Rows {
+  const deny = { text: '❌ Deny', data: `apm:${askId}:n` }
+  if (!allow) return [[deny]]
+  return [[{ text: '✅ Allow', data: `apm:${askId}:y` }, deny]]
 }
 
 // The plan as Telegram messages: a heading, then the plan, redacted before splitting so a secret across a
@@ -201,11 +203,30 @@ export function planMessages(sessionName: string, plan: string, secrets: readonl
   return chunks
 }
 
-// A permission prompt as one message: the heading, then the detail. The detail is redacted before it is cut, so a
-// secret straddling the cut cannot slip through; the whole message then fits one Telegram message.
-export function permissionMessage(sessionName: string, toolName: string, detail: string, secrets: readonly string[] = [], limit: number = TG_TEXT_LIMIT): string {
-  const shown = fitText(redact(detail, secrets), Math.min(PERM_DETAIL_CHARS, limit))
-  return fitText(`🔐 [${sessionName}] wants to run ${toolName}\n\n${shown}`, limit)
+export type PermissionAsk = { text: string; full: boolean; redacted: boolean }
+
+// A permission prompt as one message: the heading, then the detail, measured with the chat's fit. The detail is redacted
+// before it is cut, so a secret straddling the cut cannot slip through. `full` is true only when the whole request is in
+// the message: not cut by the sender, not redacted, and within the fit. A cut or redacted request notes it at the end
+// (the redacted note last); the caller offers Deny only then.
+export function permissionAsk(sessionName: string, toolName: string, detail: string, secrets: readonly string[] = [], fit: Fit = TG_FIT): PermissionAsk {
+  const body = `🔐 [${sessionName}] wants to run ${toolName}\n\n${redact(detail, secrets)}`
+  const redacted = permissionRedacted({ tool_name: toolName, description: detail, input_preview: '' }, secrets)
+  const cut = cutBySender(detail)
+  const fits = measureOf(body, fit) <= fit.max
+  const full = !cut && !redacted && fits
+  const tail = (cut || !fits ? `\n\n${PERMISSION_CUT_NOTE}` : '') + (redacted ? `\n\n${PERMISSION_REDACTED_NOTE}` : '')
+  return { text: capWithTail(body, tail, fit, fit.max), full, redacted }
+}
+
+// The refusal a hook-path Allow gets when the request is not whole in the chat (null when it may be allowed).
+export function permissionAskRefusal(view: PermissionAsk): string | null {
+  if (view.full) return null
+  return view.redacted ? PERMISSION_REDACTED_REFUSAL : PERMISSION_CUT_REFUSAL
+}
+
+export function permissionMessage(sessionName: string, toolName: string, detail: string, secrets: readonly string[] = [], fit: Fit = TG_FIT): string {
+  return permissionAsk(sessionName, toolName, detail, secrets, fit).text
 }
 
 // ---------- callback data ----------

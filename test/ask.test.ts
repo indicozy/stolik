@@ -5,9 +5,11 @@ import {
   parseAskInput, answersDecision, approveDecision, denyDecision, feedbackMessage, cutLabel, questionText, questionRows,
   toggleSelected, selectedLabels, parseAskCallback, planMessages, planRows, findTextTarget,
   ASK_MAX_OPTIONS, PLAN_FOOTER, ASK_TTL_MS, type AskQuestion,
-  permissionDetail, permissionMessage, permRows, denyFeedbackMessage, askToolName, PERM_DETAIL_CHARS, PERM_DENY_MESSAGE,
+  permissionDetail, permissionMessage, permissionAsk, permRows, denyFeedbackMessage, askToolName, PERM_DENY_MESSAGE,
 } from '../src/router/ask.ts'
 import { isCommandText, TG_TEXT_LIMIT, MINUTE, approvalReminderDue } from '../src/router/state.ts'
+import { chatFit, PERMISSION_CUT_NOTE, PERMISSION_REDACTED_NOTE } from '../src/brain/approvals.ts'
+import type { Fit } from '../src/brain/chat-layout.ts'
 
 const single: AskQuestion = {
   question: 'Which db?',
@@ -69,7 +71,7 @@ test('parseAskInput: ExitPlanMode needs a non-empty plan string; other tools are
 
 test('parseAskInput: any other tool is a Permission prompt with its name and a detail', () => {
   assert.deepEqual(parseAskInput('Bash', { command: 'ls -la' }), { tool: 'Permission', toolName: 'Bash', detail: 'ls -la' })
-  assert.deepEqual(parseAskInput('Edit', { file_path: '/p/a.ts', old_string: 'x', new_string: 'y' }), { tool: 'Permission', toolName: 'Edit', detail: '/p/a.ts' })
+  assert.deepEqual(parseAskInput('Edit', { file_path: '/p/a.ts', old_string: 'x', new_string: 'y' }), { tool: 'Permission', toolName: 'Edit', detail: '/p/a.ts\nold_string:\nx\nnew_string:\ny' })
   const mcp = parseAskInput('mcp__github__create_issue', { title: 'T', body: 'B' })
   assert.deepEqual(mcp, { tool: 'Permission', toolName: 'mcp__github__create_issue', detail: JSON.stringify({ title: 'T', body: 'B' }, null, 1) })
 })
@@ -85,10 +87,14 @@ test('parseAskInput: malformed permission input (not an object, or no tool name)
 test('permissionDetail: Bash shows the description above the command; file and web tools show their key field', () => {
   assert.equal(permissionDetail('Bash', { command: 'npm test', description: 'Run the tests' }), 'Run the tests\nnpm test')
   assert.equal(permissionDetail('Bash', { command: 'npm test' }), 'npm test')
-  assert.equal(permissionDetail('Write', { file_path: '/x.md', content: 'big' }), '/x.md')
+  assert.equal(permissionDetail('Write', { file_path: '/x.md', content: 'big' }), '/x.md\ncontent:\nbig')
   assert.equal(permissionDetail('Read', { file_path: '/x.md' }), '/x.md')
   assert.equal(permissionDetail('NotebookEdit', { file_path: '/n.ipynb' }), '/n.ipynb')
-  assert.equal(permissionDetail('WebFetch', { url: 'https://example.com', prompt: 'p' }), 'https://example.com')
+  assert.equal(permissionDetail('WebFetch', { url: 'https://example.com', prompt: 'p' }), 'https://example.com\nprompt:\np')
+  // Every other field is shown too: what the owner allows is the whole call.
+  assert.equal(permissionDetail('Bash', { command: 'ls', timeout: 5, dangerouslyDisableSandbox: true }), 'ls\ntimeout: 5\ndangerouslyDisableSandbox: true')
+  assert.equal(permissionDetail('Edit', { file_path: '/x', old_string: 'a', new_string: 'b' }), '/x\nold_string:\na\nnew_string:\nb')
+  assert.equal(permissionAsk('p', 'Write', permissionDetail('Write', { file_path: '/x', content: 'z'.repeat(6000) })).full, false)
   assert.equal(permissionDetail('WebSearch', { query: 'stolik' }), 'stolik')
   // Without the key field the tool falls back to its JSON input.
   assert.equal(permissionDetail('Bash', { timeout: 5 }), JSON.stringify({ timeout: 5 }, null, 1))
@@ -101,24 +107,81 @@ test('askToolName: the real tool name for a permission prompt, the variant name 
   assert.equal(askToolName({ tool: 'AskUserQuestion', questions: [] }), 'AskUserQuestion')
 })
 
-test('permissionMessage: heading with the session and tool, the detail below; long detail is cut to the limit', () => {
+const FIT: Fit = { max: 4096, format: 'plain' }
+const doubled: Fit = { max: 4096, format: 'plain', measure: (t) => t.length * 2 }
+
+test('permissionMessage: heading with the session and tool, the detail below; a detail that fits the chat is whole', () => {
   assert.equal(permissionMessage('proj', 'Bash', 'npm test'), '🔐 [proj] wants to run Bash\n\nnpm test')
-  const long = permissionMessage('proj', 'Bash', 'x'.repeat(PERM_DETAIL_CHARS + 500))
-  assert.equal(Array.from(long.split('\n\n')[1]).length, PERM_DETAIL_CHARS)
-  assert.ok(long.endsWith('…'))
+  const long = permissionMessage('proj', 'Bash', 'x'.repeat(2000), [], FIT)
+  assert.equal(long, `🔐 [proj] wants to run Bash\n\n${'x'.repeat(2000)}`)
 })
 
-test('permissionMessage: secrets are redacted before the detail is cut, so none leaks across the cut', () => {
+test('permissionAsk: a detail over the chat limit is cut to it, ends with the approve-at-the-desk line, not complete', () => {
+  const fit: Fit = { max: 400, format: 'plain' }
+  const v = permissionAsk('proj', 'Bash', 'x'.repeat(1000), [], fit)
+  assert.equal(v.full, false)
+  assert.equal(v.redacted, false)
+  assert.ok(v.text.endsWith(PERMISSION_CUT_NOTE))
+  assert.ok(Array.from(v.text).length <= 400)
+})
+
+test('permissionAsk: completeness is measured with the chat measure, on the text as sent (label included)', () => {
+  const detail = 'x'.repeat(60)
+  const v = permissionAsk('p', 'Bash', detail, [], doubled)
+  // 60 characters fit the limit of 100 by length, but the chat measures them as 2 each.
+  const small: Fit = { max: 100, format: 'plain', measure: (t) => t.length * 2 }
+  assert.equal(permissionAsk('p', 'Bash', detail, [], small).full, false)
+  assert.equal(permissionAsk('p', 'Bash', 'ok', [], small).full, true)
+  assert.equal(v.full, true)
+})
+
+test('permissionAsk: a sender cut marker or a sender [REDACTED] makes the detail incomplete', () => {
+  const cut = permissionAsk('p', 'Bash', 'echo ⋯ 12 code points elided ⋯ end', [], FIT)
+  assert.equal(cut.full, false)
+  assert.ok(cut.text.endsWith(PERMISSION_CUT_NOTE))
+  const trailing = permissionAsk('p', 'Bash', 'echo start…', [], FIT)
+  assert.equal(trailing.full, false)
+  const unser = permissionAsk('p', 'Bash', 'x (value unserializable)', [], FIT)
+  assert.equal(unser.full, false)
+  const redacted = permissionAsk('p', 'Bash', 'echo [REDACTED]', [], FIT)
+  assert.equal(redacted.redacted, true)
+  assert.equal(redacted.full, false)
+  assert.ok(redacted.text.endsWith(PERMISSION_REDACTED_NOTE))
+})
+
+test('permissionAsk: a redacted detail keeps the redacted note last, after the cut note when both apply', () => {
+  const secret = 'sk-' + 'A'.repeat(30)
+  const short = permissionAsk('p', 'Bash', `echo ${secret}`, [], FIT)
+  assert.ok(!short.text.includes(secret))
+  assert.ok(short.text.includes('[REDACTED]'))
+  assert.equal(short.full, false)
+  assert.equal(short.text.endsWith(PERMISSION_REDACTED_NOTE), true)
+  assert.equal(short.text.includes(PERMISSION_CUT_NOTE), false)
+  const both = permissionAsk('p', 'Bash', `echo ${secret} ⋯ 3 code points elided ⋯`, [], FIT)
+  const bothTail = `\n\n${PERMISSION_CUT_NOTE}\n\n${PERMISSION_REDACTED_NOTE}`
+  assert.ok(both.text.endsWith(bothTail))
+})
+
+test('permissionAsk: secrets are redacted before the detail is cut, so none leaks across the cut', () => {
   const secret = 'sk-' + 'A'.repeat(30)
   // The secret starts just before the cut: redacted first, so neither the secret nor its head survives the cut.
-  const straddle = 'x'.repeat(PERM_DETAIL_CHARS - 10) + ' ' + secret + ' tail'
-  const out = permissionMessage('p', 'Bash', straddle, [])
-  assert.ok(!out.includes(secret))
-  assert.ok(!out.includes('sk-AAAA'), 'no head of the secret either')
-  // Within the limit, the marker is shown in place of the secret.
-  const shortOut = permissionMessage('p', 'Bash', `echo ${secret}`, [])
-  assert.ok(!shortOut.includes(secret))
-  assert.ok(shortOut.includes('[REDACTED]'))
+  const fit: Fit = { max: 330, format: 'plain' }
+  const straddle = 'x'.repeat(200) + ' ' + secret + ' tail'
+  const v = permissionAsk('p', 'Bash', straddle, [], fit)
+  assert.ok(!v.text.includes(secret))
+  assert.ok(!v.text.includes('sk-AAAA'), 'no head of the secret either')
+  assert.ok(Array.from(v.text).length <= 330)
+  assert.equal(v.full, false)
+})
+
+test('permRows: Deny only when Allow is refused', () => {
+  assert.deepEqual(permRows('abcd1234', false), [[{ text: '❌ Deny', data: 'apm:abcd1234:n' }]])
+})
+
+test('chatFit: the chat text limit with its measure, plain format', () => {
+  assert.deepEqual(chatFit({ capabilities: { text: { maxChars: 4096 } } }), { max: 4096, format: 'plain' })
+  const m = (t: string) => t.length
+  assert.equal(chatFit({ capabilities: { text: { maxChars: 10, measure: m } } }).measure, m)
 })
 
 test('permRows: Allow and Deny on one row, with the ask id', () => {

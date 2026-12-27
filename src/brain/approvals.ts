@@ -1,5 +1,6 @@
 // Tool approvals and approval reminders: verdict parsing, the owner check, the TTL and the prompt text. No I/O.
 import { MINUTE, cutAt, redact } from './common.ts'
+import { measureOf, type Fit } from './chat-layout.ts'
 
 export const PERMISSION_TTL_MS = 30 * MINUTE
 export const TG_PERMISSION_EXPAND_LIMIT = 3500
@@ -89,20 +90,56 @@ function safeInput(raw: string, secrets: readonly string[]): string {
   return redact(prettyInput(redact(raw, secrets)), secrets)
 }
 
-// The sender cuts input_preview before it reaches the router; a trailing ellipsis marks that cut.
-export function inputCutBySender(raw: string): boolean {
-  return raw.endsWith('…')
+// The text the chat measures against: the chat's limit and its measure, as the chat sends it. Plain text; the
+// measure is the chat's own when it has one (a platform that counts escaped characters), the length otherwise.
+export const TG_FIT: Fit = { max: 4096, format: 'plain' }
+export function chatFit(chat: { readonly capabilities: { readonly text: { readonly maxChars: number; readonly measure?: Fit['measure'] } } }): Fit {
+  const t = chat.capabilities.text
+  return { max: t.maxChars, format: 'plain', ...(t.measure ? { measure: t.measure } : {}) }
+}
+
+// The sender cuts a field before it reaches the router. A cut shows as an elision marker, a trailing ellipsis
+// (JSON closers may follow it) or an unserializable value; any of them, in the description or the input, is a cut.
+const SENDER_ELIDED_RE = /⋯ \d+ code points elided ⋯/
+const SENDER_TRAILING_RE = /…[\s"}\]]*$/
+export function cutBySender(raw: string): boolean {
+  return SENDER_ELIDED_RE.test(raw) || SENDER_TRAILING_RE.test(raw) || raw.includes('(value unserializable)')
+}
+
+// The sender already redacted a secret in the description or the input.
+export function senderRedacted(raw: string): boolean {
+  return raw.includes('[REDACTED]')
+}
+
+// The longest prefix of `body` (whole code points) that, followed by '…' and `tail`, measures within `cap`.
+// A body that fits with its tail is returned with the tail and no '…'.
+export function capWithTail(body: string, tail: string, fit: Fit, cap: number): string {
+  if (measureOf(body + tail, fit) <= cap) return body + tail
+  const chars = Array.from(body)
+  let lo = 0
+  let hi = chars.length
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2)
+    if (measureOf(chars.slice(0, mid).join('') + '…' + tail, fit) <= cap) lo = mid
+    else hi = mid - 1
+  }
+  return chars.slice(0, lo).join('') + '…' + tail
 }
 
 // True when the first view shows the whole description and input, so Allow is offered without See more.
-export function firstViewComplete(d: PermissionDetails, secrets: readonly string[] = []): boolean {
-  if (inputCutBySender(d.input_preview)) return false
-  return redact(d.description, secrets).length <= PERMISSION_DESC_LIMIT && safeInput(d.input_preview, secrets).length <= PERMISSION_INPUT_LIMIT
+// `text` is the first view as sent (label and notes included); it must measure within the chat's fit.
+export function firstViewComplete(d: PermissionDetails, secrets: readonly string[], fit: Fit, text: string): boolean {
+  if (cutBySender(d.description) || cutBySender(d.input_preview)) return false
+  if (redact(d.description, secrets).length > PERMISSION_DESC_LIMIT) return false
+  if (safeInput(d.input_preview, secrets).length > PERMISSION_INPUT_LIMIT) return false
+  return measureOf(text, fit) <= fit.max
 }
 
-// True when redaction changes the description or the input (either pass). Computed once when the request
-// arrives. A redacted request can only be denied from Telegram: part of what the user would approve is hidden.
+// True when redaction changes the description or the input (either pass), or the sender already redacted one.
+// Computed once when the request arrives. A redacted request can only be denied from Telegram: part of what the
+// user would approve is hidden.
 export function permissionRedacted(d: PermissionDetails, secrets: readonly string[] = []): boolean {
+  if (senderRedacted(d.description) || senderRedacted(d.input_preview)) return true
   if (redact(d.description, secrets) !== d.description) return true
   const once = redact(d.input_preview, secrets)
   if (once !== d.input_preview) return true
@@ -154,22 +191,23 @@ function expandedBody(d: PermissionDetails, secrets: readonly string[]): string 
   )
 }
 
-// True when the expanded text shows everything: it fits the chat limit and the sender did not cut the input.
-export function expandedViewComplete(d: PermissionDetails, secrets: readonly string[] = [], limit: number = TG_PERMISSION_EXPAND_LIMIT): boolean {
-  if (inputCutBySender(d.input_preview)) return false
-  return expandedBody(d, secrets).length <= Math.min(TG_PERMISSION_EXPAND_LIMIT, limit)
+// The expanded text is cut to this many measured characters at most: the chat's limit and the expand limit.
+function expandCap(fit: Fit): number {
+  return Math.min(TG_PERMISSION_EXPAND_LIMIT, fit.max)
 }
 
-// `limit` is the chat's text limit; the expanded text stays under it and under TG_PERMISSION_EXPAND_LIMIT.
-// The approve-at-the-desk line and the redacted note, when either applies, stay at the end (the redacted note last).
-export function expandedPermissionText(d: PermissionDetails, secrets: readonly string[] = [], redacted = false, limit: number = TG_PERMISSION_EXPAND_LIMIT): string {
-  const cap = Math.min(TG_PERMISSION_EXPAND_LIMIT, limit)
+// True when the expanded text shows everything: it measures within the chat's fit and the sender did not cut.
+export function expandedViewComplete(d: PermissionDetails, secrets: readonly string[] = [], fit: Fit = TG_FIT): boolean {
+  if (cutBySender(d.description) || cutBySender(d.input_preview)) return false
+  return measureOf(expandedBody(d, secrets), fit) <= expandCap(fit)
+}
+
+// The expanded text stays within the chat's fit and the expand limit. The approve-at-the-desk line and the redacted
+// note, when either applies, stay at the end (the redacted note last); the body is cut to leave room for them.
+export function expandedPermissionText(d: PermissionDetails, secrets: readonly string[] = [], redacted = false, fit: Fit = TG_FIT): string {
   const text = expandedBody(d, secrets)
-  const complete = expandedViewComplete(d, secrets, limit)
-  const tail = (complete ? '' : `\n\n${PERMISSION_CUT_NOTE}`) + (redacted ? `\n\n${PERMISSION_REDACTED_NOTE}` : '')
+  const complete = expandedViewComplete(d, secrets, fit)
   if (complete && !redacted) return text
-  if (text.length + tail.length <= cap) return text + tail
-  // The notes stay at the end, so the body is cut to leave room for them.
-  const room = cap - tail.length - 1
-  return cutAt(text, room) + '…' + tail
+  const tail = (complete ? '' : `\n\n${PERMISSION_CUT_NOTE}`) + (redacted ? `\n\n${PERMISSION_REDACTED_NOTE}` : '')
+  return capWithTail(text, tail, fit, expandCap(fit))
 }
