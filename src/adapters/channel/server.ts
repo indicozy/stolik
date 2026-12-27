@@ -22,13 +22,14 @@ export function closeSocketServer(server: Server): Promise<void> {
 // Refuses to start if the socket's directory is not owned by the current user, or if another router answers on the
 // socket (AlreadyRunningError; the socket file is left alone). A socket file with no listener is stale and replaced.
 //
-// Peer checks (finding 14): on Linux each connection's pid is read with `ss` (peer.ts). A message whose claudePid is not
-// the caller or one of its parents, or whose claudePid is not a positive integer, is dropped. `ctl unlock`, `pair` and
+// Peer checks (finding 14): on Linux each connection's pid is read with `ss` (peer.ts). A message whose claudePid or
+// agentPid is not the caller or one of its parents, or is not a positive integer, is dropped. `ctl unlock`, `pair` and
 // `pair_confirm` are refused when the caller runs inside a session: below a claude, opencode or pi process, or below a
 // pid the router registered or started (`opts.knownPids`: the session and agent pids and the tmux pane pids of the
 // sessions it spawned; a tmux server pid is not one of them, so the owner's own tmux is not a session). On Linux those
 // three are also refused when the caller pid is unknown or the ancestry cannot be read to the top. Where the peer pid
 // cannot be named (macOS) these checks are skipped and the socket file's mode (0600, below) is the only guard.
+// The caller checks guard against a session's own mistakes; a process that detaches from its session is not recognised.
 //
 // Messages of one connection are dispatched in order, after the peer is known. The close callback waits for them.
 export function startSocketServer(

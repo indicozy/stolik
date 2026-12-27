@@ -30,6 +30,26 @@ test('peerPidFromSs: the owner of the peer end, looked up from the accepted sock
   assert.equal(peerPidFromSs(SS, '9999999'), null, 'an unknown inode gives nothing')
 })
 
+test('parseSsRows: several fds of one process give that pid once per row', () => {
+  const text = 'u_str ESTAB 0 0 /run/user/1000/stolik.sock 6749074 * 6749073 users:(("node",pid=5000,fd=23),("node",pid=5000,fd=24))'
+  assert.deepEqual(parseSsRows(text)[0], { localIno: '6749074', peerIno: '6749073', owner: 5000 })
+})
+
+test('parseSsRows: a process name that holds the pid text is not read as the pid', () => {
+  const text = 'u_str ESTAB 0 0 * 6749073 * 6749074 users:(("x",pid=1,fd=3",pid=5000,fd=23))'
+  assert.deepEqual(parseSsRows(text)[0], { localIno: '6749073', peerIno: '6749074', owner: 5000 })
+})
+
+test('parseSsRows: entries that name two different pids give no owner', () => {
+  const text = 'u_str ESTAB 0 0 * 6749073 * 6749074 users:(("node",pid=5000,fd=23),("node",pid=5001,fd=4))'
+  assert.equal(parseSsRows(text)[0].owner, null)
+})
+
+test('parseSsRows: a users field that cannot be read without doubt gives no owner', () => {
+  const text = 'u_str ESTAB 0 0 * 6749073 * 6749074 users:(("node",pid=5000,fd=23)'
+  assert.equal(parseSsRows(text)[0].owner, null, 'the list is not closed')
+})
+
 test('peerPidFromSs: a peer that has already gone gives null', () => {
   const gone = 'u_str ESTAB 0 0 /run/user/1000/stolik.sock 6749074 * 6749073 users:(("node",pid=5000,fd=23))'
   assert.equal(peerPidFromSs(gone, '6749074'), null)
@@ -83,6 +103,10 @@ test('sessionStateFrom: an incomplete walk with no match is unknown; a match sti
   assert.equal(sessionStateFrom({ chain: [{ pid: 10, comm: 'claude' }], complete: false }, new Set()), 'inside')
 })
 
+test('sessionStateFrom: an empty chain (start pid 1 or below) is unknown, not outside', () => {
+  assert.equal(sessionStateFrom({ chain: [], complete: true }, new Set()), 'unknown')
+})
+
 test('peerLookupSupported: true exactly on Linux', () => {
   assert.equal(peerLookupSupported(), process.platform === 'linux')
 })
@@ -107,6 +131,23 @@ test('gateMessage: a claim that is not the peer or its parent is refused; the ri
   const claim = (c: number, p: number) => c === 777 && p === 100
   assert.equal(gateMessage({ t: 'register', claudePid: 777 }, 100, checks({ claimHolds: claim })).ok, true)
   assert.equal(gateMessage({ t: 'register', claudePid: 888 }, 100, checks({ claimHolds: claim })).ok, false)
+})
+
+test('gateMessage: an agentPid that is not a positive integer is refused', () => {
+  for (const bad of [0, -5, 2.5, 'x']) {
+    const g = gateMessage({ t: 'register', agentPid: bad }, 100, checks({ claimHolds: always }))
+    assert.equal(g.ok, false, String(bad))
+  }
+})
+
+test('gateMessage: an agentPid that is not the peer or its parent is refused; the right one passes', () => {
+  const claim = (c: number, p: number) => c === 777 && p === 100
+  assert.equal(gateMessage({ t: 'register', claudePid: null, agentPid: 777 }, 100, checks({ claimHolds: claim })).ok, true)
+  assert.equal(gateMessage({ t: 'register', claudePid: null, agentPid: 888 }, 100, checks({ claimHolds: claim })).ok, false)
+})
+
+test('gateMessage: an unknown peer accepts an agentPid as before', () => {
+  assert.equal(gateMessage({ t: 'register', agentPid: 888 }, null, checks({ claimHolds: never })).ok, true)
 })
 
 test('gateMessage: an unknown peer skips the claim check for other messages (as before)', () => {

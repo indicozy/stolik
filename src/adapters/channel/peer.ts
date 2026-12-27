@@ -54,12 +54,33 @@ type SsRow = { localIno: string | null; peerIno: string | null; owner: number | 
 
 const isIno = (s: string | undefined): s is string => s !== undefined && /^\d+$/.test(s)
 
+const USERS_OPEN = ' users:('
+// The end of one `("name",pid=N,fd=N)` entry. A name is free text and may hold this same shape, so a match counts only
+// when the entry really ends there: followed by the next entry or by the closing paren of the list.
+const ENTRY_END = /,pid=(\d+),fd=\d+\)/g
+
+// The owner pid from the text after ' users:(' of one row. Null unless every entry that ends properly names one pid.
+function ownerOf(users: string): number | null {
+  if (!users.startsWith('("')) return null
+  const pids = new Set<number>()
+  let closed = false
+  for (const m of users.matchAll(ENTRY_END)) {
+    const after = users.slice(m.index + m[0].length)
+    if (after.startsWith(',("')) pids.add(Number(m[1]))
+    else if (/^\)(\s|$)/.test(after)) {
+      pids.add(Number(m[1]))
+      closed = true
+    }
+  }
+  return closed && pids.size === 1 ? [...pids][0] : null
+}
+
 // One row per unix socket in `ss -xpeH` output: "Netid State Recv-Q Send-Q Local Peer [users:((...pid=N...))] ..."
 // where an address is a path or '*', and each may be followed by its inode.
 export function parseSsRows(text: string): SsRow[] {
   const rows: SsRow[] = []
   for (const line of text.split('\n')) {
-    const cut = line.indexOf(' users:(')
+    const cut = line.indexOf(USERS_OPEN)
     const head = (cut === -1 ? line : line.slice(0, cut)).trim().split(/\s+/)
     const addr = head.slice(4)
     if (addr.length < 2) continue
@@ -67,8 +88,8 @@ export function parseSsRows(text: string): SsRow[] {
     const localIno = isIno(addr[i]) ? addr[i++] : null
     i++ // peer address
     const peerIno = isIno(addr[i]) ? addr[i] : null
-    const pid = cut === -1 ? null : /pid=(\d+)/.exec(line.slice(cut))
-    rows.push({ localIno, peerIno, owner: pid ? Number(pid[1]) : null })
+    const owner = cut === -1 ? null : ownerOf(line.slice(cut + USERS_OPEN.length))
+    rows.push({ localIno, peerIno, owner })
   }
   return rows
 }
@@ -137,6 +158,7 @@ export type SessionState = 'inside' | 'outside' | 'unknown'
 // Classifies a parent chain. `known` holds the pids the router registered or started: the registered session and agent
 // pids, and the pane pids of the tmux sessions it spawned (never a tmux server pid, which a user's own tmux shares). Pure.
 export function sessionStateFrom(walk: ProcWalk, known: ReadonlySet<number>): SessionState {
+  if (walk.chain.length === 0) return 'unknown'
   if (walk.chain.some((l) => HOST_COMMS.has(l.comm) || known.has(l.pid))) return 'inside'
   return walk.complete ? 'outside' : 'unknown'
 }
@@ -174,11 +196,13 @@ export type GateChecks = {
 // claim cannot be checked and the message is accepted, as on macOS). Pure apart from the injected checks.
 export function gateMessage(msg: any, peer: number | null, checks: GateChecks): Gate {
   if (!msg || typeof msg !== 'object') return { ok: true }
-  if (msg.claudePid !== undefined && msg.claudePid !== null) {
-    const claimed = validPid(msg.claudePid)
-    if (claimed === null) return { ok: false, reason: `${String(msg.t)}: claudePid is not a positive integer` }
+  // A claimed pid (claudePid, agentPid) must be a positive integer and the caller or one of its parents.
+  for (const field of ['claudePid', 'agentPid'] as const) {
+    if (msg[field] === undefined || msg[field] === null) continue
+    const claimed = validPid(msg[field])
+    if (claimed === null) return { ok: false, reason: `${String(msg.t)}: ${field} is not a positive integer` }
     if (peer !== null && !checks.claimHolds(claimed, peer)) {
-      return { ok: false, reason: `${String(msg.t)}: claudePid ${claimed} is not the caller or its parent (caller ${peer})` }
+      return { ok: false, reason: `${String(msg.t)}: ${field} ${claimed} is not the caller or its parent (caller ${peer})` }
     }
   }
   // Unlock and pairing are refused from inside a Claude session, so a session cannot lift the kill switch it is under
