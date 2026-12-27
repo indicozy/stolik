@@ -4,6 +4,7 @@
 // so no brain or router file imports an adapter for them (chat connector step 0d).
 import type { Rows } from '../router/state.ts'
 import type { NotifyLevel } from './notify-level.ts'
+import type { IntakeItem } from './messages-types.ts'
 
 // Outbound priority class (queue order). Defined here so callers and the queue share one type.
 export type Priority = 'urgent' | 'normal'
@@ -132,10 +133,17 @@ export type Inbound = {
   album?: AlbumItem[]
   // Where the message came from. Required: an adapter always says it.
   chat: ChatRef
+  // The intake rows this update is part of, set by the adapter when the intake handled it. An album has one per file.
+  intakeKeys?: string[]
 }
 
+export type IntakeFn = (item: IntakeItem) => 'handle' | 'drop'
+
 // A button tap. `message` is null when the platform left the message out. `pressId` is what `ackButton` answers.
-export type ButtonPress = { pressId: string; data: string; message: MessageId | null; from: UserId; chat: ChatRef }
+// `intakeKeys` are the intake rows this tap is part of, set by the adapter when the intake handled it.
+export type ButtonPress = {
+  pressId: string; data: string; message: MessageId | null; from: UserId; chat: ChatRef; intakeKeys?: string[]
+}
 
 export type PermKeyboard = { requestId: string; withMore: boolean; redacted: boolean; full: boolean }
 
@@ -215,6 +223,9 @@ export interface ChatPort {
   // bot's own rights), and for the first successful connect.
   onInbound(fn: (m: Inbound) => Promise<void>): void
   onButton(fn: (c: ButtonPress) => Promise<void>): void
+  // Optional: the adapter asks it for every update that passes its own sender check, before the handler sees the update.
+  // 'drop' means the update is not handled.
+  setIntake?(fn: IntakeFn): void
   onChatEvent(fn: (e: ChatEvent) => Promise<void>): void
   onStarted(fn: () => void): void
   // Orders two message ids of this chat: negative when a is older, 0 when equal, positive when a is newer. The

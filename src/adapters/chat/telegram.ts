@@ -7,10 +7,11 @@ import { isOwnerUser, permissionButtons, redact, type Btn, type Rows } from '../
 import { isE2eCallbackId, isE2eFileId, isE2eId, e2eNum, SYNTHETIC_ID_BASE, type E2e } from '../../router/e2e.ts'
 import { debug, log, errMsg } from '../../router/log.ts'
 import { mdToTelegramHtml } from '../../markdown.ts'
-import { ChatError, type Capabilities, type ChatErrorKind, type ChatEvent, type ChatRef, type ButtonPress, type Inbound, type AlbumItem, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type ChatPort, type ChatId, type MessageId, type ThreadId, type UserId } from '../../brain/chat-types.ts'
+import { ChatError, type Capabilities, type ChatErrorKind, type ChatEvent, type ChatRef, type ButtonPress, type IntakeFn, type Inbound, type AlbumItem, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type ChatPort, type ChatId, type MessageId, type ThreadId, type UserId } from '../../brain/chat-types.ts'
 import { TG_PREFIX, isTgId, tgChat, tgGroupLink, tgMsg, tgNum, tgThread, tgUser } from './tg-ids.ts'
 import { ChunkSendError, RATE_CAPACITY, RATE_PER_MINUTE } from '../../brain/outbound-queue.ts'
 import type { Verdict } from '../../brain/pairing.ts'
+import type { IntakeItem } from '../../brain/messages-types.ts'
 
 const IN_CHAT = new Set(['member', 'administrator', 'creator', 'restricted'])
 
@@ -212,6 +213,8 @@ export class Telegram implements ChatPort {
   private readonly e2e: E2e | null
   private inboundCb: ((m: Inbound) => Promise<void>) | null = null
   private callbackCb: ((c: ButtonPress) => Promise<void>) | null = null
+  // Asked about every update the sender gate lets through, before anything else happens to it (see admitted).
+  private intakeFn: IntakeFn | null = null
   private startedCb: (() => void) | null = null
   private keyboardsCb: ((list: Array<{ messageId: MessageId; dm: boolean }>) => void) | null = null
   private stopping = false
@@ -324,6 +327,13 @@ export class Telegram implements ChatPort {
       // A tap whose message Telegram left out is taken as the owner's private chat.
       const chat = cbMsg ? chatRef(cbMsg.chat, cbMsg) : { kind: 'dm' as const, id: tgChatOf(this.chatId), thread: null }
       const cb2: ButtonPress = { pressId: cb.id, data: cb.data, message: cbMsg ? tgMsg(cbMsg.message_id) : null, from: fromId(cb.from.id), chat }
+      const key = `tg:c:${cb.id}`
+      if (!this.admitted({ kind: 'press', intakeKey: key, press: cb2 })) {
+        // A dropped tap is still answered, so the client stops its spinner.
+        this.ackButton(cb.id).catch(() => {})
+        return
+      }
+      if (this.intakeFn) cb2.intakeKeys = [key]
       if (this.callbackCb) this.callbackCb(cb2).catch((e) => log(`callback error: ${errMsg(e)}`))
     })
     // A service message in the old group when it became a supergroup: the new id arrives here. The brain moves the
@@ -374,6 +384,10 @@ export class Telegram implements ChatPort {
     this.inboundCb = fn
   }
 
+  setIntake(fn: IntakeFn): void {
+    this.intakeFn = fn
+  }
+
   onButton(fn: (c: ButtonPress) => Promise<void>): void {
     this.callbackCb = fn
   }
@@ -398,7 +412,6 @@ export class Telegram implements ChatPort {
     if (!msg || !this.inboundCb) return
     const from = ctx.from?.username ?? ctx.from?.first_name ?? 'user'
     const chat = chatRef(msg.chat, msg)
-    this.rememberChat(tgMsg(msg.message_id), chat.kind === 'dm')
     const m: Inbound = {
       chat,
       kind,
@@ -421,11 +434,31 @@ export class Telegram implements ChatPort {
       label: extra.label,
     }
     const group = 'media_group_id' in msg ? (msg as { media_group_id?: string }).media_group_id : undefined
-    if (group !== undefined && (kind === 'photo' || kind === 'document' || kind === 'audio' || kind === 'video')) {
-      this.collectAlbum(`${chat.id}|${group}`, m)
+    const albumKey = group !== undefined && (kind === 'photo' || kind === 'document' || kind === 'audio' || kind === 'video') ? `${chat.id}|${group}` : null
+    const key = kind === 'edited' ? `tg:e:${ctx.update.update_id}` : `tg:m:${msg.chat.id}:${msg.message_id}`
+    const item: IntakeItem = kind === 'edited'
+      ? { kind: 'edit', intakeKey: key, inbound: m, albumKey: null }
+      : { kind: 'message', intakeKey: key, inbound: m, albumKey }
+    if (!this.admitted(item)) return
+    if (this.intakeFn) m.intakeKeys = [key]
+    this.rememberChat(tgMsg(msg.message_id), chat.kind === 'dm')
+    if (albumKey !== null) {
+      this.collectAlbum(albumKey, m)
       return
     }
     this.receive(m)
+  }
+
+  // The intake's verdict on one update, asked before anything else happens to it. 'handle' lets it go on; 'drop' and a
+  // throw (logged) end its handling. With no intake set every update goes on.
+  private admitted(item: IntakeItem): boolean {
+    if (!this.intakeFn) return true
+    try {
+      return this.intakeFn(item) === 'handle'
+    } catch (e) {
+      log(`intake error: ${errMsg(e)}`)
+      return false
+    }
   }
 
   // Album files arrive as separate updates. They are joined into one inbound (the first message's id, every file, and
@@ -748,9 +781,11 @@ export class KeyedSerial {
 export function joinAlbum(items: Inbound[]): Inbound {
   const sorted = [...items].sort((a, b) => tgNum(a.messageId) - tgNum(b.messageId))
   const first = sorted[0]
+  const intakeKeys = sorted.flatMap((i) => i.intakeKeys ?? [])
   return {
     ...first,
     text: sorted.find((i) => i.text !== '')?.text ?? '',
+    ...(intakeKeys.length > 0 ? { intakeKeys } : {}),
     album: sorted.map((i) => ({ messageId: i.messageId, kind: i.kind, fileRef: i.fileRef, fileName: i.fileName, fileSize: i.fileSize })),
   }
 }
