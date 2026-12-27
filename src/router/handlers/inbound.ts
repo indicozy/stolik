@@ -75,6 +75,7 @@ function logIncoming(router: Router, m: Inbound): void {
       attachments: t.attachments ?? [],
       tg_message_id: m.messageId,
       reply_to: m.replyToId,
+      forwarded: m.forwarded,
     }),
   )
 }
@@ -182,14 +183,16 @@ async function handleInbound(router: Router, m: Inbound): Promise<void> {
     if (reply !== null) return reply === '' ? undefined : say(router, reply, m.messageId)
   }
   const now = router.clock.now()
+  // A reply or a name goes only to a session that can receive it: with a channel, and not closing.
+  const sendable = router.registry.list().filter((x) => x.hasChannel && !router.closing.has(x.key))
   const replyTo: ReplyRef | null =
-    m.replyToId !== null ? resolveMsgRef(router.msgMap.get(m.replyToId), router.registry.list()) : null
+    m.replyToId !== null ? resolveMsgRef(router.msgMap.get(m.replyToId), sendable) : null
   // A swipe-reply to an addon's own message (modes threads) goes to that addon, not to a session (plan 2.11).
   if (replyTo === null && m.kind === 'text' && !m.forwarded && m.replyToId !== null && router.addons?.reply) {
     if (await router.addons.reply(m.text, m.replyToId, m.messageId)) return
   }
   const route = routeInbound(m.text, now, {
-    live: router.registry.list(),
+    live: sendable,
     replyTo,
     attachment: m.kind !== 'text',
     forwarded: m.forwarded,
@@ -279,7 +282,8 @@ async function routeToTopic(router: Router, m: Inbound, threadId: ThreadId, prep
     return
   }
   if (next?.kind === 'session') return deliver(router, next.s, m, m.text, prepared)
-  const live = router.registry.list().filter((x) => x.cwd === rec.cwd)
+  // Only a session that can receive: one with a channel, and not closing (a closing one stays listed until its process ends).
+  const live = router.registry.list().filter((x) => x.cwd === rec.cwd && x.hasChannel && !router.closing.has(x.key))
   const s = topicSessionFor(router, rec, m, live)
   if (!s) {
     if (router.startWhenNoSession) {

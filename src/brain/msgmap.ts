@@ -15,7 +15,7 @@ export type MsgEntry = { key: SessionKey; name: string; cwd: string; thread?: Th
 export function contextStamp(s: Pick<Session, 'backendSessionId' | 'epoch'>): string {
   return `${s.backendSessionId}:${s.epoch}`
 }
-export type ReplyRef = { status: 'live'; session: Session } | { status: 'dead'; name: string }
+export type ReplyRef = { status: 'live'; session: Session } | { status: 'dead'; name: string; backendSessionId: string | null }
 
 // ---------- message -> session map ----------
 
@@ -94,6 +94,14 @@ export function loadMsgMap(json: string, cap: number = MSG_MAP_CAP): MsgMap {
   return map
 }
 
+// The backend session id a context stamp names (`<sessionId>:<epoch>`; the id is the text null when the session had none).
+export function stampSessionId(ctx: string | undefined): string | null {
+  if (ctx === undefined) return null
+  const i = ctx.lastIndexOf(':')
+  const id = i > 0 ? ctx.slice(0, i) : ''
+  return id === '' || id === 'null' ? null : id
+}
+
 // Resolves a stored message mapping to a live session. The key must match and the folder must be the same (a key is
 // per process, but the folder check guards against a key reused by another session). Failing that, name+cwd: keys can
 // change across restarts. Otherwise dead.
@@ -103,5 +111,5 @@ export function resolveMsgRef(entry: MsgEntry | undefined, live: Session[]): Rep
   if (exact) return { status: 'live', session: exact }
   const same = live.find((s) => s.name === entry.name && s.cwd === entry.cwd)
   if (same) return { status: 'live', session: same }
-  return { status: 'dead', name: entry.name }
+  return { status: 'dead', name: entry.name, backendSessionId: stampSessionId(entry.ctx) }
 }

@@ -3,7 +3,7 @@
 import type { AskDecision, AskMsg } from '../../adapters/channel/protocol.ts'
 import type { ButtonPress } from '../../brain/chat-types.ts'
 import type { SocketConn } from '../../ports.ts'
-import { procRef } from '../../brain/sessions.ts'
+import { labelOf, procRef } from '../../brain/sessions.ts'
 import { ASK_REJECT_MESSAGE, PERM_DENY_MESSAGE, approveDecision, answersDecision, askToolName, denyDecision, denyFeedbackMessage, feedbackMessage, fitText, parseAskInput, permRows, permissionMessage, planMessages, planRows, questionRows, questionText, selectedLabels, toggleSelected, type AskCallback } from '../ask.ts'
 import { errMsg } from '../log.ts'
 import { recordMsg } from '../send.ts'
@@ -86,7 +86,7 @@ export async function onAsk(router: Router, conn: SocketConn, msg: AskMsg): Prom
 export async function sendQuestion(router: Router, a: PendingAsk): Promise<void> {
   if (a.input.tool !== 'AskUserQuestion') return
   const q = a.input.questions[a.qIdx]
-  const text = questionText(a.session.name, q, textLimit(router.chat))
+  const text = questionText(labelOf(a.session), q, textLimit(router.chat))
   const rows = questionRows(a.id, a.qIdx, q, a.selected)
   const to = { ...sendTarget(router, 'ask', a.session), session: String(a.session.key) }
   const sent = await inTopic(router, a.session, to, (t) =>
@@ -105,9 +105,9 @@ export async function sendApproval(router: Router, a: PendingAsk): Promise<void>
   if (a.input.tool === 'AskUserQuestion') return
   const isPlan = a.input.tool === 'ExitPlanMode'
   const chunks = a.input.tool === 'ExitPlanMode'
-    ? planMessages(a.session.name, a.input.plan, router.secrets, textLimit(router.chat))
+    ? planMessages(labelOf(a.session), a.input.plan, router.secrets, textLimit(router.chat))
     : a.input.tool === 'Permission'
-      ? [permissionMessage(a.session.name, a.input.toolName, a.input.detail, router.secrets, textLimit(router.chat))]
+      ? [permissionMessage(labelOf(a.session), a.input.toolName, a.input.detail, router.secrets, textLimit(router.chat))]
       : []
   const rows = isPlan ? planRows(a.id) : permRows(a.id)
   const kind = isPlan ? 'plan' : 'approval'

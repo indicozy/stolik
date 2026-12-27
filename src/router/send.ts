@@ -1,4 +1,5 @@
 // Router outbound: sends to Telegram through each session's outbound ledger, file rules, the message map and its save.
+import { labelOf } from '../brain/sessions.ts'
 import { isAbsolute } from 'node:path'
 import type { Kind } from '../adapters/channel/protocol.ts'
 import { errMsg } from './log.ts'
@@ -71,7 +72,7 @@ export async function sendForSession(
   level: NotifyLevel = DEFAULT_LEVEL,
 ): Promise<{ deduped: boolean; messageIds: MessageId[] }> {
   attachLedger(router, s)
-  const texts = text.trim() ? formatForSession(s.name, text, router.secrets, format, textLimit(router.chat)) : []
+  const texts = text.trim() ? formatForSession(labelOf(s), text, router.secrets, format, textLimit(router.chat)) : []
   const parts: Part[] = [
     ...(texts.length > 0 ? [{ kind: 'text', value: texts[0], chunks: texts } as Part] : []),
     ...paths.map((value): Part => ({ kind: 'file', value, photo: isImagePath(value) })),
@@ -240,6 +241,7 @@ export function logRouteDecision(router: Router, m: Inbound, s: Session): void {
       scores: null,
       gap: null,
       tg_message_id: m.messageId,
+      forwarded: m.forwarded,
     }),
   )
 }

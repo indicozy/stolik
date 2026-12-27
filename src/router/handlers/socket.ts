@@ -12,7 +12,7 @@ import { ANSWERED_AT_DESK_TEXT, answeredAtDesk, callKey, previewMatches, type Ca
 import { syncPendingMarker, logSessionOut, pruneRecentPerms } from '../approvals.ts'
 import { PENDING_CAP, hasPhoneTurn, str, type PendingPerm } from '../shared.ts'
 import { claimSpawn, flushSpawn } from '../spawn.ts'
-import { procRef, type SessionKey } from '../../brain/sessions.ts'
+import { labelOf, procRef, type SessionKey } from '../../brain/sessions.ts'
 import { onE2e } from './e2e.ts'
 import { closeSession } from '../close.ts'
 import { advance } from '../reactions.ts'
@@ -233,7 +233,7 @@ export async function onPermissionRequest(router: Router, conn: SocketConn, msg:
     if (state === 'active' && !hasPhoneTurn(s)) return
     const redacted = permissionRedacted(details, router.secrets)
     // Unknown idle time still relays the prompt (it is answerable at either place), marked as such.
-    const text = permissionPromptText(s.name, details, router.secrets, redacted) + (state === 'unknown' ? `\n\n${UNKNOWN_AWAY_NOTE}` : '')
+    const text = permissionPromptText(labelOf(s), details, router.secrets, redacted) + (state === 'unknown' ? `\n\n${UNKNOWN_AWAY_NOTE}` : '')
     if (router.pending.size >= PENDING_CAP) {
       const oldestKey = router.pending.keys().next().value
       const oldest = oldestKey === undefined ? undefined : router.pending.get(oldestKey)
@@ -459,7 +459,11 @@ export async function onNotify(router: Router, conn: SocketConn, msg: NotifyMsg)
     const cwd = str(msg.cwd) ?? ''
     const now = router.clock.now()
     const proc = procRef(pid, (p) => router.platform.processStart(p))
-    const s = router.agent.isInteractive(pid) ? router.registry.upsertFromHook(proc, cwd, now, 'notify') : detachedSession(proc, cwd, now)
+    // A pid-less notify (a systemd job's tg-notify) never makes a registry entry: it uses the session it can be attributed
+    // to, else a detached one (such an entry would have no channel and would take the next topic reply).
+    const s = pid === null
+      ? router.registry.attributable(cwd) ?? detachedSession(proc, cwd, now)
+      : router.agent.isInteractive(pid) ? router.registry.upsertFromHook(proc, cwd, now, 'notify') : detachedSession(proc, cwd, now)
     const level = parseLevel(msg.level)
     const out = level === null ? null : resolveOutboundFiles(router, Array.isArray(msg.files) ? msg.files : [])
     if (level === null || out === null) {

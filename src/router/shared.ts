@@ -162,7 +162,7 @@ export function lastMessageId(a: PendingAsk): MessageId | undefined {
 }
 
 export function notConnected(s: Session): string {
-  return `${s.name} is not connected right now. Try again in a moment.`
+  return `Not delivered: ${s.name} is not connected right now. Send it again in a moment.`
 }
 
 export function str(v: unknown): string | undefined {

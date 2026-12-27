@@ -15,7 +15,7 @@ test('newChatLine: the fields not given take their empty values', () => {
   const l = newChatLine({ ts: when, dir: 'in', kind: 'text', text: 'hi' })
   assert.deepEqual(l, {
     ts: when, dir: 'in', kind: 'text', text: 'hi', raw: null, target: null, topic_id: null, backend: null,
-    scores: null, gap: null, attachments: [], tg_message_id: null, reply_to: null,
+    scores: null, gap: null, attachments: [], tg_message_id: null, reply_to: null, forwarded: null,
   })
 })
 
@@ -110,4 +110,21 @@ test('selectExchanges: the last n lines of one target, oldest first', () => {
   assert.deepEqual(selectExchanges(lines, { type: 'session', name: 'a' }, 0), [])
   assert.deepEqual(selectExchanges(lines, { type: 'session', name: 'zzz' }, 5), [])
   assert.deepEqual(selectExchanges(lines, { type: 'mode', name: 'a' }, 5), [], 'type must match too')
+})
+
+test('forwarded: true and false round-trip through the log line; an old line without it reads as null', () => {
+  const fwd = newChatLine({ ts: when, dir: 'in', kind: 'text', text: 'fwd', forwarded: true })
+  const own = newChatLine({ ts: when, dir: 'in', kind: 'text', text: 'own', forwarded: false })
+  assert.equal(parseJsonl(jsonlLine(fwd))[0].forwarded, true)
+  assert.equal(parseJsonl(jsonlLine(own))[0].forwarded, false)
+  assert.ok(jsonlLine(own).includes('"forwarded":false'))
+  const [old] = parseJsonl('{"ts":"2026-11-01T09:00:00.000Z","dir":"in","kind":"text","text":"hi","tg_message_id":5}\n')
+  assert.equal(old.forwarded, null)
+})
+
+test('forwarded: an outgoing line has no key and reads as null', () => {
+  const out = newChatLine({ ts: when, dir: 'out', kind: 'response', text: 'done' })
+  const line = jsonlLine(out)
+  assert.equal(line.includes('forwarded'), false)
+  assert.equal(parseJsonl(line)[0].forwarded, null)
 })

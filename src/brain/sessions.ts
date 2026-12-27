@@ -5,6 +5,7 @@
 // `cwd:<folder>`. A key is fixed once assigned: a pid-less session that later gets a pid keeps its key, and is found by
 // pid and start (Registry.claim), so topics and the message map never need rekeying.
 import { basename } from 'node:path'
+import { createHash } from 'node:crypto'
 import { OutboundLedger } from '../router/outbound.ts'
 import { MINUTE, cutAt, redact } from './common.ts'
 import type { MessageId, ReactKind, ThreadId } from './chat-types.ts'
@@ -145,6 +146,19 @@ export function validSessionId(v: unknown): string | null {
   return typeof v === 'string' && SESSION_ID_RE.test(v) ? v : null
 }
 
+// The short id of a chat: 3 characters from the sha256 of its backend session id. Nothing is stored, so it is the same
+// after a restart; a new backend session (a new chat, /clear) gets a new one.
+const CHAT_ID_ALPHABET = '23456789abcdefghjkmnpqrstuvwxyz'
+export function chatId(backendSessionId: string): string {
+  const digest = createHash('sha256').update(backendSessionId).digest()
+  return Array.from(digest.subarray(0, 3), (b) => CHAT_ID_ALPHABET[b % CHAT_ID_ALPHABET.length]).join('')
+}
+
+// What the owner reads for a session: its name, and `name·id` once it has a backend session id.
+export function labelOf(s: Pick<Session, 'name' | 'backendSessionId'>): string {
+  return s.backendSessionId ? `${s.name}·${chatId(s.backendSessionId)}` : s.name
+}
+
 // Records one exchanged message. Redacts first, then truncates, so a secret cut at the limit cannot leak.
 export function pushHistory(s: Session, dir: HistoryEntry['dir'], text: string, secrets: readonly string[]): void {
   const clean = redact(text, secrets).trim()
@@ -229,6 +243,17 @@ export class Registry {
     return removed
   }
 
+  // The registered session a pid-less hook in `cwd` belongs to, found without changing anything (claim adopts it). A hook
+  // without a pid can only be attributed to a session without a pid in its folder. A pid-less notify from a non-Claude
+  // agent (an opencode session's own tg-notify) has no claude pid: if exactly one live non-Claude session is in this
+  // folder (e.g. a desk session), it is that session, not a new one.
+  attributable(cwd: string, agent: AgentKind = 'claude'): Session | undefined {
+    const s = mostRecent(this.list(), (x) => x.pid === null && x.cwd === cwd && x.agent === agent && !isExternal(x))
+    if (s !== undefined || agent !== 'claude') return s
+    const others = this.list().filter((x) => x.agent !== 'claude' && x.cwd === cwd && (x.connected || x.pid !== null))
+    return others.length === 1 ? others[0] : undefined
+  }
+
   private claim(proc: ProcRef | null, cwd: string, now: number, channel: boolean, agent: AgentKind = 'claude', by = 'claim'): Session {
     let s: Session | undefined
     if (proc) {
@@ -243,14 +268,7 @@ export class Registry {
         }
       }
     } else if (!channel) {
-      // A hook without a pid can only be attributed to a session without a pid in its folder.
-      s = mostRecent(this.list(), (x) => x.pid === null && x.cwd === cwd && x.agent === agent && !isExternal(x))
-      // A pid-less notify from a non-Claude agent (an opencode session's own tg-notify) has no claude pid. If exactly one
-      // live non-Claude session is in this folder (e.g. a desk session), it is that session, not a new one.
-      if (!s && agent === 'claude') {
-        const others = this.list().filter((x) => x.agent !== 'claude' && x.cwd === cwd && (x.connected || x.pid !== null))
-        if (others.length === 1) s = others[0]
-      }
+      s = this.attributable(cwd, agent)
     }
     if (!s) {
       const project = basename(cwd) || cwd

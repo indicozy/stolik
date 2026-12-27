@@ -10,6 +10,7 @@ import {
   type ResumeItem, type TranscriptMeta,
 } from '../src/brain/resume.ts'
 import { liveSessions, readTranscript, scanTranscripts } from '../src/adapters/transcripts.ts'
+import { chatId } from '../src/brain/sessions.ts'
 import { newSession, validSessionId, type Session } from '../src/router/state.ts'
 import { tmuxNewSessionArgs } from '../src/adapters/tmux.ts'
 
@@ -142,10 +143,12 @@ test('channelSessionFor: matched by the hook session id, or by the live pid', ()
 // ---------- labels and callbacks ----------
 
 test('resumeLabel: title, folder, relative time, and the live mark; at most 64 characters', () => {
-  const base: ResumeItem = { id: ID_A, path: '/x', cwd: '/home/u/Documents/projects/alpha', title: 'Fix login', lastActive: NOW - 3 * 3_600_000, state: 'ended' }
-  assert.equal(resumeLabel(base, NOW), 'Fix login · alpha · 3 h ago')
-  assert.equal(resumeLabel({ ...base, state: 'live-channel' }, NOW), 'Fix login · alpha · 3 h ago · live')
-  assert.equal(resumeLabel({ ...base, state: 'live-no-channel' }, NOW), 'Fix login · alpha · 3 h ago · live, no channel')
+  const base: ResumeItem = { id: ID_A, path: '/x', cwd: '/home/u/Documents/projects/alpha', title: 'Fix login', lastActive: NOW - 3 * 3_600_000, state: 'ended', engine: 'claude' }
+  const cid = chatId(ID_A)
+  assert.equal(resumeLabel(base, NOW), `Fix login · alpha · ${cid} · 3 h ago`)
+  assert.equal(resumeLabel({ ...base, state: 'live-channel' }, NOW), `Fix login · alpha · ${cid} · 3 h ago · live`)
+  assert.equal(resumeLabel({ ...base, state: 'live-no-channel' }, NOW), `Fix login · alpha · ${cid} · 3 h ago · live, no channel`)
+  assert.equal(resumeLabel({ ...base, engine: 'pi', id: 'state-1.json' }, NOW), 'Fix login · alpha · 3 h ago')
   const long = resumeLabel({ ...base, title: 'z'.repeat(200), state: 'live-no-channel' }, NOW)
   assert.ok(Array.from(long).length <= 64)
   assert.ok(long.endsWith('· live, no channel'))

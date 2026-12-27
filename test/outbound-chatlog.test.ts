@@ -9,7 +9,7 @@ import { APPROVAL_EXPIRED_TEXT, PERMISSION_TTL_MS } from '../src/router/state.ts
 import { ASK_TTL_MS } from '../src/router/ask.ts'
 import { sendBootAnnouncement } from '../src/router/handlers/timers.ts'
 import { FakeConn, HOME, OWNER, flush, harness, textFrom } from './helpers/fakes.ts'
-import { tgChat, tgThread } from '../src/adapters/chat/tg-ids.ts'
+import { tgChat, tgMsg, tgThread } from '../src/adapters/chat/tg-ids.ts'
 
 class RecordingLog implements ChatLogPort {
   readonly lines: ChatLine[] = []
@@ -142,4 +142,17 @@ test('a note saved by the core fallback is logged as the confirmation', async ()
   const line = log.lines.find((l) => l.dir === 'out' && l.text === '📝 saved')
   assert.ok(line, 'the confirmation is logged')
   assert.equal(line.topic_id, null)
+})
+
+test('an incoming line says whether the owner forwarded the message: true for a forward, false for a plain message', async () => {
+  const log = new RecordingLog()
+  const h = harness({ chatLog: log })
+  await h.router.start()
+  await h.chat.inbound(textFrom('note: forwarded idea', { messageId: tgMsg(31), forwarded: true }))
+  await h.chat.inbound(textFrom('note: own idea', { messageId: tgMsg(32), forwarded: false }))
+  const fwd = log.lines.find((l) => l.dir === 'in' && l.tg_message_id === tgMsg(31))
+  const own = log.lines.find((l) => l.dir === 'in' && l.tg_message_id === tgMsg(32))
+  assert.ok(fwd && own, 'both incoming messages are logged')
+  assert.equal(fwd.forwarded, true)
+  assert.equal(own.forwarded, false)
 })
