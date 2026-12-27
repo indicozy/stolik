@@ -87,10 +87,12 @@ export class ClaudeCodeBackend implements AgentBackend {
     this.listeners.push(fn)
   }
 
-  async start(handler: SocketHandler): Promise<void> {
+  async start(handler: SocketHandler, knownPids?: () => Iterable<number>): Promise<void> {
     this.server = await startSocketServer(
       (line, msg) => handler.message(this.wrap(line), msg),
       (line) => handler.close(this.wrap(line)),
+      undefined,
+      { knownPids },
     )
   }
 

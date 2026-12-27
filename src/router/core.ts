@@ -227,6 +227,15 @@ export class Router {
   readonly connSession = new Map<SocketConn, Session>()
   readonly pending = new Map<string, PendingPerm>()
   readonly spawns = new Map<string, SpawnQueue>()
+
+  // The pids the router registered or started: each registered session's pid and the pane pid of each spawned session
+  // (the socket's caller check, see startSocketServer).
+  routerPids(): number[] {
+    const out: number[] = []
+    for (const s of this.registry.list()) if (s.pid !== null) out.push(s.pid)
+    for (const q of this.spawns.values()) if (q.panePid !== null) out.push(q.panePid)
+    return out
+  }
   // Spawn tokens of starts that timed out and were stopped: a register that still echoes one is counted as spawned.
   readonly retiredSpawns = new Map<string, { real: string; at: number }>()
   readonly asks = new Map<string, PendingAsk>()
@@ -384,7 +393,7 @@ export class Router {
       message: (conn, msg) => runTraced(traceFromPayload(msg?.trace) ?? newTraceId(), () => onSocket(this, conn, msg)),
       close: (conn) => onSocketClose(this, conn),
     }
-    for (const backend of this.allAgents()) await backend.start(socket)
+    for (const backend of this.allAgents()) await backend.start(socket, () => this.routerPids())
     await this.addons?.start()
     this.chat.start()
     // Folder topics an older build left closed are reopened once (group mode only; see reopenClosedTopics).
