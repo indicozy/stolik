@@ -80,6 +80,9 @@ export type Session = {
   phoneTurn: boolean
   // A phone message was delivered while the session's turn was busy: the Stop of that turn does not end the phone turn.
   phoneQueued: boolean
+  // The turn is one a scheduled task started (its first message came from an addon, origin 'addon'). A task turn that ends
+  // with only [SILENT] has nothing to report, so nothing is forwarded (see onTurnEnded). Any other delivered message clears it.
+  taskTurn: boolean
 }
 
 // ---------- names ----------
@@ -137,6 +140,7 @@ export function newSession(key: SessionKey, name: string, cwd: string, pid: numb
     pendingTg: null,
     phoneTurn: false,
     phoneQueued: false,
+    taskTurn: false,
   }
 }
 

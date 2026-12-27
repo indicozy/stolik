@@ -508,6 +508,7 @@ export async function stopStarted(router: Router, id: string, p: RoutePending, a
       s.pendingTg = null
       s.phoneTurn = false
       s.phoneQueued = false
+      s.taskTurn = false
     }
   }
   const stopped = await router.stopSession(tmuxName).catch(() => false)

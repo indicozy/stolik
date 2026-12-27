@@ -65,6 +65,7 @@ export function announceTerminated(router: Router, s: Session): void {
   s.pendingTg = null
   s.phoneTurn = false
   s.phoneQueued = false
+  s.taskTurn = false
   void say(router, `⚠️ [${labelOf(s)}] was terminated before it finished answering this message.`, pending.messageId, threadTarget(router, pending.thread))
 }
 

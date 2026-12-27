@@ -203,7 +203,7 @@ test('a due task sends "Task started" and then spawns the session in its folder'
   h.tick()
   await until(() => h.spawns().length === 1)
   assert.equal(h.sends()[0]!.payload.text, 'Task started: summarise the inbox (in stolik)')
-  assert.deepEqual(h.spawns()[0]!.payload, { dir: '/x/stolik', prompt: 'summarise the inbox', messageId: 'tg:1' })
+  assert.deepEqual(h.spawns()[0]!.payload, { dir: '/x/stolik', prompt: 'summarise the inbox\nIf there is nothing to report, answer with only [SILENT] and nothing else.', messageId: 'tg:1' })
   assert.deepEqual(loadItems(h.path), [], 'a once task is dropped after it fires')
 })
 
@@ -383,7 +383,7 @@ test('Run now on a missed daily task starts the run and leaves the next run wher
   assert.deepEqual(await h.settle(h.callback(btnData(ask, 'Run now'))), { toast: 'Running now' })
   await until(() => h.spawns().length === 1)
   assert.equal(h.spawns()[0]!.payload.dir, '/x/stolik')
-  assert.equal(h.spawns()[0]!.payload.prompt, 'summarise the inbox')
+  assert.equal(h.spawns()[0]!.payload.prompt, 'summarise the inbox\nIf there is nothing to report, answer with only [SILENT] and nothing else.')
   const stored = loadItems(h.path)
   assert.equal(stored.length, 1)
   assert.equal(stored[0]!.nextRun, WED_0900)

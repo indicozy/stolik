@@ -13,6 +13,8 @@ const PENDING_MS = 15 * 60_000
 const SNOOZE_MS = 3_600_000
 const FIRED_MS = 24 * 3_600_000
 const MAX_FOLDER_BUTTONS = 8
+// Added to a task's first prompt only: a task with nothing to report ends its turn silently (see taskTurn in brain/sessions.ts).
+const SILENT_LINE = 'If there is nothing to report, answer with only [SILENT] and nothing else.'
 const LABEL = { remind: 'Remind', task: 'Task' } as const
 const USAGE = {
   remind: 'Say what and when, e.g. /remind tomorrow 9:00 call mom',
@@ -203,7 +205,7 @@ export function remindHandlers(peer: AddonPeer, deps: RemindDeps): Record<string
     const started = await send(`Task started: ${item.text} (in ${basename(dir)})`)
     const messageId = started?.messageIds?.[0]
     if (typeof messageId !== 'string') throw new Error('the start message has no id')
-    const spawn = (await peer.request('spawn', { dir, prompt: item.text, messageId })) as { ok?: boolean; error?: string } | null
+    const spawn = (await peer.request('spawn', { dir, prompt: `${item.text}\n${SILENT_LINE}`, messageId })) as { ok?: boolean; error?: string } | null
     if (!spawn?.ok) await send(`Task failed to start: ${item.text} (${spawn?.error ?? 'no answer'})`)
   }
 
