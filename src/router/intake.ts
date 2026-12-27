@@ -5,7 +5,7 @@
 import { openMessages, StateError } from '../adapters/messages-sqlite.ts'
 import { next } from '../brain/inbox.ts'
 import type {
-  InboxRow, IntakeItem, IntakeVerdict, MessagesStore, PreparedMessage, SessionRef, WaitReason,
+  InboxRow, IntakeItem, IntakeVerdict, MessagesStore, PreparedMessage, SessionRef, StoredFile, WaitReason,
 } from '../brain/messages-types.ts'
 import type { Outcome } from './outcome.ts'
 import type { IntakeFn } from '../brain/chat-types.ts'
@@ -27,6 +27,10 @@ export type Intake = {
   intake: IntakeFn
   // What the session gets is known (the file is here, the voice note is text).
   notePrepared: (keys: readonly string[], p: PreparedMessage) => void
+  // The side effect about to run for the update, named as the next start reads it (see atRestart in brain/inbox.ts).
+  noteStep: (keys: readonly string[], step: string) => void
+  // The files on disk for the update, and the raw transcript of a voice note once it is made.
+  noteFiles: (keys: readonly string[], files: StoredFile[], transcriptRaw?: string | null) => void
   // How the message ended, or what it waits for (see outcome.ts).
   noteOutcome: (keys: readonly string[], outcome: Outcome, f: { reason?: string; target?: SessionRef }) => void
   settle: (keys: string[]) => void
@@ -212,6 +216,24 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps): Intake {
     })
   }
 
+  function noteStep(keys: readonly string[], step: string): void {
+    guarded(keys, `step ${step}`, () => {
+      const id = leadRow(keys)
+      const row = id === null ? null : store.get(id)
+      if (id === null || row === null || SETTLED.has(row.state)) return
+      store.setStep(id, step, deps.now())
+    })
+  }
+
+  function noteFiles(keys: readonly string[], files: StoredFile[], transcriptRaw?: string | null): void {
+    guarded(keys, 'the files', () => {
+      const id = leadRow(keys)
+      const row = id === null ? null : store.get(id)
+      if (id === null || row === null || SETTLED.has(row.state)) return
+      store.patch(id, { files, ...(transcriptRaw === undefined ? {} : { transcriptRaw }) }, deps.now())
+    })
+  }
+
   function noteOutcome(keys: readonly string[], outcome: Outcome, f: { reason?: string; target?: SessionRef }): void {
     guarded(keys, `outcome ${outcome}`, () => {
       const id = leadRow(keys)
@@ -259,5 +281,5 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps): Intake {
     return old.length
   }
 
-  return { intake, notePrepared, noteOutcome, settle, endOldRows, close: () => store.close() }
+  return { intake, notePrepared, noteStep, noteFiles, noteOutcome, settle, endOldRows, close: () => store.close() }
 }
