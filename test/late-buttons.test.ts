@@ -472,10 +472,11 @@ test('Retry on a read-only start that failed, then a crash right after the claim
   await flush()
   meantFor(s, 60, { profile: 'claude', readOnly: true }, first.clock.now())
   // The claim of Retry is written, and the router dies before the message goes on.
-  const crashed = await run(s, { group: true, before: (hh) => { hh.chat.requeue = () => {} } })
+  const crashed = await run(s, { group: true })
   await pass(crashed, 95_000)
   const notice = askedNotice(crashed, 'did not connect after the restart')
   assert.ok(notice, 'the owner is told')
+  crashed.chat.requeue = () => {}
   await tap(crashed, notice.opts?.rows?.[0]?.[0]?.data ?? '', notice.id, 'pg1', topic)
   await flush()
   assert.equal(crashed.agent.startedSessions.length, 0, 'nothing is started before the crash')

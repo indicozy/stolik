@@ -244,6 +244,30 @@ test('a message waiting for a start keeps its place: a message sent after the re
   assert.equal(s.open().length, 0)
 })
 
+test('two messages waiting for one start that never registers, and a session of the folder connected: after 200 s nothing is delivered, each has one notice', async () => {
+  const s = newStore()
+  const first = await run(s, { group: true })
+  await connect(first)
+  const chat = { kind: 'home' as const, id: GROUP, thread: tgThread(100) }
+  await first.chat.inbound(textFrom('/new fix the bug', { messageId: tgMsg(60), chat }))
+  await flush()
+  await first.chat.inbound(textFrom('/new and the docs', { messageId: tgMsg(61), chat }))
+  await flush()
+  const token = row(s, 60)?.spawnToken
+  assert.ok(token, 'the start has a token')
+  assert.equal(row(s, 61)?.spawnToken, token, 'both wait for the same start')
+
+  const h = await run(s, { group: true })
+  await pass(h, SESSIONS_BACK_MS)
+  await connect(h)
+  await pass(h, 200_000 - SESSIONS_BACK_MS)
+  assert.deepEqual(got(h), [], 'nothing is delivered')
+  assert.equal(h.agent.startedSessions.length, 0, 'no start happened')
+  assert.equal(h.chat.sent.filter((m) => m.text.includes('did not connect after the restart')).length, 2, 'each message has one notice')
+  assert.notEqual(row(s, 60)?.askedAt, null)
+  assert.notEqual(row(s, 61)?.askedAt, null)
+})
+
 test('a cut-off message and a message waiting for the same start: the cut-off one goes first, with the repeat line', async () => {
   const s = newStore()
   const first = await run(s, { group: true })

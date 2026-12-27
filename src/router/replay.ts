@@ -116,9 +116,7 @@ export function replayAtStart(router: Router): void {
     router.logger.log(`another version of stolik ran in between: ${tell.length} open message(s) not sent by themselves`)
     if (tell.length > 0) void say(router, GAP_SUMMARY)
   }
-  // A message that waits for its start is handled on its own if the chat hands it on again; if nothing does, the start's
-  // timeout still hands it over or tells the owner.
-  if (queue.some((q) => q.job.how === 'awaited')) router.clock.setTimer(() => void startsOver(router, state), SPAWN_TIMEOUT_MS)
+  // A message that waits for its start is handled by its own job, when the chat's queue reaches it. Its wait ends at the start's timeout.
   for (const row of tell) void tellOwner(router, row, whyOf(row, gap))
   const awaited = queue.filter((q) => q.job.how === 'awaited').length
   if (queue.length + tell.length > 0) {
@@ -289,15 +287,6 @@ async function awaitStart(router: Router, state: State, m: Inbound, row: InboxRo
     return tellOwner(router, row, GONE_WAITED)
   }
   await give(router, s, m, row, row.isRepeat)
-}
-
-// The awaited messages that no run handed on by the start's timeout. Each goes on as its own job would.
-async function startsOver(router: Router, state: State): Promise<void> {
-  for (const [m, job] of [...state.jobs]) {
-    if (job.how !== 'awaited') continue
-    state.jobs.delete(m)
-    void awaitStart(router, state, m, job.row).catch((e: unknown) => jobFailed(router, m, e))
-  }
 }
 
 // An error in an awaited or repeat job is logged and said under its message, as a late message's is.
