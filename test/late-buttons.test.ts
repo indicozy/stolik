@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { openMessages } from '../src/adapters/messages-sqlite.ts'
 import { tgChat, tgMsg, tgThread } from '../src/adapters/chat/tg-ids.ts'
 import { KeyedSerial } from '../src/adapters/chat/telegram.ts'
-import type { ButtonPress, ChatId } from '../src/brain/chat-types.ts'
+import type { ButtonPress, ChatId, MessageId } from '../src/brain/chat-types.ts'
 import { ASK_EXPIRE_MS, next } from '../src/brain/inbox.ts'
 import type { MessagesStore } from '../src/brain/messages-types.ts'
 import { makeIntake, type IntakeMode } from '../src/router/intake.ts'
@@ -74,7 +74,7 @@ function askedNotice(h: H, words: string) {
   return h.chat.sent.find((m) => m.text.includes(words))
 }
 
-function tap(h: H, data: string, messageId: number, pressId: string, chat?: ButtonPress['chat']): Promise<void> {
+function tap(h: H, data: string, messageId: MessageId, pressId: string, chat?: ButtonPress['chat']): Promise<void> {
   return h.chat.callback({ pressId, data, message: messageId, from: h.router.ownerId, chat })
 }
 
@@ -562,7 +562,7 @@ test('a file held in its download for a read-only session is refused when a star
   const s = newStore()
   const first = await run(s)
   first.chat.onInbound(() => never)
-  void first.chat.inbound(textFrom('', { messageId: tgMsg(10), kind: 'file', fileRef: 'f1', fileName: 'doc.txt', fileSize: 10 }))
+  void first.chat.inbound(textFrom('', { messageId: tgMsg(10), kind: 'document', fileRef: 'f1', fileName: 'doc.txt', fileSize: 10 }))
   await flush()
   meantFor(s, 10, { profile: 'claude', readOnly: true }, first.clock.now())
   // The download of the file is held until the test lets it go.
