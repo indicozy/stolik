@@ -459,7 +459,11 @@ export async function onNotify(router: Router, conn: SocketConn, msg: NotifyMsg)
     const cwd = str(msg.cwd) ?? ''
     const now = router.clock.now()
     const proc = procRef(pid, (p) => router.platform.processStart(p))
-    const s = router.agent.isInteractive(pid) ? router.registry.upsertFromHook(proc, cwd, now, 'notify') : detachedSession(proc, cwd, now)
+    // A pid-less notify (a systemd job's tg-notify) never makes a registry entry: it uses the session it can be attributed
+    // to, else a detached one (such an entry would have no channel and would take the next topic reply).
+    const s = pid === null
+      ? router.registry.attributable(cwd) ?? detachedSession(proc, cwd, now)
+      : router.agent.isInteractive(pid) ? router.registry.upsertFromHook(proc, cwd, now, 'notify') : detachedSession(proc, cwd, now)
     const level = parseLevel(msg.level)
     const out = level === null ? null : resolveOutboundFiles(router, Array.isArray(msg.files) ? msg.files : [])
     if (level === null || out === null) {

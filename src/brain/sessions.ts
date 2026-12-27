@@ -243,6 +243,17 @@ export class Registry {
     return removed
   }
 
+  // The registered session a pid-less hook in `cwd` belongs to, found without changing anything (claim adopts it). A hook
+  // without a pid can only be attributed to a session without a pid in its folder. A pid-less notify from a non-Claude
+  // agent (an opencode session's own tg-notify) has no claude pid: if exactly one live non-Claude session is in this
+  // folder (e.g. a desk session), it is that session, not a new one.
+  attributable(cwd: string, agent: AgentKind = 'claude'): Session | undefined {
+    const s = mostRecent(this.list(), (x) => x.pid === null && x.cwd === cwd && x.agent === agent && !isExternal(x))
+    if (s !== undefined || agent !== 'claude') return s
+    const others = this.list().filter((x) => x.agent !== 'claude' && x.cwd === cwd && (x.connected || x.pid !== null))
+    return others.length === 1 ? others[0] : undefined
+  }
+
   private claim(proc: ProcRef | null, cwd: string, now: number, channel: boolean, agent: AgentKind = 'claude', by = 'claim'): Session {
     let s: Session | undefined
     if (proc) {
@@ -257,14 +268,7 @@ export class Registry {
         }
       }
     } else if (!channel) {
-      // A hook without a pid can only be attributed to a session without a pid in its folder.
-      s = mostRecent(this.list(), (x) => x.pid === null && x.cwd === cwd && x.agent === agent && !isExternal(x))
-      // A pid-less notify from a non-Claude agent (an opencode session's own tg-notify) has no claude pid. If exactly one
-      // live non-Claude session is in this folder (e.g. a desk session), it is that session, not a new one.
-      if (!s && agent === 'claude') {
-        const others = this.list().filter((x) => x.agent !== 'claude' && x.cwd === cwd && (x.connected || x.pid !== null))
-        if (others.length === 1) s = others[0]
-      }
+      s = this.attributable(cwd, agent)
     }
     if (!s) {
       const project = basename(cwd) || cwd

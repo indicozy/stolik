@@ -41,7 +41,7 @@ test('a message the agent refuses is answered in the topic as not connected: no 
 
   await chat.inbound(textFrom('are you there'))
 
-  assert.ok(chat.texts().includes('proj is not connected right now. Try again in a moment.'), JSON.stringify(chat.texts()))
+  assert.ok(chat.texts().includes('Not delivered: proj is not connected right now. Send it again in a moment.'), JSON.stringify(chat.texts()))
   assert.deepEqual(chat.reactions, [])
   assert.equal(router.registry.get('4242:start-4242')?.pendingTg ?? null, null)
 })
