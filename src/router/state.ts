@@ -22,9 +22,9 @@ import { MSG_MAP_CAP, MsgMap, loadMsgMap, resolveMsgRef } from '../brain/msgmap.
 import type { MsgEntry, ReplyRef } from '../brain/msgmap.ts'
 import {
   APPROVAL_EXPIRED_TEXT, PERMISSION_DESC_LIMIT, PERMISSION_INPUT_LIMIT, PERMISSION_INPUT_MORE, PERMISSION_REDACTED_NOTE,
-  PERMISSION_REDACTED_REFUSAL, PERMISSION_REPLY_RE, PERMISSION_TTL_MS, TG_PERMISSION_EXPAND_LIMIT, approvalReminderDue,
+  PERMISSION_REDACTED_REFUSAL, PERMISSION_REPLY_RE, PERMISSION_CUT_NOTE, PERMISSION_CUT_REFUSAL, PERMISSION_MORE_REFUSAL, PERMISSION_TTL_MS, TG_PERMISSION_EXPAND_LIMIT, approvalReminderDue,
   approvalReminderText, expandedPermissionText, isOwnerUser, parseCallbackData, permissionButtons, permissionPromptText,
-  permissionRedacted, permissionRefusal, permissionVerdict, verdictLabel,
+  permissionRedacted, permissionRefusal, permissionVerdict, verdictLabel, firstViewComplete, expandedViewComplete,
 } from '../brain/approvals.ts'
 import type { PermButton, PermissionDetails } from '../brain/approvals.ts'
 import { AWAY_IDLE_MS, evaluateAway } from '../brain/away.ts'

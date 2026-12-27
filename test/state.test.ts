@@ -10,7 +10,8 @@ import {
   PERMISSION_INPUT_MORE, redact, fileAllowed, isInsideDir, RateLimiter, sanitizeFileName,
   isImagePath, hasTrustAccepted, isDevChannelsDialog, MINUTE, STOP_MIN_TURN_MS, PROACTIVE_GAP_MS, TG_TEXT_LIMIT, AWAY_IDLE_MS,
   TG_PERMISSION_EXPAND_LIMIT, PERMISSION_REDACTED_NOTE, PERMISSION_REDACTED_REFUSAL,
-  permissionRedacted, permissionRefusal, permissionButtons,
+  permissionRedacted, permissionRefusal, permissionButtons, firstViewComplete, expandedViewComplete,
+  PERMISSION_CUT_NOTE, PERMISSION_CUT_REFUSAL, PERMISSION_MORE_REFUSAL,
   approvalReminderDue, approvalReminderText, APPROVAL_EXPIRED_TEXT, PERMISSION_TTL_MS,
   newSession, ROUTE_PENDING_TTL_MS,
   isInteractiveClaude, detachedSession, parseProjectRef, resolveProject, trustedDirs, noFolderText, liveSummary,
@@ -738,21 +739,56 @@ test('permissionRedacted is false for clean input and true when redaction change
 
 test('permissionButtons: a redacted request has no Allow button, initial or expanded', () => {
   const labels = (b: { text: string }[]) => b.map((x) => x.text)
-  assert.deepEqual(labels(permissionButtons('abcde', { withMore: true, redacted: false })), ['See more', '✅ Allow', '❌ Deny'])
-  assert.deepEqual(labels(permissionButtons('abcde', { withMore: false, redacted: false })), ['✅ Allow', '❌ Deny'])
-  assert.deepEqual(labels(permissionButtons('abcde', { withMore: true, redacted: true })), ['See more', '❌ Deny'])
-  assert.deepEqual(labels(permissionButtons('abcde', { withMore: false, redacted: true })), ['❌ Deny'])
-  const redactedAll = permissionButtons('abcde', { withMore: true, redacted: true })
+  assert.deepEqual(labels(permissionButtons('abcde', { withMore: true, redacted: false, full: true })), ['See more', '✅ Allow', '❌ Deny'])
+  assert.deepEqual(labels(permissionButtons('abcde', { withMore: false, redacted: false, full: true })), ['✅ Allow', '❌ Deny'])
+  assert.deepEqual(labels(permissionButtons('abcde', { withMore: true, redacted: true, full: true })), ['See more', '❌ Deny'])
+  assert.deepEqual(labels(permissionButtons('abcde', { withMore: false, redacted: true, full: true })), ['❌ Deny'])
+  const redactedAll = permissionButtons('abcde', { withMore: true, redacted: true, full: true })
+  assert.deepEqual(labels(permissionButtons('abcde', { withMore: true, redacted: false, full: false })), ['See more', '❌ Deny'])
+  assert.deepEqual(labels(permissionButtons('abcde', { withMore: false, redacted: false, full: false })), ['❌ Deny'])
   assert.equal(redactedAll.some((b) => b.data.startsWith('perm:allow:')), false)
   assert.equal(redactedAll.find((b) => b.text === '❌ Deny')?.data, 'perm:deny:abcde')
 })
 
 test('permissionRefusal refuses only allow on a redacted request (text yes and callback allow alike)', () => {
-  assert.equal(permissionRefusal('allow', true), PERMISSION_REDACTED_REFUSAL)
+  const shown = { redacted: true, shown: true, expanded: false }
+  assert.equal(permissionRefusal('allow', shown), PERMISSION_REDACTED_REFUSAL)
   assert.equal(PERMISSION_REDACTED_REFUSAL, "Can't allow this one from Telegram — part of it was hidden. Approve at the desk.")
-  assert.equal(permissionRefusal('deny', true), null)
-  assert.equal(permissionRefusal('allow', false), null)
-  assert.equal(permissionRefusal('deny', false), null)
+  assert.equal(permissionRefusal('deny', { ...shown }), null)
+  assert.equal(permissionRefusal('allow', { redacted: false, shown: true, expanded: false }), null)
+  assert.equal(permissionRefusal('deny', { redacted: false, shown: false, expanded: false }), null)
+})
+
+test('a prompt whose full text was never shown cannot be allowed by text: See more first, or the desk when still cut', () => {
+  assert.equal(permissionRefusal('allow', { redacted: false, shown: false, expanded: false }), PERMISSION_MORE_REFUSAL)
+  assert.equal(permissionRefusal('allow', { redacted: false, shown: false, expanded: true }), PERMISSION_CUT_REFUSAL)
+  assert.equal(permissionRefusal('deny', { redacted: false, shown: false, expanded: true }), null)
+  assert.match(PERMISSION_MORE_REFUSAL, /See more/)
+  assert.match(PERMISSION_CUT_REFUSAL, /Approve at the desk/)
+})
+
+test('firstViewComplete: false when the description or input is over its limit or the sender cut the input', () => {
+  assert.equal(firstViewComplete({ tool_name: 'Bash', description: 'd', input_preview: '{"command":"ls"}' }), true)
+  assert.equal(firstViewComplete({ tool_name: 'Bash', description: 'd'.repeat(PERMISSION_DESC_LIMIT), input_preview: '{}' }), true)
+  assert.equal(firstViewComplete({ tool_name: 'Bash', description: 'd'.repeat(PERMISSION_DESC_LIMIT + 1), input_preview: '{}' }), false)
+  assert.equal(firstViewComplete({ tool_name: 'Write', description: 'd', input_preview: JSON.stringify({ c: 'z'.repeat(PERMISSION_INPUT_LIMIT) }) }), false)
+  assert.equal(firstViewComplete({ tool_name: 'Bash', description: 'd', input_preview: 'echo hi …' }), false)
+})
+
+test('expandedViewComplete: true only when the expanded text fits the chat limit and the sender did not cut', () => {
+  assert.equal(expandedViewComplete({ tool_name: 'Bash', description: 'd', input_preview: '{"a":1}' }), true)
+  assert.equal(expandedViewComplete({ tool_name: 'Write', description: 'd', input_preview: JSON.stringify({ c: 'z'.repeat(10_000) }) }), false)
+  assert.equal(expandedViewComplete({ tool_name: 'Bash', description: 'd', input_preview: '{"a":1}…' }), false)
+  assert.equal(expandedViewComplete({ tool_name: 'Bash', description: 'd', input_preview: 'x'.repeat(2000) }, [], false, 1000), false)
+})
+
+test('expandedPermissionText ends with the approve-at-the-desk line when the expanded view is still cut', () => {
+  const big = { tool_name: 'Write', description: 'd', input_preview: JSON.stringify({ content: 'z'.repeat(10_000) }) }
+  const t = expandedPermissionText(big)
+  assert.ok(t.endsWith(PERMISSION_CUT_NOTE))
+  assert.ok(t.length <= TG_PERMISSION_EXPAND_LIMIT)
+  const short = expandedPermissionText({ tool_name: 'Bash', description: 'd', input_preview: '{"a":1}' })
+  assert.equal(short.includes(PERMISSION_CUT_NOTE), false)
 })
 
 test('permission prompt and expanded text end with the hidden-input note only when redacted', () => {

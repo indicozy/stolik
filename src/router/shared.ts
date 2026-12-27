@@ -39,6 +39,10 @@ export type PendingPerm = {
   details: PermissionDetails
   // Fixed when the request arrives: a redacted request can never be allowed from Telegram.
   redacted: boolean
+  // Whether the full text has been on screen (first view or See more). Allow needs it.
+  shown: boolean
+  // Whether See more was tapped.
+  expanded: boolean
   createdAt: number
   // One reminder reply is sent at half the TTL (approvalReminderDue).
   reminded: boolean

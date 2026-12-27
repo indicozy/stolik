@@ -66,6 +66,10 @@ export const PERMISSION_INPUT_MORE = '… (truncated, tap See more)'
 export const PERMISSION_REDACTED_NOTE =
   "⚠️ Part of this input was hidden because it looks like a secret. Approve it at the desk if it's expected."
 export const PERMISSION_REDACTED_REFUSAL = "Can't allow this one from Telegram — part of it was hidden. Approve at the desk."
+// Shown when the expanded text is still cut: the whole input is not in the chat, so it is approved at the desk.
+export const PERMISSION_CUT_NOTE = 'Too long to approve from the chat. Approve at the desk.'
+export const PERMISSION_CUT_REFUSAL = 'Too long to allow from Telegram. Approve at the desk.'
+export const PERMISSION_MORE_REFUSAL = 'Tap See more first to read the full input.'
 
 // Pretty-prints JSON tool input; anything that does not parse is returned unchanged.
 function prettyInput(raw: string): string {
@@ -85,6 +89,17 @@ function safeInput(raw: string, secrets: readonly string[]): string {
   return redact(prettyInput(redact(raw, secrets)), secrets)
 }
 
+// The sender cuts input_preview before it reaches the router; a trailing ellipsis marks that cut.
+export function inputCutBySender(raw: string): boolean {
+  return raw.endsWith('…')
+}
+
+// True when the first view shows the whole description and input, so Allow is offered without See more.
+export function firstViewComplete(d: PermissionDetails, secrets: readonly string[] = []): boolean {
+  if (inputCutBySender(d.input_preview)) return false
+  return redact(d.description, secrets).length <= PERMISSION_DESC_LIMIT && safeInput(d.input_preview, secrets).length <= PERMISSION_INPUT_LIMIT
+}
+
 // True when redaction changes the description or the input (either pass). Computed once when the request
 // arrives. A redacted request can only be denied from Telegram: part of what the user would approve is hidden.
 export function permissionRedacted(d: PermissionDetails, secrets: readonly string[] = []): boolean {
@@ -95,18 +110,25 @@ export function permissionRedacted(d: PermissionDetails, secrets: readonly strin
   return redact(pretty, secrets) !== pretty
 }
 
-// Why a verdict must not be applied from Telegram, or null when it may be. Only allow is ever refused.
-export function permissionRefusal(behavior: 'allow' | 'deny', redacted: boolean): string | null {
-  return behavior === 'allow' && redacted ? PERMISSION_REDACTED_REFUSAL : null
+// What the owner has been shown of a prompt: `shown` when the full text is on screen, `expanded` once See more was tapped.
+export type PermissionView = { redacted: boolean; shown: boolean; expanded: boolean }
+
+// Why a verdict must not be applied from Telegram, or null when it may be. Only allow is ever refused, and only
+// while the full text was never shown (or the request is redacted).
+export function permissionRefusal(behavior: 'allow' | 'deny', view: PermissionView): string | null {
+  if (behavior === 'deny') return null
+  if (view.redacted) return PERMISSION_REDACTED_REFUSAL
+  if (view.shown) return null
+  return view.expanded ? PERMISSION_CUT_REFUSAL : PERMISSION_MORE_REFUSAL
 }
 
 export type PermButton = { text: string; data: string }
 
-// The inline keyboard for a permission prompt. A redacted request never gets Allow, initial or expanded.
-export function permissionButtons(requestId: string, opts: { withMore: boolean; redacted: boolean }): PermButton[] {
+// The inline keyboard for a permission prompt. Allow needs the full text on screen (`full`); a redacted request never gets it.
+export function permissionButtons(requestId: string, opts: { withMore: boolean; redacted: boolean; full: boolean }): PermButton[] {
   const buttons: PermButton[] = []
   if (opts.withMore) buttons.push({ text: 'See more', data: `perm:more:${requestId}` })
-  if (!opts.redacted) buttons.push({ text: '✅ Allow', data: `perm:allow:${requestId}` })
+  if (opts.full && !opts.redacted) buttons.push({ text: '✅ Allow', data: `perm:allow:${requestId}` })
   buttons.push({ text: '❌ Deny', data: `perm:deny:${requestId}` })
   return buttons
 }
@@ -125,16 +147,29 @@ export function permissionPromptText(
   return redacted ? `${body}\n\n${PERMISSION_REDACTED_NOTE}` : body
 }
 
-// `limit` is the chat's text limit; the expanded text stays under it and under TG_PERMISSION_EXPAND_LIMIT.
-export function expandedPermissionText(d: PermissionDetails, secrets: readonly string[] = [], redacted = false, limit: number = TG_PERMISSION_EXPAND_LIMIT): string {
-  const cap = Math.min(TG_PERMISSION_EXPAND_LIMIT, limit)
-  const text = redact(
+function expandedBody(d: PermissionDetails, secrets: readonly string[]): string {
+  return redact(
     `🔐 Permission: ${d.tool_name}\n\ndescription: ${d.description}\ninput:\n${safeInput(d.input_preview, secrets)}`,
     secrets,
   )
-  if (!redacted) return text.length > cap ? cutAt(text, cap) + '…' : text
-  // The note always stays at the end, so the body is cut to leave room for it.
-  const note = `\n\n${PERMISSION_REDACTED_NOTE}`
-  const room = cap - note.length - 1
-  return (text.length > room ? cutAt(text, room) + '…' : text) + note
+}
+
+// True when the expanded text shows everything: it fits the chat limit and the sender did not cut the input.
+export function expandedViewComplete(d: PermissionDetails, secrets: readonly string[] = [], limit: number = TG_PERMISSION_EXPAND_LIMIT): boolean {
+  if (inputCutBySender(d.input_preview)) return false
+  return expandedBody(d, secrets).length <= Math.min(TG_PERMISSION_EXPAND_LIMIT, limit)
+}
+
+// `limit` is the chat's text limit; the expanded text stays under it and under TG_PERMISSION_EXPAND_LIMIT.
+// The approve-at-the-desk line and the redacted note, when either applies, stay at the end (the redacted note last).
+export function expandedPermissionText(d: PermissionDetails, secrets: readonly string[] = [], redacted = false, limit: number = TG_PERMISSION_EXPAND_LIMIT): string {
+  const cap = Math.min(TG_PERMISSION_EXPAND_LIMIT, limit)
+  const text = expandedBody(d, secrets)
+  const complete = expandedViewComplete(d, secrets, limit)
+  const tail = (complete ? '' : `\n\n${PERMISSION_CUT_NOTE}`) + (redacted ? `\n\n${PERMISSION_REDACTED_NOTE}` : '')
+  if (complete && !redacted) return text
+  if (text.length + tail.length <= cap) return text + tail
+  // The notes stay at the end, so the body is cut to leave room for them.
+  const room = cap - tail.length - 1
+  return cutAt(text, room) + '…' + tail
 }
