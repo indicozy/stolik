@@ -663,6 +663,67 @@ test('a notice that failed is told at the next start', async () => {
   assert.notEqual(row(s, 10)?.askedAt, null)
 })
 
+test('a notice that failed at the start is asked again at the next sweep, once, and its button works', async () => {
+  const s = newStore()
+  const first = await run(s)
+  first.chat.onInbound(() => never)
+  void first.chat.inbound(textFrom('old', { messageId: tgMsg(10) }))
+  await flush()
+  let down = true
+  const h = await run(s, {
+    late: 11 * MIN,
+    before: (hh) => {
+      const send = hh.chat.sendText.bind(hh.chat)
+      hh.chat.sendText = ((...a: Parameters<typeof send>) => (down ? Promise.reject(new Error('no network')) : send(...a))) as typeof send
+    },
+  })
+  await pass(h, SESSIONS_BACK_MS)
+  assert.equal(row(s, 10)?.askedAt, null, 'the notice did not go out at the start')
+  down = false
+  await pass(h, 60_000)
+  const notice = askedNotice(h, 'more than 10 minutes old')
+  assert.equal(h.chat.sent.filter((m) => m.text.includes('more than 10 minutes old')).length, 1, 'one notice')
+  assert.notEqual(row(s, 10)?.askedAt, null)
+  await connect(h)
+  await tap(h, notice?.opts?.rows?.[0]?.[0]?.data ?? '', notice?.id ?? 0, 'p1')
+  await flush()
+  assert.equal(got(h).filter((c) => c.includes('old')).length, 1, 'the button sends it once')
+})
+
+test('a slow notice and a sweep during it: one notice', async () => {
+  const s = newStore()
+  const first = await run(s)
+  first.chat.onInbound(() => never)
+  void first.chat.inbound(textFrom('old', { messageId: tgMsg(10) }))
+  await flush()
+  let release = (): void => {}
+  const gate = new Promise<void>((done) => { release = done })
+  const h = await run(s, {
+    late: 11 * MIN,
+    before: (hh) => {
+      const send = hh.chat.sendText.bind(hh.chat)
+      hh.chat.sendText = ((...a: Parameters<typeof send>) => gate.then(() => send(...a))) as typeof send
+    },
+  })
+  await pass(h, 30_000)
+  release()
+  await pass(h, 5000)
+  assert.equal(h.chat.sent.filter((m) => m.text.includes('more than 10 minutes old')).length, 1, 'one notice')
+  assert.notEqual(row(s, 10)?.askedAt, null)
+})
+
+test('in shadow a notice is not asked again, and nothing is said', async () => {
+  const s = newStore()
+  const first = await run(s)
+  first.chat.onInbound(() => never)
+  void first.chat.inbound(textFrom('old', { messageId: tgMsg(10) }))
+  await flush()
+  const h = await run(s, { mode: 'shadow', late: 11 * MIN })
+  await pass(h, 60_000)
+  assert.equal(h.chat.sent.filter((m) => m.text.includes('more than 10 minutes old')).length, 0)
+  assert.equal(row(s, 10)?.askedAt, null)
+})
+
 test('a store opened and closed next to a messages.db leaves messages.db and its -wal and -shm byte-identical', () => {
   const box = sandboxPaths('sidecar')
   try {

@@ -20,6 +20,7 @@ import { logSessionOut, rememberRecentPerm, syncPendingMarker } from '../approva
 import { idleAlertText } from '../../brain/away.ts'
 import { sweepIdle } from '../close.ts'
 import type { Router } from '../core.ts'
+import { askAgain } from '../replay.ts'
 
 // Once per process, when polling starts. The send is outbound-only: not gated by presence or /lock,
 // not recorded in msgMap, and silent.
@@ -128,6 +129,7 @@ export function sweep(router: Router): void {
   }
   dropOldCloseButtons(router)
   expireLate(router, now)
+  askAgain(router)
   // Sessions of non-interactive claude runs are dropped (they exit on their own anyway).
   for (const s of router.registry.list()) {
     // The backend is read before the session leaves the registry (agentFor falls back to Claude for a missing key).

@@ -10,7 +10,7 @@ import type { InboxRow, SessionRef } from '../brain/messages-types.ts'
 import type { Session } from '../brain/sessions.ts'
 import { isOwnerUser } from '../brain/approvals.ts'
 import { AUTO_DELIVER_MS } from '../brain/inbox.ts'
-import type { MessagesStore } from '../brain/messages-types.ts'
+import type { ButtonRow, MessagesStore, WaitReason } from '../brain/messages-types.ts'
 import { newTraceId, runTraced } from '../brain/observe.ts'
 import { basename } from 'node:path'
 import type { Router } from './core.ts'
@@ -37,7 +37,8 @@ const LOOK_EVERY_MS = 500
 type Job = { how: 'again' } | { how: 'repeat'; row: InboxRow } | { how: 'late'; row: InboxRow; afterRestart?: boolean } | { how: 'awaited'; row: InboxRow }
 // awaiting: the start token of each message that waits for its start, with the start's rights. arrived: the sessions that
 // registered with those tokens, since the restart.
-type State = { jobs: Map<Inbound, Job>; awaiting: Map<string, SessionRef['start']>; arrived: Map<string, Session>; startedAt: number }
+// gap: another version of stolik ran in between. telling: the rows whose notice is being sent, so one row never gets two.
+type State = { jobs: Map<Inbound, Job>; awaiting: Map<string, SessionRef['start']>; arrived: Map<string, Session>; startedAt: number; gap: boolean; telling: Set<number> }
 const states = new WeakMap<Router, State>()
 
 // The notices say what happened; the buttons under them say what to do.
@@ -83,7 +84,7 @@ export function replayAtStart(router: Router): void {
   if (!intake?.replays) return
   // Worked out before the rows are claimed: a gap keeps the open messages from going on by themselves.
   const gap = gapDetected(intake.messages, router.traces, router.clock.now())
-  const state: State = { jobs: new Map(), awaiting: new Map(), arrived: new Map(), startedAt: router.clock.now() }
+  const state: State = { jobs: new Map(), awaiting: new Map(), arrived: new Map(), startedAt: router.clock.now(), gap, telling: new Set() }
   states.set(router, state)
   // A late button taken before the restart is over: its message is handled by the rows below or left to the owner.
   const now = router.clock.now()
@@ -178,7 +179,7 @@ export async function handleOrReplay(router: Router, m: Inbound): Promise<void> 
 export function goOnLate(router: Router, row: InboxRow): void {
   let state = states.get(router)
   if (!state) {
-    state = { jobs: new Map(), awaiting: new Map(), arrived: new Map(), startedAt: router.clock.now() }
+    state = { jobs: new Map(), awaiting: new Map(), arrived: new Map(), startedAt: router.clock.now(), gap: false, telling: new Set() }
     states.set(router, state)
   }
   const m = inboundOf(row)
@@ -326,11 +327,41 @@ function jobFailed(router: Router, m: Inbound, e: unknown): Promise<void> {
 
 // The row counts as asked once the message is out, so a restart in between tells the owner again rather than never.
 async function tellOwner(router: Router, row: InboxRow, text: string): Promise<void> {
-  if ('pressId' in row.payload) {
-    await say(router, 'A restart cut off a button you tapped. Tap it again if nothing happened.')
+  const state = states.get(router)
+  if (state?.telling.has(row.id)) return
+  state?.telling.add(row.id)
+  try {
+    if ('pressId' in row.payload) {
+      await say(router, 'A restart cut off a button you tapped. Tap it again if nothing happened.')
+      return
+    }
+    await askOwner(router, row, inboundOf(row), text)
+  } finally {
+    state?.telling.delete(row.id)
+  }
+}
+
+// The reasons of a notice that did not go out at the start: it is asked again at the sweeps, until it is out.
+const ASK_AGAIN: ReadonlySet<WaitReason> = new Set(['stale', 'interrupted', 'start-failed', 'not-connected'])
+
+// Called at every sweep. An open message whose notice did not go out is asked again. A row with a live late button is not.
+// A failure on one row is logged and the others go on.
+export function askAgain(router: Router): void {
+  const state = states.get(router)
+  const intake = router.intake
+  if (!state || !intake?.replays) return
+  let live: ButtonRow[]
+  try {
+    live = intake.messages.liveButtons('late')
+  } catch (e) {
+    router.logger.log(`late buttons not read for asking again: ${errMsg(e)}`)
     return
   }
-  await askOwner(router, row, inboundOf(row), text)
+  for (const row of intake.messages.open()) {
+    if (row.state !== 'waiting' || row.askedAt !== null || row.reason === null || !ASK_AGAIN.has(row.reason)) continue
+    if (live.some((b) => b.inboxId === row.id)) continue
+    tellOwner(router, row, whyOf(row, state.gap)).catch((e: unknown) => router.logger.log(`notice not asked again: ${errMsg(e)}`))
+  }
 }
 
 export function inboundOf(row: InboxRow): Inbound {
