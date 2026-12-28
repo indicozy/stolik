@@ -14,7 +14,7 @@ import { crashPoint } from './crashpoint.ts'
 import { errMsg } from './log.ts'
 import { DUPLICATE_WINDOW_MS, outboundKeys, type OutboundSource, type OutboxView } from './outbound.ts'
 import { sessionRef } from './outcome.ts'
-import { SESSION_BACKEND, logOutgoing, mentionedImages, quotedMessage, recordMsg, scheduleSave } from './send.ts'
+import { SESSION_BACKEND, logOutgoing, mentionedImages, quotedMessage, recordMsg, scheduleSave, storedFileRefusal } from './send.ts'
 import { formatForSession, isImagePath, markSent, pushHistory, textLimit, type Session, type SessionFormat, type SessionKey } from './state.ts'
 import { inTopic, outKindFor, sendTarget } from './topics.ts'
 
@@ -76,6 +76,7 @@ function headsOf(session: Pick<SessionRef, 'name' | 'backendSessionId'> | null):
 // False when nothing is known (a timeout, a connection that broke after the request went out): the part is `unknown`.
 const NOT_CONNECTED = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'])
 export function isCertainlyNotSent(e: unknown): boolean {
+  if (e instanceof FileRefused) return true
   const ce = chatErrorOf(e)
   if (ce) {
     if (ce.status !== undefined || ce.kind === 'rate-limited') return true
@@ -86,6 +87,15 @@ export function isCertainlyNotSent(e: unknown): boolean {
   if (causeCodes(reason).some((c) => NOT_CONNECTED.has(c))) return true
   // The queue's own refusals: the send was never tried.
   return reason instanceof Error && /^not sent: |outbound queue is shutting down/.test(reason.message)
+}
+
+// A file part that failed the file rules right before its send (send.ts storedFileRefusal). It was not sent, and a retry
+// would be refused the same way: the part fails for good.
+export class FileRefused extends Error {
+  constructor(reason: string) {
+    super(reason)
+    this.name = 'FileRefused'
+  }
 }
 
 // The Node error codes along the chain of causes of an error.
@@ -368,8 +378,11 @@ async function sendRow(router: Router, st: State, row: OutboxRow): Promise<void>
         i = end
       } else {
         try {
-          const id = await within(async (t) => {
+          const id = await within((t) => {
             start(p)
+            // Checked on every try, and nothing is awaited between the check and the call that hands the path over.
+            const refusal = storedFileRefusal(router, s, p.path ?? '')
+            if (refusal !== null) return Promise.reject(new FileRefused(refusal))
             return router.chat.sendFile(p.path ?? '', p.kind === 'photo', { ...t, level: row.level })
           })
           record(p, id)

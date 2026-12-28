@@ -60,12 +60,13 @@ function sessionRoot(router: Router, s: Session): string | null {
 }
 
 // The file rules for one file: the refuse rules, then in strict mode (config outboundFiles) the folder roots: the session's
-// folder, the attachments folder and the temp folder, all by realpath.
-function fileVerdict(router: Router, s: Session, written: string, real: string): { ok: true } | { ok: false; reason: string } {
+// folder, the attachments folder and the temp folder, all by realpath. Without a session (an outbox row whose session is
+// not registered) there is no session root: the rules are never wider for a session that is only a name on disk.
+function fileVerdict(router: Router, s: Session | null, written: string, real: string): { ok: true } | { ok: false; reason: string } {
   const verdict = fileAllowed(real, router.home, secretFilesOf(router), outboundPlaces(router, written))
   if (!verdict.ok || router.outboundFiles !== 'strict') return verdict
   return strictRootAllowed(real, {
-    session: sessionRoot(router, s),
+    session: s ? sessionRoot(router, s) : null,
     inbox: resolvedOr(router, router.inboxDir),
     temp: resolvedOr(router, tmpdir()),
   })
@@ -78,24 +79,46 @@ export function resolveOutboundFiles(router: Router, files: string[], s: Session
     if (!isAbsolute(f)) return { error: `refused: not an absolute path` }
     const real = router.platform.realpath(f)
     if (!real) return { error: 'refused: file not found' }
-    const st = router.platform.fileInfo(real)
-    if (!st) return { error: 'refused: file not found' }
-    if (!st.isFile) return { error: 'refused: not a regular file' }
-    const cap = router.chat.capabilities.files.maxUploadBytes
-    if (st.size > cap) {
-      // Telegram's wording is unchanged; another app's notice names its own limit.
-      const mb = Math.round(cap / (1024 * 1024))
-      const app = router.chat.capabilities.displayName
-      return { error: `refused: larger than ${mb} MB${app === 'Telegram' ? '' : ` (the ${app} upload limit)`}` }
-    }
-    const verdict = fileVerdict(router, s, f, real)
-    if (!verdict.ok) {
-      router.audit.event({ event: 'refused_file', reason: verdict.reason })
-      return { error: verdict.reason }
-    }
+    const refusal = outboundFileRefusal(router, s, f, real)
+    if (refusal !== null) return { error: refusal }
     paths.push(real)
   }
   return { paths }
+}
+
+// The checks of one file at its realpath: a regular file, under the upload limit, allowed by the file rules of the
+// config as it is now. Null when it may be sent, else the reason; a refusal by the rules is audited. `s` null: no session.
+function outboundFileRefusal(router: Router, s: Session | null, written: string, real: string): string | null {
+  const st = router.platform.fileInfo(real)
+  if (!st) return 'refused: file not found'
+  if (!st.isFile) return 'refused: not a regular file'
+  const cap = router.chat.capabilities.files.maxUploadBytes
+  if (st.size > cap) {
+    // Telegram's wording is unchanged; another app's notice names its own limit.
+    const mb = Math.round(cap / (1024 * 1024))
+    const app = router.chat.capabilities.displayName
+    return `refused: larger than ${mb} MB${app === 'Telegram' ? '' : ` (the ${app} upload limit)`}`
+  }
+  const verdict = fileVerdict(router, s, written, real)
+  if (!verdict.ok) {
+    router.audit.event({ event: 'refused_file', reason: verdict.reason })
+    return verdict.reason
+  }
+  return null
+}
+
+// The same checks for a file an outbox row names, made again right before it is sent: the row can be much older than its
+// send, and its path may lead somewhere else by now. The stored path is a realpath, so it must still be its own realpath
+// (a file swapped for a link is refused), and the file must pass today's rules. Null when it may be sent.
+export const FILE_CHANGED = 'refused: the file is not the one the answer named'
+export function storedFileRefusal(router: Router, s: Session | null, stored: string): string | null {
+  const real = router.platform.realpath(stored)
+  if (!real) return 'refused: file not found'
+  if (real !== stored) {
+    router.audit.event({ event: 'refused_file', reason: FILE_CHANGED })
+    return FILE_CHANGED
+  }
+  return outboundFileRefusal(router, s, stored, real)
 }
 
 // The backend every session-bound chat line names (design §4.11).
