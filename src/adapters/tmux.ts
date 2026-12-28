@@ -290,10 +290,13 @@ export async function watchDevChannelsDialog(
   return { kind: 'timeout', pane }
 }
 
-export type TypeOutcome = { kind: 'sent' } | { kind: 'refused'; reason: 'unsent-text' | 'no-prompt' } | { kind: 'failed'; error: string }
+export type TypeOutcome =
+  | { kind: 'sent' }
+  | { kind: 'refused'; reason: 'unsent-text' | 'no-prompt' | 'prompt-changed' }
+  | { kind: 'failed'; error: string }
 export type TypeOptions = { run?: TmuxRun; sleep?: (ms: number) => Promise<void> }
 
-// The pause between the typed text and Enter, so the prompt has taken the text in first.
+// The pause between the typed text and the second look at the pane, so the prompt has taken the text in first.
 const TYPE_ENTER_MS = 500
 const PROMPT = '❯'
 const RULE_RE = /^─+$/
@@ -314,8 +317,21 @@ function stripSpaces(s: string): string {
   return s.replace(/\x1b\[[0-9;]*m/g, '').replace(/[\u00a0 ]/g, '')
 }
 
+// The index of the last line with ❯ in a capture, or -1.
+function promptIndex(lines: string[]): number {
+  for (let i = lines.length - 1; i >= 0; i--) if (lines[i].includes(PROMPT)) return i
+  return -1
+}
+
+// True when the line under the prompt line at `at` is a rule of ─.
+function ruleUnder(lines: string[], at: number): boolean {
+  return at >= 0 && at + 1 < lines.length && RULE_RE.test(ruleLine(lines[at + 1]))
+}
+
 // Types `text` into the session's prompt and presses Enter. The prompt is the last line with ❯, and it must be followed by
-// a rule of ─. When the prompt holds text already, nothing is typed. Never throws.
+// a rule of ─. When the prompt holds text already, nothing is typed. After the text is typed and the pause, the pane is
+// captured again: Enter is pressed only when the prompt still holds exactly the typed text, with the rule under it. Otherwise
+// (a dialog opened, the text changed, or the capture failed) no key is sent, so Enter cannot approve a dialog. Never throws.
 export async function typeCommand(name: string, text: string, opts: TypeOptions = {}): Promise<TypeOutcome> {
   const run = opts.run ?? runTmux
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
@@ -323,18 +339,19 @@ export async function typeCommand(name: string, text: string, opts: TypeOptions 
   const cap = await run('tmux', ['capture-pane', '-e', '-p', '-t', target])
   if (cap.code !== 0) return { kind: 'failed', error: cap.stderr.trim() || `capture-pane exit ${cap.code}` }
   const lines = cap.stdout.split('\n')
-  let at = -1
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (lines[i].includes(PROMPT)) {
-      at = i
-      break
-    }
-  }
-  if (at < 0 || at + 1 >= lines.length || !RULE_RE.test(ruleLine(lines[at + 1]))) return { kind: 'refused', reason: 'no-prompt' }
+  const at = promptIndex(lines)
+  if (!ruleUnder(lines, at)) return { kind: 'refused', reason: 'no-prompt' }
   if (bareLine(lines[at]) !== PROMPT) return { kind: 'refused', reason: 'unsent-text' }
   const typed = await run('tmux', ['send-keys', '-t', target, '-l', text])
   if (typed.code !== 0) return { kind: 'failed', error: typed.stderr.trim() || `send-keys exit ${typed.code}` }
   await sleep(TYPE_ENTER_MS)
+  const again = await run('tmux', ['capture-pane', '-e', '-p', '-t', target])
+  if (again.code !== 0) return { kind: 'refused', reason: 'prompt-changed' }
+  const lines2 = again.stdout.split('\n')
+  const at2 = promptIndex(lines2)
+  if (!ruleUnder(lines2, at2) || bareLine(lines2[at2]) !== PROMPT + stripSpaces(text)) {
+    return { kind: 'refused', reason: 'prompt-changed' }
+  }
   const enter = await run('tmux', ['send-keys', '-t', target, 'Enter'])
   if (enter.code !== 0) return { kind: 'failed', error: enter.stderr.trim() || `send-keys exit ${enter.code}` }
   return { kind: 'sent' }

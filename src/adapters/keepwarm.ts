@@ -51,7 +51,7 @@ function deadlineIn(path: string, key: string): number | null {
 export type KeepwarmOutcome =
   | { kind: 'answered'; text: string }
   | { kind: 'no-answer' }
-  | { kind: 'refused'; reason: 'unsent-text' | 'no-prompt' }
+  | { kind: 'refused'; reason: 'unsent-text' | 'no-prompt' | 'prompt-changed' }
   | { kind: 'failed'; error: string }
 
 export type KeepwarmTarget = { tmux: string; cwd: string; sessionId: string | null }

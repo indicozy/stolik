@@ -8,17 +8,27 @@ import { exactTarget, typeCommand, type Run, type TmuxRun } from '../src/adapter
 const RULE = '─'.repeat(40)
 const IDLE = `\x1b[39m❯\u00a0\x1b[2mWassup, any news\x1b[0m`
 const BARE = '\x1b[39m❯\u00a0'
+// The development-channels dialog: its ❯ line is not followed by a rule.
+const DIALOG = ['WARNING: Loading development channels', '', '❯ 1. I am using this for local development', '  2. Exit'].join('\n')
 
-// A fake tmux whose capture-pane returns `pane`; `captureFail` and `sendFail` make those commands exit 1. Every call and
-// every sleep is recorded in `log`, in order.
-function fakeTmux(pane: string, opts: { captureFail?: boolean; sendFail?: boolean } = {}) {
+// A fake tmux. The first capture-pane returns `pane`; the second one (after the text is typed) returns `after`: a string, or
+// 'fail' to exit 1. By default it shows the prompt with the typed text and the rule under it, as a real pane would. `sendFail`
+// makes send-keys exit 1. Every call and every sleep is recorded in `log`, in order.
+function fakeTmux(pane: string, opts: { captureFail?: boolean; sendFail?: boolean; after?: string | 'fail' } = {}) {
   const log: string[] = []
+  let typed = ''
+  let captures = 0
   const run: TmuxRun = async (cmd, args): Promise<Run> => {
     log.push([cmd, ...args].join(' '))
     if (args[0] === 'capture-pane') {
+      captures++
       if (opts.captureFail) return { code: 1, stdout: '', stderr: "can't find session: x" }
-      return { code: 0, stdout: pane, stderr: '' }
+      if (captures === 1) return { code: 0, stdout: pane, stderr: '' }
+      if (opts.after === 'fail') return { code: 1, stdout: '', stderr: "can't find session: x" }
+      const out = opts.after ?? `\x1b[39m❯\u00a0\x1b[94m${typed}\x1b[39m\n${RULE}`
+      return { code: 0, stdout: out, stderr: '' }
     }
+    if (args.includes('-l')) typed = args[args.length - 1]
     if (opts.sendFail) return { code: 1, stdout: '', stderr: 'send failed' }
     return { code: 0, stdout: '', stderr: '' }
   }
@@ -27,6 +37,8 @@ function fakeTmux(pane: string, opts: { captureFail?: boolean; sendFail?: boolea
   }
   return { log, run, sleep }
 }
+
+const enters = (log: string[]) => log.filter((l) => l.endsWith(' Enter')).length
 
 test('an idle prompt (dim hint, SGR, NBSP) is typed into, paused, then Enter is pressed', async () => {
   const f = fakeTmux(`old line\n${IDLE}\n${RULE}\n`)
@@ -37,6 +49,7 @@ test('an idle prompt (dim hint, SGR, NBSP) is typed into, paused, then Enter is 
     `tmux capture-pane -e -p -t ${t}`,
     `tmux send-keys -t ${t} -l cache-tax status`,
     'sleep 500',
+    `tmux capture-pane -e -p -t ${t}`,
     `tmux send-keys -t ${t} Enter`,
   ])
 })
@@ -88,5 +101,39 @@ test('a failed send-keys is failed, and Enter is not pressed', async () => {
   const f = fakeTmux(`${IDLE}\n${RULE}`, { sendFail: true })
   const r = await typeCommand('tg-a', 'x', { run: f.run, sleep: f.sleep })
   assert.equal(r.kind, 'failed')
-  assert.equal(f.log.some((l) => l.endsWith(' Enter')), false)
+  assert.equal(enters(f.log), 0)
+})
+
+test('the real pane line with the typed command passes the second look, with and without a space before the args', async () => {
+  const real = `\x1b[39m❯\u00a0\x1b[94m/keepwarm\x1b[39m 8h\n${RULE}`
+  const f = fakeTmux(`${IDLE}\n${RULE}`, { after: real })
+  assert.deepEqual(await typeCommand('tg-a', '/keepwarm 8h', { run: f.run, sleep: f.sleep }), { kind: 'sent' })
+  assert.equal(enters(f.log), 1)
+  const g = fakeTmux(`${IDLE}\n${RULE}`, { after: `\x1b[39m❯\u00a0\x1b[94m/keepwarm \x1b[39mstatus\n${RULE}` })
+  assert.deepEqual(await typeCommand('tg-a', '/keepwarm status', { run: g.run, sleep: g.sleep }), { kind: 'sent' })
+})
+
+test('a dialog in the second capture gets no Enter', async () => {
+  const f = fakeTmux(`${IDLE}\n${RULE}`, { after: DIALOG })
+  assert.deepEqual(await typeCommand('tg-a', 'x', { run: f.run, sleep: f.sleep }), { kind: 'refused', reason: 'prompt-changed' })
+  assert.equal(enters(f.log), 0)
+  assert.equal(f.log.filter((l) => l.includes('send-keys')).length, 1)
+})
+
+test('changed text in the second capture gets no Enter', async () => {
+  const f = fakeTmux(`${IDLE}\n${RULE}`, { after: `\x1b[39m❯\u00a0\x1b[94mother\x1b[39m\n${RULE}` })
+  assert.deepEqual(await typeCommand('tg-a', 'x', { run: f.run, sleep: f.sleep }), { kind: 'refused', reason: 'prompt-changed' })
+  assert.equal(enters(f.log), 0)
+})
+
+test('a second capture that fails gets no Enter', async () => {
+  const f = fakeTmux(`${IDLE}\n${RULE}`, { after: 'fail' })
+  assert.deepEqual(await typeCommand('tg-a', 'x', { run: f.run, sleep: f.sleep }), { kind: 'refused', reason: 'prompt-changed' })
+  assert.equal(enters(f.log), 0)
+})
+
+test('a dialog in the first capture is still refused, nothing typed', async () => {
+  const f = fakeTmux(DIALOG)
+  assert.deepEqual(await typeCommand('tg-a', 'x', { run: f.run, sleep: f.sleep }), { kind: 'refused', reason: 'no-prompt' })
+  assert.equal(f.log.some((l) => l.includes('send-keys')), false)
 })

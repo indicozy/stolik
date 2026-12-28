@@ -19,7 +19,7 @@ const ANSWER = (text: string) =>
 
 // A temp home with the transcript in place, a fake tmux (pane idle unless `pane` says otherwise), and a fake clock. `onSleep`
 // runs on each poll sleep, with the call count, so a test can write to the transcript.
-function setup(opts: { pane?: string; sendFail?: boolean; onSleep?: (n: number, file: string) => void; initial?: string } = {}) {
+function setup(opts: { pane?: string; after?: string; sendFail?: boolean; onSleep?: (n: number, file: string) => void; initial?: string } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'keepwarm-send-'))
   const file = transcriptPath(home, CWD, SID) as string
   mkdirSync(dirname(file), { recursive: true })
@@ -27,10 +27,19 @@ function setup(opts: { pane?: string; sendFail?: boolean; onSleep?: (n: number, 
   let clock = 0
   let polls = 0
   const calls: string[] = []
+  let typed: string | null = null
+  let captures = 0
   const run: TmuxRun = async (cmd, args): Promise<Run> => {
     calls.push([cmd, ...args].join(' '))
-    if (args[0] === 'capture-pane') return { code: 0, stdout: opts.pane ?? IDLE, stderr: '' }
+    if (args[0] === 'capture-pane') {
+      captures++
+      // After the text is typed, the prompt shows it, as a real pane would.
+      if (captures > 1 && opts.after !== undefined) return { code: 0, stdout: opts.after, stderr: '' }
+      if (captures > 1 && typed !== null) return { code: 0, stdout: `\x1b[39m❯\u00a0${typed}\n${RULE}\n`, stderr: '' }
+      return { code: 0, stdout: opts.pane ?? IDLE, stderr: '' }
+    }
     if (opts.sendFail) return { code: 1, stdout: '', stderr: 'boom' }
+    if (args.includes('-l')) typed = args[args.length - 1]
     return { code: 0, stdout: '', stderr: '' }
   }
   const sleep = async (ms: number) => {
@@ -101,6 +110,16 @@ test('no answer within 5 s is no-answer, after 20 polls of 250 ms', async () => 
   try {
     assert.deepEqual(await t.send(), { kind: 'no-answer' })
     assert.equal(t.polls(), 20)
+  } finally {
+    t.cleanup()
+  }
+})
+
+test('a prompt that changed after typing is refused as prompt-changed, no Enter, and the answer is not read', async () => {
+  const t = setup({ after: `\x1b[39m❯\u00a0\x1b[94mopen\x1b[39m\n${RULE}\n`, onSleep: (n, f) => n === 1 && appendFileSync(f, ANSWER('cache-tax: late')) })
+  try {
+    assert.deepEqual(await t.send(), { kind: 'refused', reason: 'prompt-changed' })
+    assert.equal(t.calls.some((c) => c.endsWith(' Enter')), false)
   } finally {
     t.cleanup()
   }
