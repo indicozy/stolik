@@ -20,7 +20,7 @@ import {
   type GatewayGuildDeleteDispatchData,
   type GatewayMessageCreateDispatchData,
 } from 'discord-api-types/v10'
-import { ChatError, type Capabilities, type ChatEvent, type ChatId, type ButtonPress, type ChatPort, type ChatRef, type Inbound, type IntakeFn, type MessageId, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type ThreadId } from '../../brain/chat-types.ts'
+import { ChatError, chunkHook, type ChunkHooks, type Capabilities, type ChatEvent, type ChatId, type ButtonPress, type ChatPort, type ChatRef, type Inbound, type IntakeFn, type MessageId, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type ThreadId } from '../../brain/chat-types.ts'
 import type { IntakeItem } from '../../brain/messages-types.ts'
 import type { Check } from '../../brain/observe.ts'
 import { ChunkSendError } from '../../brain/outbound-queue.ts'
@@ -599,19 +599,20 @@ export class Discord implements ChatPort {
 
   async sendChunks(
     texts: readonly string[],
-    opts: { silent?: boolean; priority?: Priority; replyTo?: MessageId; rows?: Rows; format?: 'markdown' } & SendTarget = {},
+    opts: { silent?: boolean; priority?: Priority; replyTo?: MessageId; rows?: Rows; format?: 'markdown' } & SendTarget & ChunkHooks = {},
   ): Promise<MessageId[]> {
-    const { priority: _priority, replyTo, rows, ...rest } = opts
+    const { priority: _priority, replyTo, rows, onChunkStart, onChunkSent, ...rest } = opts
     const ids: MessageId[] = []
     for (let i = 0; i < texts.length; i++) {
       try {
-        ids.push(
-          await this.sendText(texts[i]!, {
-            ...rest,
-            ...(i === 0 && replyTo !== undefined ? { replyTo } : {}),
-            ...(i === texts.length - 1 && rows ? { rows } : {}),
-          }),
-        )
+        chunkHook(onChunkStart && (() => onChunkStart(i)))
+        const id = await this.sendText(texts[i]!, {
+          ...rest,
+          ...(i === 0 && replyTo !== undefined ? { replyTo } : {}),
+          ...(i === texts.length - 1 && rows ? { rows } : {}),
+        })
+        ids.push(id)
+        chunkHook(onChunkSent && (() => onChunkSent(i, id)))
       } catch (e) {
         throw new ChunkSendError(e, ids)
       }

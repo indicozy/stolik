@@ -58,6 +58,18 @@ export type Capabilities = {
 // 'quota': the platform's cap on an action (Discord: active threads per guild, edits of messages older than an hour).
 export type ChatErrorKind = 'rate-limited' | 'not-found' | 'thread-closed' | 'access-lost' | 'too-long' | 'not-modified' | 'quota' | 'other'
 
+// The callbacks of a chunk group (see ChatPort.sendChunks).
+export type ChunkHooks = { onChunkStart?: (index: number) => void; onChunkSent?: (index: number, id: MessageId) => void }
+
+// Calls a chunk callback. What it throws is dropped: a failed note of a chunk must not look like a failed chunk.
+export function chunkHook(fn: (() => void) | undefined): void {
+  try {
+    fn?.()
+  } catch {
+    // The caller's own record failed; the send goes on.
+  }
+}
+
 export class ChatError extends Error {
   readonly kind: ChatErrorKind
   // The platform's HTTP-style status when it gave one (Telegram: error_code), else undefined.
@@ -179,9 +191,12 @@ export interface ChatPort {
   // the message ids in order. Stops at the first failure and throws a ChunkSendError (src/brain/outbound-queue.ts)
   // whose `sentIds` are the chunks that did go out.
   // `replyTo` answers the first chunk; `rows` (buttons) go on the last chunk only.
+  // `onChunkStart(i)` is called right before text i goes out and `onChunkSent(i, id)` when it is through (the outbox
+  // records each chunk as it goes). The index is that of the text passed in; a text the port splits again is started at
+  // its first piece and sent after its last, with the id of its first piece. A callback that throws is ignored.
   sendChunks(
     texts: readonly string[],
-    opts?: { silent?: boolean; level?: NotifyLevel; priority?: Priority; replyTo?: MessageId; rows?: Rows; format?: 'markdown' } & SendTarget,
+    opts?: { silent?: boolean; level?: NotifyLevel; priority?: Priority; replyTo?: MessageId; rows?: Rows; format?: 'markdown' } & SendTarget & ChunkHooks,
   ): Promise<MessageId[]>
   // `format: 'markdown'`: the text is Markdown, sent as Telegram HTML (src/markdown.ts), plain text when Telegram refuses it.
   // Sends a local file as a document, or as a photo when `asPhoto`. Returns the message id.

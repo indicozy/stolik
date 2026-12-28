@@ -10,7 +10,7 @@ import { ChunkSendError } from '../../src/brain/outbound-queue.ts'
 import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { ISOLATED_ROOT } from './isolate.ts'
-import { ChatError, type ChatErrorKind, type ButtonPress, type Capabilities, type ChatEvent, type Inbound, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type MessageId } from '../../src/brain/chat-types.ts'
+import { ChatError, chunkHook, type ChunkHooks, type ChatErrorKind, type ButtonPress, type Capabilities, type ChatEvent, type Inbound, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type MessageId } from '../../src/brain/chat-types.ts'
 import type { StartupOutcome } from '../../src/adapters/tmux.ts'
 import type { IdleAlert, IdleState } from '../../src/brain/away.ts'
 import type { Rows, SessionKey } from '../../src/router/state.ts'
@@ -172,11 +172,11 @@ export class FakeChat implements ChatPort {
   // Like the adapter: `replyTo` on the first chunk, `rows` on the last only.
   async sendChunks(
     texts: readonly string[],
-    opts?: { silent?: boolean; priority?: Priority; replyTo?: MessageId; rows?: Rows; format?: 'markdown' } & { thread?: ThreadId; dm?: boolean },
+    opts?: { silent?: boolean; priority?: Priority; replyTo?: MessageId; rows?: Rows; format?: 'markdown' } & { thread?: ThreadId; dm?: boolean } & ChunkHooks,
   ): Promise<MessageId[]> {
     this.chunkCalls.push({ texts: [...texts], opts })
     const ids: MessageId[] = []
-    const { replyTo, rows, ...common } = opts ?? {}
+    const { replyTo, rows, onChunkStart, onChunkSent, ...common } = opts ?? {}
     for (let i = 0; i < texts.length; i++) {
       if (this.failChunkIndex === i) {
         this.failChunkIndex = null
@@ -188,7 +188,10 @@ export class FakeChat implements ChatPort {
         ...(i === texts.length - 1 && rows ? { rows } : {}),
       }
       try {
-        ids.push(await this.sendText(texts[i], chunkOpts))
+        chunkHook(onChunkStart && (() => onChunkStart(i)))
+        const id = await this.sendText(texts[i], chunkOpts)
+        ids.push(id)
+        chunkHook(onChunkSent && (() => onChunkSent(i, id)))
       } catch (e) {
         // Like the adapter: a failed chunk stops the group with a ChunkSendError listing the chunks already sent.
         throw new ChunkSendError(e, ids)

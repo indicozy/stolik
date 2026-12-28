@@ -7,7 +7,7 @@ import { isOwnerUser, permissionButtons, redact, type Btn, type Rows } from '../
 import { isE2eCallbackId, isE2eFileId, isE2eId, e2eNum, SYNTHETIC_ID_BASE, type E2e } from '../../router/e2e.ts'
 import { debug, log, errMsg } from '../../router/log.ts'
 import { mdToTelegramHtml } from '../../markdown.ts'
-import { ChatError, type Capabilities, type ChatErrorKind, type ChatEvent, type ChatRef, type ButtonPress, type IntakeFn, type Inbound, type AlbumItem, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type ChatPort, type ChatId, type MessageId, type ThreadId, type UserId } from '../../brain/chat-types.ts'
+import { ChatError, chunkHook, type ChunkHooks, type Capabilities, type ChatErrorKind, type ChatEvent, type ChatRef, type ButtonPress, type IntakeFn, type Inbound, type AlbumItem, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type ChatPort, type ChatId, type MessageId, type ThreadId, type UserId } from '../../brain/chat-types.ts'
 import { TG_PREFIX, isTgId, tgChat, tgGroupLink, tgMsg, tgNum, tgThread, tgUser } from './tg-ids.ts'
 import { ChunkSendError, RATE_CAPACITY, RATE_PER_MINUTE } from '../../brain/outbound-queue.ts'
 import type { Verdict } from '../../brain/pairing.ts'
@@ -628,19 +628,20 @@ export class Telegram implements ChatPort {
   // ChunkSendError listing the chunks already sent.
   async sendChunks(
     texts: readonly string[],
-    opts: { silent?: boolean; priority?: Priority; replyTo?: MessageId; rows?: Rows; format?: 'markdown' } & SendTarget = {},
+    opts: { silent?: boolean; priority?: Priority; replyTo?: MessageId; rows?: Rows; format?: 'markdown' } & SendTarget & ChunkHooks = {},
   ): Promise<MessageId[]> {
-    const { priority: _priority, replyTo, rows, ...rest } = opts
+    const { priority: _priority, replyTo, rows, onChunkStart, onChunkSent, ...rest } = opts
     const ids: MessageId[] = []
     for (let i = 0; i < texts.length; i++) {
       try {
-        ids.push(
-          await this.sendText(texts[i], {
-            ...rest,
-            ...(i === 0 && replyTo !== undefined ? { replyTo } : {}),
-            ...(i === texts.length - 1 && rows ? { rows } : {}),
-          }),
-        )
+        chunkHook(onChunkStart && (() => onChunkStart(i)))
+        const id = await this.sendText(texts[i], {
+          ...rest,
+          ...(i === 0 && replyTo !== undefined ? { replyTo } : {}),
+          ...(i === texts.length - 1 && rows ? { rows } : {}),
+        })
+        ids.push(id)
+        chunkHook(onChunkSent && (() => onChunkSent(i, id)))
       } catch (e) {
         throw new ChunkSendError(e, ids)
       }
