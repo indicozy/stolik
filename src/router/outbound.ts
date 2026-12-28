@@ -37,6 +37,13 @@ type Entry = {
   doneAt: number | null
 }
 
+// The outbox rows of a session's turn, as the ledger asks about them (config outbox "durable": the rows are the record of
+// what was sent, and a row that still waits counts as an answer already).
+export type OutboxView = {
+  replied(turn: number, now: number): boolean
+  hasBody(turn: number, bodyKey: string, source: OutboundSource, now: number): boolean
+}
+
 // The store side of the ledger (the outbound_ledger rows of one session).
 export type LedgerSink = Pick<StorePort, 'listLedger' | 'appendLedger'>
 
@@ -75,14 +82,44 @@ export class OutboundLedger {
   private sink: LedgerSink | null = null
   private persistKey: SessionKey | null = null
   private onError: (msg: string) => void = () => {}
+  // The number of the turn: one more with every new turn (clear) and when the entries are forgotten after a Stop. The
+  // outbox keys its rows by it. A router that starts adds the number the session had reached (seedTurn).
+  private turn = 0
+  private view: OutboxView | null = null
+  // Set with attach(..., { readSince }): the store's rows are read and never written.
+  private readOnly = false
+
+  turnNumber(): number {
+    return this.turn
+  }
+
+  // Continues the turn numbers of the router before. Added, not set: a turn may have begun before this is called.
+  seedTurn(reached: number): void {
+    this.turn += reached
+  }
+
+  // From now on the outbox rows count in repliedThisTurn and hasSentBody.
+  useOutbox(view: OutboxView): void {
+    this.view = view
+  }
+
+  // What the store's rows of before say about a message (read once by attach): how many of its parts were sent, and
+  // their message ids. Null when they say nothing.
+  legacySent(key: string): { parts: number; messageIds: MessageId[] } | null {
+    const e = this.entries.get(key)
+    return e && e.restored > 0 ? { parts: e.restored, messageIds: [...e.messageIds] } : null
+  }
 
   // Persists this ledger in `sink` for the session `sessionKey`. The rows of the current turn are read back (those
   // after the last turn mark), so a retry after a router restart joins or reuses what was already sent. Once per ledger.
-  attach(sink: LedgerSink, sessionKey: SessionKey, onError: (msg: string) => void = () => {}): void {
+  // `readSince` (config outbox "durable"): the rows are only read, and only those written at or after that time. Nothing
+  // marks a new turn in the store then, so an older row could be of any turn.
+  attach(sink: LedgerSink, sessionKey: SessionKey, onError: (msg: string) => void = () => {}, opts: { readSince?: number } = {}): void {
     if (this.sink) return
     this.sink = sink
     this.persistKey = sessionKey
     this.onError = onError
+    this.readOnly = opts.readSince !== undefined
     try {
       const rows = sink.listLedger(sessionKey)
       let from = 0
@@ -90,6 +127,7 @@ export class OutboundLedger {
         if (r.source === TURN_MARK) from = i + 1
       })
       for (const r of rows.slice(from)) {
+        if (opts.readSince !== undefined && r.at < opts.readSince) continue
         let e = this.entries.get(r.key)
         if (!e) {
           e = { key: r.key, bodyKey: r.bodyKey, source: r.source as OutboundSource, parts: [], running: null, messageIds: [], restored: 0, doneAt: null }
@@ -108,6 +146,7 @@ export class OutboundLedger {
   private prune(now: number): void {
     if (this.graceUntil === null || now < this.graceUntil) return
     this.graceUntil = null
+    this.turn++
     for (const [k, e] of this.entries) if (!e.running) this.entries.delete(k)
   }
 
@@ -203,7 +242,7 @@ export class OutboundLedger {
 
   // Appends one row to the store. A failed write is reported and the send goes on (the send itself is not affected).
   private write(row: { key: string; bodyKey: string; source: string; at: number; messageIds: MessageId[] }): void {
-    if (!this.sink || this.persistKey === null) return
+    if (!this.sink || this.persistKey === null || this.readOnly) return
     try {
       const rec: LedgerRecord = { sessionKey: this.persistKey, ...row }
       this.sink.appendLedger([rec])
@@ -219,7 +258,7 @@ export class OutboundLedger {
     for (const e of this.entries.values()) {
       if ((e.source === 'reply' || e.source === 'notify') && e.messageIds.length > 0) return true
     }
-    return false
+    return this.view?.replied(this.turn, now) ?? false
   }
 
   // True when the same text and files were already delivered this turn from `source`.
@@ -228,7 +267,7 @@ export class OutboundLedger {
     for (const e of this.entries.values()) {
       if (e.bodyKey === bodyKey && e.source === source && e.messageIds.length > 0) return true
     }
-    return false
+    return this.view?.hasBody(this.turn, bodyKey, source, now) ?? false
   }
 
   // markStop: keep the entries for OUTBOUND_GRACE_MS more, so late retries of this turn are still deduplicated.
@@ -240,6 +279,7 @@ export class OutboundLedger {
   // turn mark (the time is the wall clock; only the order of the rows matters to the read-back).
   clear(): void {
     this.graceUntil = null
+    this.turn++
     for (const [k, e] of this.entries) if (!e.running) this.entries.delete(k)
     this.write({ key: '', bodyKey: '', source: TURN_MARK, at: Date.now(), messageIds: [] })
   }

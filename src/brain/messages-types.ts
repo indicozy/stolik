@@ -233,6 +233,11 @@ export interface MessagesStore {
   // Open rows that are due (no next try, or next try reached), oldest first, with their parts.
   outboxOpen(now: number): OutboxRow[]
   outboxGet(id: number): OutboxRow | null
+  // The rows of one turn of a session, oldest first. The session is named by its key alone (SessionRef.key): its other
+  // fields can change inside a turn (the backend session id arrives with a hook).
+  outboxOfTurn(sessionKey: string, turn: number): OutboxRow[]
+  // The highest turn number a row of that session has, 0 when it has none.
+  outboxLastTurn(sessionKey: string): number
   // Parts in 'sending' become 'unknown' and their rows 'pending'. Returns the number of parts changed.
   markUnknownAfterCrash(now: number): number
   button(b: NewButton, now: number): number

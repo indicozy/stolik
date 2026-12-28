@@ -756,6 +756,16 @@ class Messages implements MessagesStore {
     return r ? this.withParts(r) : null
   }
 
+  outboxOfTurn(sessionKey: string, turn: number): OutboxRow[] {
+    const rows = this.db.prepare("SELECT * FROM outbox WHERE turn = ? AND json_extract(session, '$.key') = ? ORDER BY id").all(turn, sessionKey)
+    return rows.map((r) => this.withParts(r))
+  }
+
+  outboxLastTurn(sessionKey: string): number {
+    const r = this.db.prepare("SELECT MAX(turn) AS n FROM outbox WHERE json_extract(session, '$.key') = ?").get(sessionKey)
+    return Number(r?.n ?? 0)
+  }
+
   markUnknownAfterCrash(now: number): number {
     return this.write(now, () => {
       const parts = Number(this.db.prepare("UPDATE outbox_parts SET state = 'unknown', may_repeat = 1 WHERE state = 'sending'").run().changes)
