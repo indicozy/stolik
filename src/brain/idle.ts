@@ -58,6 +58,8 @@ export interface IdleInput {
   latestTranscriptMtime: number | null
   // The transcript's text, or null when it cannot be read.
   transcriptText: string | null
+  // The cache-tax keep-warm deadline (epoch ms) of the session, or null: a deadline after `now` is a busy reason.
+  keepwarmUntil?: number | null
 }
 
 // The most recent activity time. The transcript mtime counts too: a session can write without the router seeing it.
@@ -69,13 +71,16 @@ export function lastActivityAt(input: {
   return Math.max(input.lastActive, input.lastSentAt, input.latestTranscriptMtime ?? 0)
 }
 
-// Idle only when every check says so. The first busy reason wins, in this order.
+// Idle only when every check says so. The first busy reason wins, in this order. The keep-warm check is not cached by the
+// caller: a window can open or close while the transcript stays the same.
 export function idleVerdict(input: IdleInput): IdleVerdict {
   if (input.inTurn) return { idle: false, reason: 'in turn' }
   if (input.procs === null) return { idle: false, reason: 'process tree unreadable' }
   if (input.procs.some((p) => isBashToolArgv(p.argv))) return { idle: false, reason: 'running a command' }
   if (input.latestTranscriptMtime === null) return { idle: false, reason: 'transcript unknown' }
   if (input.now - lastActivityAt(input) < input.idleMs) return { idle: false, reason: 'recent activity' }
+  // An open keep-warm window: the cache is pinged, so the session stays open until the window ends.
+  if (input.keepwarmUntil != null && input.now < input.keepwarmUntil) return { idle: false, reason: 'keepwarm' }
   if (input.transcriptText === null) return { idle: false, reason: 'transcript unreadable' }
   if (pendingSchedule(input.transcriptText)) return { idle: false, reason: 'scheduled wake-up' }
   return { idle: true }

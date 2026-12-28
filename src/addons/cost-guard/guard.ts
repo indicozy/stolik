@@ -4,6 +4,7 @@
 import { basename } from 'node:path'
 import { analyzeTranscript, transcriptPath, type Analysis } from './transcript.ts'
 import { decide, holdNotice, newSessionPrompt } from './decide.ts'
+import { keepwarmUntil } from '../../adapters/keepwarm.ts'
 
 // What the host gives the addon (the AddonPeer of ../sdk.ts satisfies it).
 export type GuardHost = {
@@ -17,6 +18,8 @@ export type GuardDeps = {
   home: string
   // Reads a transcript's analysis. Defaults to analyzeTranscript; the tests replace it.
   analyze?: (path: string) => Analysis | null
+  // Reads the keep-warm deadline of a session (epoch ms, or null). Defaults to keepwarmUntil under `home`; the tests replace it.
+  warmUntil?: (sessionId: string) => number | null
   log: (msg: string) => void
 }
 
@@ -50,6 +53,7 @@ function parseGate(payload: Record<string, unknown>): GateRequest | null {
 
 export function makeGuard(deps: GuardDeps) {
   const analyze = deps.analyze ?? analyzeTranscript
+  const warmUntil = deps.warmUntil ?? ((sid: string) => keepwarmUntil(deps.home, sid))
   // Held messages this addon made: the session's backend id, for marking a release.
   const held = new Map<string, { backendSessionId: string | null }>()
   // The last release per backend session id (epoch ms). A release lets that session's follow-ups through for a while.
@@ -110,7 +114,13 @@ export function makeGuard(deps: GuardDeps) {
     const sid = req.session.backendSessionId
     const path = transcriptPath(deps.home, req.session.cwd, sid)
     const analysis = path === null ? null : analyze(path)
-    const d = decide({ backendSessionId: sid, analysis, now: deps.now(), releasedAt: sid === null ? undefined : released.get(sid) })
+    const d = decide({
+      backendSessionId: sid,
+      analysis,
+      now: deps.now(),
+      releasedAt: sid === null ? undefined : released.get(sid),
+      warmUntil: sid === null ? null : warmUntil(sid),
+    })
     if (!d.hold) return { hold: false }
     held.set(req.messageId, { backendSessionId: sid })
     if (held.size > HELD_KEEP) held.delete(held.keys().next().value as string)

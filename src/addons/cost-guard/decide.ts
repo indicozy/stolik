@@ -17,14 +17,18 @@ export type DecideInput = {
   now: number
   // When the owner last released a message of this session (epoch ms), or undefined.
   releasedAt: number | undefined
+  // The keep-warm deadline the cache-tax mod holds for the session (epoch ms), or null/undefined: while it is in the future,
+  // the cache is kept warm and the message passes.
+  warmUntil?: number | null
 }
 
-// Holds only when every condition holds: the session id is known, its transcript analysis is usable, the context is at least
-// BIG_CTX, the last turn is at least CACHE_TTL_MIN old, and the owner did not release this session in the last
-// RELEASE_WINDOW_MIN minutes.
+// Holds only when every condition holds: the session id is known, no keep-warm window is open, its transcript analysis is
+// usable, the context is at least BIG_CTX, the last turn is at least CACHE_TTL_MIN old, and the owner did not release this
+// session in the last RELEASE_WINDOW_MIN minutes.
 export function decide(input: DecideInput): Decision {
   const pass = (reason: string): Decision => ({ hold: false, reason })
   if (input.backendSessionId === null) return pass('no session id')
+  if (input.warmUntil != null && input.now < input.warmUntil) return pass('kept warm')
   if (input.analysis === null) return pass('no usable transcript')
   const { contextTokens, lastAt } = input.analysis
   if (contextTokens < BIG_CTX) return pass('context is small')

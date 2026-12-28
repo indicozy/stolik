@@ -40,14 +40,14 @@ function writeSession(home: string, cwd: string, sid: string, idleMin: number, c
   writeFileSync(path, JSON.stringify(entry) + '\n')
 }
 
-function setup(over: { idleMin?: number; contextTokens?: number } = {}) {
+function setup(over: { idleMin?: number; contextTokens?: number; warmUntil?: number } = {}) {
   const home = tmpDir('cg-home')
   const cwd = '/home/u/proj'
   writeSession(home, cwd, 'sess-1', over.idleMin ?? 125, over.contextTokens ?? 154_000)
   const peer = new FakePeer()
   let now = NOW0
   const logs: string[] = []
-  const guard = makeGuard({ host: peer, now: () => now, home, log: (m) => logs.push(m) })
+  const guard = makeGuard({ host: peer, now: () => now, home, warmUntil: () => over.warmUntil ?? null, log: (m) => logs.push(m) })
   const session = { name: 'proj', cwd, backendSessionId: 'sess-1' }
   const gateReq = (messageId: string) => ({ session, messageId, kind: 'text', length: 5 })
   return {
@@ -103,6 +103,23 @@ test('without a readable quota the notice has no week line', async () => {
     assert.ok(s.logs.some((l) => /quota unavailable/.test(l)))
   } finally {
     s.cleanup()
+  }
+})
+
+test('the gate passes an expired cache while the keep-warm window is open, and holds it again after the window', async () => {
+  const warm = setup({ warmUntil: NOW0 + 30 * MIN })
+  try {
+    assert.deepEqual(await warm.guard.gate(warm.gateReq('tg:70')), { hold: false })
+    await warm.guard.idle()
+    assert.equal(warm.peer.requests.length, 0, 'no notice for a message the window passed')
+  } finally {
+    warm.cleanup()
+  }
+  const ended = setup({ warmUntil: NOW0 - MIN })
+  try {
+    assert.deepEqual(await ended.guard.gate(ended.gateReq('tg:71')), { hold: true })
+  } finally {
+    ended.cleanup()
   }
 })
 

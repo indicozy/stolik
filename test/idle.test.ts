@@ -138,3 +138,17 @@ test('activityVerdict: a turn feed says busy, unknown, recent or idle', () => {
   assert.deepEqual(activityVerdict({ ...act, busy: false }), { idle: true })
   assert.deepEqual(activityVerdict({ ...act, busy: false, lastActiveAt: null }), { idle: true })
 })
+
+test('idleVerdict: an open keep-warm window is busy; the window ending makes it idle again', () => {
+  assert.deepEqual(idleVerdict({ ...base, keepwarmUntil: NOW + 1 }), { idle: false, reason: 'keepwarm' })
+  assert.deepEqual(idleVerdict({ ...base, keepwarmUntil: NOW }), { idle: true })
+  assert.deepEqual(idleVerdict({ ...base, keepwarmUntil: NOW - 1 }), { idle: true })
+  assert.deepEqual(idleVerdict({ ...base, keepwarmUntil: null }), { idle: true })
+})
+
+test('idleVerdict: keep-warm comes after the cheap checks and before the transcript read', () => {
+  const warm = { ...base, keepwarmUntil: NOW + 1 }
+  assert.deepEqual(idleVerdict({ ...warm, inTurn: true }), { idle: false, reason: 'in turn' })
+  assert.deepEqual(idleVerdict({ ...warm, lastActive: NOW }), { idle: false, reason: 'recent activity' })
+  assert.deepEqual(idleVerdict({ ...warm, transcriptText: null }), { idle: false, reason: 'keepwarm' })
+})

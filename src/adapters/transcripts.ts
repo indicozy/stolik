@@ -18,7 +18,7 @@ const MAX_LINE_BYTES = 4 * 1024 * 1024
 // A scan is reused for this long: the folder picker and /resume ask for the list several times in a row.
 export const TRANSCRIPT_CACHE_MS = 10_000
 // A session id as the hooks check it. It also keeps the transcript path inside the projects folder.
-const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
+export const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
 // Lines worth parsing: the only fields read are cwd, entrypoint, the title records and the first user prompt.
 const USEFUL_LINE_RE = /"(?:cwd|entrypoint|aiTitle|lastPrompt)"|"type":\s*"user"/
 

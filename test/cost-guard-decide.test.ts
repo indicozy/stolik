@@ -33,6 +33,15 @@ test('passes when the session id is unknown, the transcript is unusable, the con
   assert.equal(decide({ ...base, analysis: { contextTokens: 154_000, lastAt: NOW - 59 * MIN - 59_999 } }).hold, false, 'one ms short of 60 min')
 })
 
+test('an open keep-warm window passes an expired cache; a window that has ended holds again', () => {
+  const old = big(125)
+  assert.deepEqual(decide({ ...base, analysis: old, warmUntil: NOW + MIN }), { hold: false, reason: 'kept warm' })
+  assert.equal(decide({ ...base, analysis: old, warmUntil: NOW }).hold, true, 'a window ending now no longer counts')
+  assert.equal(decide({ ...base, analysis: old, warmUntil: NOW - MIN }).hold, true)
+  assert.equal(decide({ ...base, analysis: old, warmUntil: null }).hold, true)
+  assert.equal(decide({ ...base, analysis: old }).hold, true, 'no window read is the same as none')
+})
+
 test('a release of this session in the last 10 minutes lets its follow-ups through; after 10 minutes it holds again', () => {
   assert.equal(decide({ ...base, analysis: big(125), releasedAt: NOW - 9 * MIN - 59_000 }).hold, false)
   assert.equal(decide({ ...base, analysis: big(125), releasedAt: NOW - 10 * MIN }).hold, true)

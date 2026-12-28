@@ -296,3 +296,39 @@ test('close_session from a channel that is not registered: ok false, nothing clo
   h.clock.advance(5000)
   assert.equal(signalsTo(h, PID).length, 0)
 })
+
+// The cache-tax store of the test home, with one deadline for the session (epoch ms).
+function keepwarmStore(deadline: number): void {
+  const dir = join(HOME_DIR, '.claude', 'plugins', 'store')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'cache-tax_main.json'), JSON.stringify({ [`deadline:${SID}`]: deadline }))
+}
+
+test('an open keep-warm window keeps an idle session open; it is closed once the window has ended', async () => {
+  rmSync(join(HOME_DIR, '.claude', 'plugins'), { recursive: true, force: true })
+  const h = await session()
+  keepwarmStore(h.clock.now() + 3 * 60 * MINUTE)
+  h.clock.advance(70 * MINUTE)
+  assert.equal(warnings(h).length, 0)
+  assert.equal(signalsTo(h, PID).length, 0)
+  keepwarmStore(h.clock.now())
+  h.clock.advance(MINUTE)
+  await flush()
+  assert.equal(warnings(h).length, 1, 'the window ended, so the idle session is warned')
+  h.clock.advance(5 * MINUTE)
+  assert.equal(signalsTo(h, PID)[0].sig, 'SIGTERM')
+})
+
+test('a keep-warm window opened after the idle verdict was cached stops the close', async () => {
+  rmSync(join(HOME_DIR, '.claude', 'plugins'), { recursive: true, force: true })
+  const h = await session()
+  h.clock.advance(54 * MINUTE)
+  h.clock.advance(2 * MINUTE)
+  await flush()
+  assert.equal(warnings(h).length, 1, 'idle, so warned; the verdict is kept for the unchanged transcript')
+  keepwarmStore(h.clock.now() + 60 * MINUTE)
+  h.clock.advance(4 * MINUTE)
+  await flush()
+  assert.equal(signalsTo(h, PID).length, 0, 'the open window is seen before the kept verdict')
+  assert.equal(closeNotices(h).length, 0)
+})

@@ -4,6 +4,7 @@
 import { labelOf } from '../brain/sessions.ts'
 import { readFileSync } from 'node:fs'
 import { latestTranscriptMtime, transcriptPath } from '../adapters/transcripts.ts'
+import { keepwarmUntil } from '../adapters/keepwarm.ts'
 import { ChatError, type ButtonPress } from '../brain/chat-types.ts'
 import { MINUTE } from '../brain/common.ts'
 import { activityVerdict, idleVerdict, type IdleVerdict } from '../brain/idle.ts'
@@ -160,7 +161,9 @@ function releaseIdleDesk(router: Router, s: Session, now: number, idleMs: number
 // The verdict for one session. The process tree and the transcript mtime are read first; the transcript text is read
 // only when everything else already says idle, so a busy session never pays for reading its transcript.
 // A session kept busy by a pending wake-up stays so for as long as its transcript does not change: its verdict is kept
-// per mtime, so the sweep (every 30 s) does not read the same file again.
+// per mtime, so the sweep (every 30 s) does not read the same file again. The keep-warm window is read on every call and
+// checked before the cache: a window opened later (a ping does not touch the transcript) is seen at once, and a verdict
+// is only kept when the window was closed, so a window that ended is not kept busy either.
 function idleCheck(router: Router, s: Session, pid: number, now: number, idleMs: number): IdleVerdict {
   // A backend with a turn feed (opencode) says busy or idle itself; a session of another kind has no transcript to read.
   const backend = router.agentFor(s.key)
@@ -184,6 +187,7 @@ function idleCheck(router: Router, s: Session, pid: number, now: number, idleMs:
     lastActive: s.lastActive,
     lastSentAt: s.lastSentAt,
     latestTranscriptMtime: transcriptMtime(router, s),
+    keepwarmUntil: keepwarm(router, s),
   }
   const beforeText = idleVerdict({ ...base, transcriptText: '' })
   if (!beforeText.idle) return beforeText
@@ -210,6 +214,15 @@ function descendantsOf(router: Router, pid: number): Array<{ pid: number; argv: 
 function transcriptMtime(router: Router, s: Session): number | null {
   try {
     return latestTranscriptMtime(router.home, s.cwd, s.backendSessionId)
+  } catch {
+    return null
+  }
+}
+
+// The cache-tax keep-warm deadline of a session, or null. The reader never throws; a failure counts as no window.
+function keepwarm(router: Router, s: Session): number | null {
+  try {
+    return keepwarmUntil(router.home, s.backendSessionId)
   } catch {
     return null
   }
