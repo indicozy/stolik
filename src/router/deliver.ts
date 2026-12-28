@@ -350,8 +350,9 @@ async function keep(router: Router, s: Session, m: Inbound, p: Prepared, woken: 
 // `woken`: the message comes from the dispatcher (dispatch.ts), which keeps the order itself.
 export async function send(router: Router, s: Session, m: Inbound, p: Prepared, opts: { bypassGate?: boolean; repeat?: boolean; woken?: boolean } = {}): Promise<boolean> {
   const keeps = router.intake?.keeps === true
-  // In mode "keep" a message does not overtake an older one that waits for this session: it waits too.
-  if (keeps && !opts.woken && mustWaitInOrder(router, s, m)) return keep(router, s, m, p, false)
+  // In mode "keep" a message does not overtake an older one that waits for this session: it waits too. A message that
+  // skips the gate (the owner released it, or a restart gives it again) was on its way before: it is not put back.
+  if (keeps && !opts.woken && !opts.bypassGate && mustWaitInOrder(router, s, m)) return keep(router, s, m, p, false)
   if (keeps ? !canReceiveNow(router, s) : !router.agentFor(s.key).isConnected(s.key)) {
     if (keeps) return keep(router, s, m, p, opts.woken === true)
     settle(router, m, 'failed', { session: s.name, reason: 'not connected' })
