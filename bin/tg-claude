@@ -51,8 +51,11 @@ fi
 # Self channel: a router on a non-default socket (a trial instance, or a session the router spawned for one) must
 # register with its own channel server, not with the user-scope "stolik" one. Chosen only when STOLIK_CHANNEL=self
 # (the router sets it on every session it starts with a non-default socket; see src/adapters/tmux.ts). The channel server
-# is this checkout's dist/channel.js, started through bin/tg-plugin-node (nodePath from config.json, then node on PATH),
-# and claude is given only that server (--strict-mcp-config) so the old "stolik" server is not loaded.
+# is this checkout's dist/channel.js, started through bin/tg-plugin-node (nodePath from config.json, then node on PATH).
+# The inline "stolik" replaces the user-scope server of the same name (checked on Claude Code 2.1.358). The other
+# servers load as usual. Undecided project servers are switched off for the session (--settings), because their
+# approval dialog would block a session nobody sits at. An enabled stolik plugin has another name and is not replaced.
+# If the helper fails, the session starts strict (only the inline stolik server), as it did before.
 sock="${STOLIK_SOCKET:-}"
 if [ "${STOLIK_CHANNEL:-}" = self ]; then
   repo="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
@@ -60,6 +63,13 @@ if [ "${STOLIK_CHANNEL:-}" = self ]; then
   env_json="\"MCP_PROTOCOL_NEGOTIATION\":\"legacy\""
   if [ -n "$sock" ]; then env_json="\"STOLIK_SOCKET\":$(json_str "$sock"),$env_json"; fi
   mcp_json="{\"mcpServers\":{\"stolik\":{\"command\":$(json_str "$repo/bin/tg-plugin-node"),\"args\":[$(json_str "$repo/dist/channel.js")],\"env\":{$env_json}}}}"
+  # Two exec lines instead of an array: an empty array breaks under set -u on bash 3.2.
+  if undecided="$("$repo/bin/tg-plugin-node" "$repo/bin/mcp-undecided.mjs" 2>/dev/null)"; then
+    if [ -n "$undecided" ]; then
+      exec claude --mcp-config "$mcp_json" --settings "$undecided" --dangerously-load-development-channels server:stolik "$@"
+    fi
+    exec claude --mcp-config "$mcp_json" --dangerously-load-development-channels server:stolik "$@"
+  fi
   exec claude --mcp-config "$mcp_json" --strict-mcp-config --dangerously-load-development-channels server:stolik "$@"
 fi
 
