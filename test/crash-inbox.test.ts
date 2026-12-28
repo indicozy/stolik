@@ -138,6 +138,25 @@ for (const crashAt of ['spawn:after-start'] as const) {
   })
 }
 
+// The same kill in mode "keep": the messages wait as rows, and the session that registers after the restart gets the first
+// one once, and the others after it in the order sent.
+test('spawn:after-start with inbox "keep": the session registers in the second start, and the first message arrives once', async () => {
+  const r = await runScenario({ name: 'spawn:after-start keep', updates: ['new proj-replay @claude: hello'], crashAt: 'spawn:after-start', startup: false, register: 'second', inbox: 'keep' })
+  common(r, 1)
+  assert.equal(r.started.length, 1, `never two starts: ${JSON.stringify({ started: r.started, sent: r.sent, rows: r.rows })}`)
+  assert.equal(r.handovers.length, 1, 'exactly one hand-over')
+  assert.ok(r.handovers[0].includes('hello'), 'the hand-over carries the text')
+  assert.ok(!r.handovers[0].includes(REPEAT_LINE), 'nothing was handed over before the kill, so there is no repeat')
+  assert.equal(r.rows[0].state, 'handed')
+})
+
+test('deliver:after-step with inbox "keep": the hand-over after the restart is made once and marked as a possible repeat', async () => {
+  const r = await runScenario({ name: 'deliver:after-step keep', updates: ['hello'], crashAt: 'deliver:after-step', inbox: 'keep' })
+  common(r, 1)
+  assert.equal(r.handovers.length, 1)
+  assert.ok(r.handovers[0].includes(REPEAT_LINE))
+})
+
 test('deliver:after-step:2: three messages are handed over in the order sent, and only the second carries the repeat line', async () => {
   const texts = ['one', 'two', 'three']
   const r = await runScenario({ name: 'deliver:after-step:2', updates: texts, crashAt: 'deliver:after-step:2' })

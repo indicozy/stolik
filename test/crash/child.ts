@@ -84,7 +84,8 @@ function register(h: { agent: { receive(conn: FakeConn, msg: object): void } }, 
 async function run(m: ParentMsg): Promise<void> {
   const items = m.items
   let now = (): number => 0
-  const messages = openIntake('on', dirs.state)
+  const mode = m.inbox ?? 'on'
+  const messages = openIntake(mode, dirs.state)
   if (!messages) throw new Error('the intake store is off')
   const takeIn = makeIntake(messages, {
     now: () => now(),
@@ -98,7 +99,7 @@ async function run(m: ParentMsg): Promise<void> {
       process.stderr.write(`fatal: ${reason}\n`)
       process.exit(3)
     },
-  }, 'on')
+  }, mode)
   // The chat confirms an update once intake has taken it in, before any handling. So the confirm goes to the journal
   // when the intake returns, and a kill inside the handling finds it already there.
   const idOf = new Map(items.map(u => [String(tgMsg(u.id)), u.id]))

@@ -34,11 +34,13 @@ export type Scenario = {
   thirdStart?: boolean
   mayNotReach?: boolean
   burst?: boolean
+  // The mode of the message store in every start ('on' when left out).
+  inbox?: 'on' | 'keep'
 }
 
 // What one start of a child does: whether the folder's session registers at the start, whether the chat refuses sends,
 // whether a started session registers in this start, and the ms the child was down before it (from the last journal time).
-export type StartPlan = { startup: boolean; refuseSends: boolean; register: 'now' | 'later' | 'never'; gapMs: number; burst: boolean }
+export type StartPlan = { startup: boolean; refuseSends: boolean; register: 'now' | 'later' | 'never'; gapMs: number; burst: boolean; inbox?: 'on' | 'keep' }
 
 export type RowOut = { id: number; message_id: string; state: string; reason: string | null; step: string | null }
 
@@ -134,6 +136,7 @@ export function launchChild(stateDir: string, updates: FakeUpdate[], crashAt?: s
           // A session started by an earlier start registers now, with its token, when this start is the one it waits for.
           registerToken: plan.register === 'later' && folded.started.length > 0 ? folded.started[folded.started.length - 1] : null,
           burst: plan.burst,
+          ...(plan.inbox ? { inbox: plan.inbox } : {}),
         }
         child.send(msg)
       } else if (m.t === 'settled') {
@@ -186,8 +189,8 @@ export async function runScenario(s: Scenario): Promise<Report> {
   const updates: FakeUpdate[] = s.updates.map((u, i) => (typeof u === 'string' ? { id: i + 1, text: u } : { id: i + 1, text: '', voice: true }))
   const register = s.register ?? 'first'
   const burst = s.burst === true
-  const first: StartPlan = { startup: s.startup ?? true, refuseSends: false, register: register === 'first' ? 'now' : 'never', gapMs: RESTART_GAP_MS, burst }
-  const second: StartPlan = { startup: s.startup ?? true, refuseSends: s.refuseSends === true, register: register === 'second' ? 'later' : 'never', gapMs: s.downFor ?? RESTART_GAP_MS, burst }
+  const first: StartPlan = { startup: s.startup ?? true, refuseSends: false, register: register === 'first' ? 'now' : 'never', gapMs: RESTART_GAP_MS, burst, inbox: s.inbox }
+  const second: StartPlan = { startup: s.startup ?? true, refuseSends: s.refuseSends === true, register: register === 'second' ? 'later' : 'never', gapMs: s.downFor ?? RESTART_GAP_MS, burst, inbox: s.inbox }
   // The children of this scenario: only these are ended at its end, so scenarios run at once do not kill each other.
   const live = new Set<ChildProcess>()
   try {
@@ -206,7 +209,7 @@ export async function runScenario(s: Scenario): Promise<Report> {
         throw new Error(`${s.name}: the restarted child did not settle, got ${describe(two)}`)
       }
       if (s.thirdStart) {
-        const three = await launchChild(stateDir, updates, undefined, { ...NORMAL, startup: second.startup, gapMs: RESTART_GAP_MS, burst }, live)
+        const three = await launchChild(stateDir, updates, undefined, { ...NORMAL, startup: second.startup, gapMs: RESTART_GAP_MS, burst, inbox: s.inbox }, live)
         if (!three.settled || three.signal !== null || three.code !== 0) {
           throw new Error(`${s.name}: the third child did not settle, got ${describe(three)}`)
         }

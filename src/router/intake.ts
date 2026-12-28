@@ -54,6 +54,8 @@ export type Intake = {
   // The whole album, kept on its first row before the rows of the other files end in it.
   noteAlbum: (keys: readonly string[], m: Inbound) => void
   noteWait: (id: number, reason: WaitReason) => void
+  // The id of the row of an update that is being handled, or null.
+  rowOf: (keys: readonly string[]) => number | null
   // The owner has been told about the row.
   noteAsked: (id: number) => void
   close: () => void
@@ -63,7 +65,11 @@ export type Intake = {
 export const WAIT_STARTING = 'session starting'
 export const WAIT_CHOICE = 'waiting for a session choice'
 export const WAIT_HELD = 'held by gate'
-const WAITS: Record<string, WaitReason> = { [WAIT_STARTING]: 'starting', [WAIT_CHOICE]: 'needs-choice', [WAIT_HELD]: 'held' }
+// Mode "keep": the session cannot take the message now, and it goes on when the session is back (dispatch.ts).
+export const WAIT_NOT_CONNECTED = 'kept: not connected'
+const WAITS: Record<string, WaitReason> = {
+  [WAIT_STARTING]: 'starting', [WAIT_CHOICE]: 'needs-choice', [WAIT_HELD]: 'held', [WAIT_NOT_CONNECTED]: 'not-connected',
+}
 
 // The outcome of a row that was open when the router stopped.
 const CUT_OFF = 'restart'
@@ -285,6 +291,12 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
             ...(f.content !== undefined && m && !('pressId' in m) ? { payload: { ...m, text: f.content } } : {}),
           }, deps.now())
         }
+        if (wait === 'not-connected') {
+          // The row names the session it waits for. No hand-over was made, so the step of one that was begun goes: a start
+          // must not take the message for a possible repeat.
+          if (f.target) store.patch(id, { target: f.target }, deps.now())
+          store.setStep(id, null, deps.now())
+        }
         store.wait(id, wait, f.target?.name ?? null, deps.now())
         // The command that asked for the start has done its part: from here the message only waits for the session.
         if (wait === 'starting') store.setStep(id, 'spawn', deps.now())
@@ -356,5 +368,6 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
     guarded([`row ${id}`], 'the notice', () => { store.patch(id, { askedAt: deps.now() }, deps.now()) })
   }
 
-  return { replays: mode === 'on' || mode === 'keep', keeps: mode === 'keep', messages: store, recover, noteAlbum, noteWait, noteAsked, intake, notePrepared, noteStep, noteFiles, noteOutcome, settle, endOldRows, close: () => store.close() }
+  const rowOf = (keys: readonly string[]): number | null => (keys[0] === undefined ? null : rows.get(keys[0]) ?? null)
+  return { replays: mode === 'on' || mode === 'keep', keeps: mode === 'keep', rowOf, messages: store, recover, noteAlbum, noteWait, noteAsked, intake, notePrepared, noteStep, noteFiles, noteOutcome, settle, endOldRows, close: () => store.close() }
 }

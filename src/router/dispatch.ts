@@ -1,0 +1,267 @@
+// The dispatcher of mode "keep" (config inbox): a message whose session cannot take it now waits in the message store, and
+// goes on when the session can take it. One place decides which session a kept message may go to, and in which order.
+//  - A row goes only to the session its target names (findSession), with the rights it was meant for (rightsFit).
+//  - Rows of one session are handed over in id order, one after the other, by one run per session at a time.
+//  - Within 10 minutes of its receipt a row goes by itself. After that the owner is asked once (Send now / Drop).
+// A row has one owner: wake takes only rows that wait for a reason in WAKES. A row that waits for its start belongs to the
+// start's queue (spawn.ts) or, after a restart, to its job in replay.ts.
+import type { Inbound } from '../brain/chat-types.ts'
+import { isOwnerUser } from '../brain/approvals.ts'
+import { AUTO_DELIVER_MS, mayAutoDeliver } from '../brain/inbox.ts'
+import type { ButtonRow, InboxRow, MessagesStore, SessionRef, WaitReason } from '../brain/messages-types.ts'
+import { runTraced } from '../brain/observe.ts'
+import type { Session } from '../brain/sessions.ts'
+import type { Router } from './core.ts'
+import { send } from './deliver.ts'
+import { askOwner } from './handlers/late.ts'
+import { errMsg } from './log.ts'
+import { flowOf, openInbound } from './outcome.ts'
+
+// The reasons wake ends: the session can take the message again. (Step 6c adds the lock and the rate limit, which end
+// without a session; they come in through `why.reason`.)
+const WAKES: ReadonlySet<WaitReason> = new Set<WaitReason>(['not-connected', 'backend-down'])
+// The reasons the system can end by itself. A newer message for the same session waits behind a row with one of them.
+const ENDS_BY_ITSELF: ReadonlySet<WaitReason> = new Set<WaitReason>(['starting', 'not-connected', 'backend-down'])
+// The reasons the sweep asks the owner about after 10 minutes. The others have their own question (a choice, a hold, a
+// failure, a restart) or their own timeout (a start).
+const SWEEP_ASKS: ReadonlySet<WaitReason> = new Set<WaitReason>(['not-connected', 'backend-down', 'locked', 'rate-limit', 'quota'])
+
+// running: the sessions a wake run is handing rows to. expecting: the start token of a session that registered and whose
+// start queue is not flushed yet. asking: the rows whose 10-minute question is being sent, so one row never gets two.
+type State = { running: Set<Session>; expecting: WeakMap<Session, string>; asking: Set<number> }
+const states = new WeakMap<Router, State>()
+
+function stateOf(router: Router): State {
+  let st = states.get(router)
+  if (!st) {
+    st = { running: new Set(), expecting: new WeakMap(), asking: new Set() }
+    states.set(router, st)
+  }
+  return st
+}
+
+// Whether a session can take a message now: it has a channel, it is not being closed, and its backend says connected.
+// Every path of mode "keep" asks only this function (step 8 replaces it by the session's own answer).
+export function canReceiveNow(router: Router, s: Session): boolean {
+  return s.hasChannel && !router.closing.has(s.key) && router.agentFor(s.key).isConnected(s.key)
+}
+
+// The connected session a message was being given to: the same process in the same folder, else the same start, else the
+// same backend session in the folder. Never the only session of the folder: another session there is not the target.
+export function findSession(router: Router, t: SessionRef): Session | null {
+  const up = router.registry.list().filter((s) => s.agent === t.agent && router.agentFor(s.key).isConnected(s.key))
+  const same = up.find((s) => String(s.key) === t.key && s.cwd === t.cwd) ?? up.find((s) => t.spawnToken !== null && s.backendKey === t.spawnToken)
+  if (same) return same
+  if (t.backendSessionId === null) return null
+  return up.find((s) => s.cwd === t.cwd && s.backendSessionId === t.backendSessionId) ?? null
+}
+
+// Whether a message that was meant for `t` may go to the session `s`, by the rights each one has.
+// A session matched by its process (a process key with a start time in the folder, or the start's spawn token) is the same
+// process: it fits unless both rights are known and differ. Any other match (a folder key, a key without a start time, or
+// the backend session) may be another process that was resumed with other rights: it fits only when both rights are known
+// and equal.
+export function rightsFit(s: Session, t: SessionRef): boolean {
+  const byProcess = s.pid !== null && s.start !== '' && String(s.key) === t.key && s.cwd === t.cwd
+  const sameProcess = byProcess || (t.spawnToken !== null && s.backendKey === t.spawnToken)
+  if (sameProcess) return s.startedWith === undefined || t.start === undefined || sameStart(s.startedWith, t.start)
+  return s.startedWith !== undefined && t.start !== undefined && sameStart(s.startedWith, t.start)
+}
+
+// The session has the rights a start was made with.
+function sameStart(have: Session['startedWith'], want: NonNullable<SessionRef['start']>): boolean {
+  return have !== undefined && have.profile === want.profile && have.readOnly === want.readOnly
+}
+
+// The message of a row, as the chat gave it. A new object each time: its outcome is noted under the row's key.
+export function inboundOf(row: InboxRow): Inbound {
+  return { ...(row.payload as Inbound), intakeKeys: [row.intakeKey] }
+}
+
+// The row is for this session: its target names it, and the rights fit.
+function isFor(router: Router, row: InboxRow, s: Session): boolean {
+  return row.target !== null && findSession(router, row.target) === s && rightsFit(s, row.target)
+}
+
+// The row waits for the start that this session came from.
+function startsAs(st: State, row: InboxRow, s: Session): boolean {
+  if (row.reason !== 'starting' || row.spawnToken === null) return false
+  return row.spawnToken === s.backendKey || row.spawnToken === st.expecting.get(s)
+}
+
+// An older row that must reach the session first: it waits for something the system ends by itself and may still go by
+// itself. A row that waits for the owner (buttons shown, or over 10 minutes old) blocks nothing.
+function waitsAhead(router: Router, st: State, row: InboxRow, s: Session, now: number): boolean {
+  if (row.state !== 'waiting' || row.reason === null || !ENDS_BY_ITSELF.has(row.reason) || !mayAutoDeliver(row, now)) return false
+  return row.reason === 'starting' ? startsAs(st, row, s) : isFor(router, row, s)
+}
+
+// Called by send() in mode "keep", before a message that did not come from wake is handed to `s`: true when it must wait,
+// so that it does not overtake. That is while a wake run is handing rows to the session, and while an older message for
+// the session waits for a reason the system can end.
+export function mustWaitInOrder(router: Router, s: Session, m: Inbound): boolean {
+  const intake = router.intake
+  if (!intake?.keeps) return false
+  const st = stateOf(router)
+  if (st.running.has(s)) return true
+  const own = intake.rowOf(m.intakeKeys ?? [])
+  const now = router.clock.now()
+  return intake.messages.open().some((r) => (own === null || r.id < own) && waitsAhead(router, st, r, s, now))
+}
+
+// A session registered with a start's token, and its queue is flushed in a moment: until then (and until `done` is
+// called) the queued messages count as older rows of this session.
+export function expectStart(router: Router, s: Session, token: string): () => void {
+  const st = stateOf(router)
+  st.expecting.set(s, token)
+  return () => {
+    if (st.expecting.get(s) === token) st.expecting.delete(s)
+  }
+}
+
+// The oldest row wake may hand to `s` now, or null. A row that is older than 10 minutes and has no "send now" is passed
+// over: it waits for the owner.
+function nextFor(router: Router, st: State, messages: MessagesStore, s: Session, now: number): InboxRow | null {
+  const open = messages.open()
+  for (const row of open) {
+    if (row.state !== 'waiting' || row.reason === null || !WAKES.has(row.reason) || row.kind === 'press') continue
+    if (!isFor(router, row, s) || !mayAutoDeliver(row, now)) continue
+    // A message of somebody else is never kept; if one is here, it is not handed over.
+    if (!isOwnerUser((row.payload as Inbound).fromId, router.ownerId)) continue
+    // An older message is on its way to the session (a start's queue, or a message a restart is handling again): it goes first.
+    const ahead = open.some((o) => o.id < row.id && o.kind !== 'press' && (
+      waitsAhead(router, st, o, s, now)
+      || (o.state !== 'waiting' && (o.target !== null ? isFor(router, o, s) : o.convKey === row.convKey))
+    ))
+    return ahead ? null : row
+  }
+  return null
+}
+
+// Hands the waiting rows of a session over, oldest first, and looks again after each one until none is left: a message
+// that came in meanwhile has waited (mustWaitInOrder) and is found here. One run per session at a time.
+async function wakeSession(router: Router, st: State, messages: MessagesStore, s: Session): Promise<void> {
+  if (st.running.has(s)) return
+  st.running.add(s)
+  try {
+    for (;;) {
+      // A lock is never passed by a kept message: the rows stay as they are.
+      if (router.locked || !canReceiveNow(router, s)) return
+      const row = nextFor(router, st, messages, s, router.clock.now())
+      if (row === null) return
+      if ((await handOver(router, row, s)) === 'handed') continue
+      // It waits again for the session (the next look takes it), or for the owner (a hold: the rows behind it go on).
+      const reason = messages.get(row.id)?.reason
+      if (reason !== null && reason !== undefined && WAKES.has(reason)) return
+    }
+  } finally {
+    st.running.delete(s)
+  }
+}
+
+// Looks for kept messages that can go on now. With a session: the rows of that session. Without: the rows of every
+// connected session (the sweep's look, which catches what no register announced).
+export async function wake(router: Router, why: { session?: Session; spawnToken?: string; reason?: WaitReason }): Promise<void> {
+  const intake = router.intake
+  if (!intake?.keeps) return
+  const st = stateOf(router)
+  const sessions = why.session ? [why.session] : router.registry.list().filter((s) => canReceiveNow(router, s))
+  // The sessions do not wait for each other; the rows of one session go one after the other.
+  await Promise.all(sessions.map((s) =>
+    wakeSession(router, st, intake.messages, s).catch((e: unknown) => router.logger.log(`kept messages of ${s.name} not handed over: ${errMsg(e)}`))))
+}
+
+// Hands one waiting row to its session. The row is taken out of its wait before anything is awaited, so a second run or a
+// tap on its button cannot take it too. 'waiting': it was not handed over and still waits (again for the session, or for
+// the owner when a gate held it).
+export async function handOver(router: Router, row: InboxRow, s: Session): Promise<'handed' | 'waiting'> {
+  const intake = router.intake
+  if (!intake?.keeps) return 'waiting'
+  const messages = intake.messages
+  const now = router.clock.now()
+  const fresh = messages.get(row.id)
+  if (!fresh || fresh.state !== 'waiting' || fresh.reason === null || !WAKES.has(fresh.reason)) return 'waiting'
+  if (fresh.prepared === null || fresh.target === null || !mayAutoDeliver(fresh, now)) return 'waiting'
+  if (router.locked || !canReceiveNow(router, s) || !rightsFit(s, fresh.target)) return 'waiting'
+  try {
+    messages.apply(row.id, { event: { t: 'resume' } }, now)
+  } catch (e) {
+    router.logger.log(`kept message not taken: ${errMsg(e)}`)
+    return 'waiting'
+  }
+  endButtons(router, messages, row.id, now)
+  const m = inboundOf(fresh)
+  openInbound(m)
+  const flow = flowOf(m)
+  // A hand-over that a failure cut off after it had begun may have arrived: the next one says so.
+  const repeat = fresh.isRepeat || fresh.step === 'deliver'
+  const work = () => send(router, s, m, fresh.prepared ?? { body: '', meta: {} }, { woken: true, repeat })
+  try {
+    if (flow) await runTraced(flow.trace, work, flow.messageId)
+    else await work()
+  } catch (e) {
+    router.logger.log(`kept message not handed over: ${errMsg(e)}`)
+  }
+  const after = messages.get(row.id)
+  // send() always notes an outcome. A row it left without one (it threw) waits again, with its step: nothing is lost.
+  if (after?.state === 'routed') {
+    try {
+      messages.wait(row.id, 'not-connected', fresh.target.name || null, router.clock.now())
+    } catch (e) {
+      router.logger.log(`kept message not put back: ${errMsg(e)}`)
+    }
+    return 'waiting'
+  }
+  return after?.state === 'handed' ? 'handed' : 'waiting'
+}
+
+// The buttons under a row that goes on by itself are over: a tap on them would find nothing to do.
+function endButtons(router: Router, messages: MessagesStore, id: number, now: number): void {
+  let live: ButtonRow[]
+  try {
+    live = messages.liveButtons('late')
+  } catch {
+    return
+  }
+  for (const b of live) {
+    if (b.inboxId !== id) continue
+    messages.voidButton(b.id, now)
+    if (b.messageId !== null) void router.chat.editKeyboard?.(b.messageId, [], { dm: b.dm }).catch(() => {})
+  }
+}
+
+// What the owner is asked about a message that has waited for 10 minutes.
+function stillWaits(row: InboxRow): string {
+  const who = row.target?.name || 'The session'
+  return `${who} is still not connected, and this is more than 10 minutes old. Use a button below to send it when ${row.target?.name ? 'it' : 'the session'} is back, or drop it.`
+}
+
+// Called at every sweep. A row that has waited for 10 minutes no longer goes by itself: the owner gets Send now / Drop,
+// once. (The end after 24 hours is expireLate in handlers/late.ts.) Then the rows that can go on now are looked for.
+export async function sweepWaiting(router: Router, now: number): Promise<void> {
+  const intake = router.intake
+  if (!intake?.keeps) return
+  const st = stateOf(router)
+  const messages = intake.messages
+  let due: InboxRow[] = []
+  let live: ButtonRow[] = []
+  try {
+    due = messages.due(now, AUTO_DELIVER_MS)
+    live = messages.liveButtons('late')
+  } catch (e) {
+    router.logger.log(`waiting messages not read: ${errMsg(e)}`)
+  }
+  const asked: Array<Promise<void>> = []
+  for (const row of due) {
+    if (row.reason === null || !SWEEP_ASKS.has(row.reason) || row.kind === 'press') continue
+    if (st.asking.has(row.id) || live.some((b) => b.inboxId === row.id)) continue
+    st.asking.add(row.id)
+    asked.push(
+      askOwner(router, row, inboundOf(row), stillWaits(row))
+        .catch((e: unknown) => router.logger.log(`waiting message not asked about: ${errMsg(e)}`))
+        .finally(() => { st.asking.delete(row.id) }),
+    )
+  }
+  await Promise.all(asked)
+  await wake(router, {})
+}

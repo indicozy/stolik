@@ -13,7 +13,8 @@ import { sendVoiceEcho, transcribeVoice } from './voice.ts'
 import { emit, errMsg } from './log.ts'
 import type { StoredFile } from '../brain/messages-types.ts'
 import { crashPoint } from './crashpoint.ts'
-import { WAIT_HELD } from './intake.ts'
+import { canReceiveNow, mustWaitInOrder } from './dispatch.ts'
+import { WAIT_HELD, WAIT_NOT_CONNECTED } from './intake.ts'
 import { noteProblem, sessionRef, settle, settleNotDelivered } from './outcome.ts'
 import { SESSION_BACKEND, say, traceInbound } from './send.ts'
 import { inboundTarget, sendTarget } from './topics.ts'
@@ -329,8 +330,30 @@ function rememberDelivery(router: Router, messageId: MessageId, s: Session): voi
 // In front of a message that a session may have got already, before the router was restarted.
 export const REPEAT_LINE = '(possible repeat after a restart)'
 
-export async function send(router: Router, s: Session, m: Inbound, p: Prepared, opts: { bypassGate?: boolean; repeat?: boolean } = {}): Promise<boolean> {
-  if (!router.agentFor(s.key).isConnected(s.key)) {
+// What the owner reads under a message that is kept for its session (mode "keep").
+export function keptLine(s: Pick<Session, 'name'>): string {
+  return `${s.name} is not connected. I keep your message and send it when it is back.`
+}
+
+// Mode "keep": the session cannot take the message now, so its row waits with the session as its target and with what the
+// session will get. The owner is told once: a message that waits again after a wake (`woken`) was told about already.
+async function keep(router: Router, s: Session, m: Inbound, p: Prepared, woken: boolean): Promise<false> {
+  router.intake?.notePrepared(m.intakeKeys ?? [], p)
+  settle(router, m, 'queued', { session: s.name, reason: WAIT_NOT_CONNECTED, target: sessionRef(s) })
+  if (woken) return false
+  // The reaction is not followed for the session: the hand-over sets the next one.
+  router.chat.react(m.messageId, 'held').catch(() => {})
+  await say(router, keptLine(s), m.messageId, inboundTarget(router, m))
+  return false
+}
+
+// `woken`: the message comes from the dispatcher (dispatch.ts), which keeps the order itself.
+export async function send(router: Router, s: Session, m: Inbound, p: Prepared, opts: { bypassGate?: boolean; repeat?: boolean; woken?: boolean } = {}): Promise<boolean> {
+  const keeps = router.intake?.keeps === true
+  // In mode "keep" a message does not overtake an older one that waits for this session: it waits too.
+  if (keeps && !opts.woken && mustWaitInOrder(router, s, m)) return keep(router, s, m, p, false)
+  if (keeps ? !canReceiveNow(router, s) : !router.agentFor(s.key).isConnected(s.key)) {
+    if (keeps) return keep(router, s, m, p, opts.woken === true)
     settle(router, m, 'failed', { session: s.name, reason: 'not connected' })
     await say(router, notConnected(s), m.messageId, inboundTarget(router, m))
     return false
@@ -347,6 +370,7 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
   crashPoint('deliver:after-step')
   // The agent may hold no delivery for a session that is still starting: then the user is told, as for a lost connection.
   if (!router.agentFor(s.key).sendToSession(s.key, content, meta)) {
+    if (keeps) return keep(router, s, m, p, opts.woken === true)
     settle(router, m, 'failed', { session: s.name, reason: 'not connected' })
     await say(router, notConnected(s), m.messageId, inboundTarget(router, m))
     return false
@@ -401,7 +425,9 @@ async function holdForGate(router: Router, s: Session, m: Inbound, p: Prepared):
 }
 
 export async function deliver(router: Router, s: Session, m: Inbound, routed: string, prepared?: Prepared): Promise<void> {
-  if (!router.agentFor(s.key).isConnected(s.key)) {
+  // In mode "keep" the message is prepared first (the voice note is text, the files are here), so that a row which waits
+  // for its session holds what the session will get; send() then makes it wait.
+  if (router.intake?.keeps !== true && !router.agentFor(s.key).isConnected(s.key)) {
     settle(router, m, 'failed', { session: s.name, reason: 'not connected' })
     return say(router, notConnected(s), m.messageId, inboundTarget(router, m))
   }

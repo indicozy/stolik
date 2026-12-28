@@ -13,6 +13,7 @@ import { ANSWERED_AT_DESK_TEXT, answeredAtDesk, callKey, previewMatches, type Ca
 import { syncPendingMarker, logSessionOut, pruneRecentPerms } from '../approvals.ts'
 import { PENDING_CAP, hasPhoneTurn, str, type PendingPerm } from '../shared.ts'
 import { claimAwaited } from '../replay.ts'
+import { expectStart, wake } from '../dispatch.ts'
 import { claimSpawn, flushSpawn } from '../spawn.ts'
 import { labelOf, procRef, type SessionKey } from '../../brain/sessions.ts'
 import { onE2e } from './e2e.ts'
@@ -175,7 +176,20 @@ export function onRegister(router: Router, conn: SocketConn, msg: ChRegister): v
   router.audit.event({ event: 'register', session: s.name })
   // Delayed: the channel's notification handler is installed a few ms after registration, and a message that
   // arrives before it is dropped without a trace.
-  if (queue) router.clock.setTimer(() => void flushSpawn(router, s, queue).catch((e: unknown) => router.logger.log(`queued messages not delivered: ${errMsg(e)}`)), SPAWN_FLUSH_DELAY_MS)
+  if (!router.intake?.keeps) {
+    if (queue) router.clock.setTimer(() => void flushSpawn(router, s, queue).catch((e: unknown) => router.logger.log(`queued messages not delivered: ${errMsg(e)}`)), SPAWN_FLUSH_DELAY_MS)
+    return
+  }
+  // Mode "keep": the messages that waited for this session go on too, after the queue of its start (they are newer). Until
+  // the queue is flushed its messages count as older ones of this session, so a new message does not pass them.
+  const flushed = queue ? expectStart(router, s, queue.token) : () => {}
+  router.clock.setTimer(() => {
+    const flush = queue ? flushSpawn(router, s, queue).catch((e: unknown) => router.logger.log(`queued messages not delivered: ${errMsg(e)}`)) : Promise.resolve()
+    void flush.then(() => {
+      flushed()
+      return wake(router, { session: s, ...(spawnToken !== null ? { spawnToken } : {}) })
+    }).catch((e: unknown) => router.logger.log(`kept messages not handed over: ${errMsg(e)}`))
+  }, SPAWN_FLUSH_DELAY_MS)
 }
 
 // close_session: the answer goes first, and the close follows after CLOSE_REQUEST_DELAY_MS, so the tool call returns and

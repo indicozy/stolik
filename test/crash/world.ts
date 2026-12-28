@@ -42,6 +42,8 @@ export type ParentMsg = {
   registerNow: boolean
   registerToken: string | null
   burst: boolean
+  // The mode of the message store in this start: 'on' when it is left out.
+  inbox?: 'on' | 'keep'
 }
 export type ChildMsg = { t: 'hello' } | { t: 'settled' }
 

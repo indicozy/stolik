@@ -21,6 +21,7 @@ import { idleAlertText } from '../../brain/away.ts'
 import { sweepIdle } from '../close.ts'
 import type { Router } from '../core.ts'
 import { askAgain } from '../replay.ts'
+import { sweepWaiting } from '../dispatch.ts'
 
 // Once per process, when polling starts. The send is outbound-only: not gated by presence or /lock,
 // not recorded in msgMap, and silent.
@@ -130,6 +131,7 @@ export function sweep(router: Router): void {
   dropOldStatusButtons(router)
   expireLate(router, now)
   askAgain(router)
+  void sweepWaiting(router, now).catch((e: unknown) => router.logger.log(`waiting messages not swept: ${errMsg(e)}`))
   // Sessions of non-interactive claude runs are dropped (they exit on their own anyway).
   for (const s of router.registry.list()) {
     // The backend is read before the session leaves the registry (agentFor falls back to Claude for a missing key).
