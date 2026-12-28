@@ -116,6 +116,12 @@ ml/.venv/bin/python -m unittest discover -s ml -p 'test_*.py'
 `ml/smoke.py` runs real audio through the worker. It needs `espeak-ng` and `ffmpeg` to synthesize its sample, and
 `ml/smoke.py --cpu` times the CPU cleanup.
 
+Kazakh voice notes (optional). When Whisper hears Kazakh, the worker can use TinyASR, a small local speech model,
+instead. Install three files in one folder, `~/.local/share/stolik/tinyasr` by default (set `ML_TINYASR_DIR` to
+use another): the `transcribe` binary, `kk-ky.tzf` and `silero_vad.onnx`. If any file is missing, or TinyASR
+fails, the worker uses Whisper as before. TinyASR is GPL-3.0. stolik runs it as a separate program and does not
+bundle it.
+
 
 ## macOS (unverified)
 

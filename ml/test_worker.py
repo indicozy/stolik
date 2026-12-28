@@ -3,11 +3,16 @@
 Run: python3 -I -m unittest discover -s ml -p 'test_*.py'   (stdlib only; no venv needed)
 """
 
+import array
+import io
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import types
 import unittest
+import wave
 
 import worker
 
@@ -372,6 +377,167 @@ class ReleaseOrder(unittest.TestCase):
                 sys.modules.pop("torch", None)
             else:
                 sys.modules["torch"] = old
+
+
+class FakeInfo:
+    def __init__(self, language: str, prob: float) -> None:
+        self.language = language
+        self.language_probability = prob
+
+
+class FakeSegments:
+    """Lazy like faster-whisper: iterating it is what runs Whisper, so it records that."""
+
+    def __init__(self, texts) -> None:
+        self.texts = texts
+        self.consumed = False
+
+    def __iter__(self):
+        self.consumed = True
+        return iter([types.SimpleNamespace(text=t) for t in self.texts])
+
+
+class FakeWhisper:
+    def __init__(self, language: str, prob: float, texts=("whisper says",)) -> None:
+        self.info = FakeInfo(language, prob)
+        self.segments = FakeSegments(list(texts))
+
+    def transcribe(self, path, vad_filter, beam_size):
+        return self.segments, self.info
+
+
+def full_tinyasr_dir(folder: str) -> None:
+    for name in worker.TINYASR_FILES:
+        open(os.path.join(folder, name), "w").close()
+
+
+class KazakhRouting(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = self.tmp.name
+        full_tinyasr_dir(self.folder)
+        old = os.environ.get("ML_TINYASR_DIR")
+        os.environ["ML_TINYASR_DIR"] = self.folder
+        self.addCleanup(self._restore_env, old)
+        self.addCleanup(self.tmp.cleanup)
+        self.calls = []
+        self.result = "tinyasr text"
+        self.error = None
+        self.real = worker.transcribe_kazakh
+        worker.transcribe_kazakh = self.fake_kazakh
+        self.addCleanup(self._restore_kazakh)
+
+    def _restore_env(self, old) -> None:
+        if old is None:
+            os.environ.pop("ML_TINYASR_DIR", None)
+        else:
+            os.environ["ML_TINYASR_DIR"] = old
+
+    def _restore_kazakh(self) -> None:
+        worker.transcribe_kazakh = self.real
+
+    def fake_kazakh(self, path, **kw):
+        self.calls.append(path)
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+    def test_kazakh_routes_to_tinyasr_and_whisper_is_not_consumed(self) -> None:
+        w = FakeWhisper("kk", 0.9)
+        self.assertEqual(worker.transcribe_audio(w, "a.oga"), "tinyasr text")
+        self.assertEqual(self.calls, ["a.oga"])
+        self.assertFalse(w.segments.consumed)
+
+    def test_english_and_russian_stay_on_whisper(self) -> None:
+        for lang in ("en", "ru"):
+            w = FakeWhisper(lang, 0.99, texts=("  hello ", "world"))
+            self.assertEqual(worker.transcribe_audio(w, "a.oga"), "hello world")
+            self.assertTrue(w.segments.consumed)
+        self.assertEqual(self.calls, [])
+
+    def test_kazakh_below_threshold_stays_on_whisper(self) -> None:
+        w = FakeWhisper("kk", 0.49)
+        self.assertEqual(worker.transcribe_audio(w, "a.oga"), "whisper says")
+        self.assertEqual(self.calls, [])
+
+    def test_kazakh_at_threshold_routes(self) -> None:
+        w = FakeWhisper("kk", 0.5)
+        self.assertEqual(worker.transcribe_audio(w, "a.oga"), "tinyasr text")
+
+    def test_missing_tinyasr_file_falls_back_without_error(self) -> None:
+        for name in worker.TINYASR_FILES:
+            with self.subTest(missing=name):
+                os.remove(os.path.join(self.folder, name))
+                w = FakeWhisper("kk", 0.9)
+                self.assertEqual(worker.transcribe_audio(w, "a.oga"), "whisper says")
+                self.assertTrue(w.segments.consumed)
+                full_tinyasr_dir(self.folder)
+        self.assertEqual(self.calls, [])
+
+    def test_empty_folder_falls_back(self) -> None:
+        os.environ["ML_TINYASR_DIR"] = tempfile.mkdtemp(dir=self.folder)
+        w = FakeWhisper("kk", 0.9)
+        self.assertEqual(worker.transcribe_audio(w, "a.oga"), "whisper says")
+        self.assertEqual(self.calls, [])
+
+    def test_exception_falls_back_and_logs_no_message_text(self) -> None:
+        self.error = RuntimeError("secret path /home/x/voice.oga")
+        w = FakeWhisper("kk", 0.9)
+        old_err = sys.stderr
+        sys.stderr = buf = io.StringIO()
+        try:
+            self.assertEqual(worker.transcribe_audio(w, "a.oga"), "whisper says")
+        finally:
+            sys.stderr = old_err
+        self.assertIn("RuntimeError", buf.getvalue())
+        self.assertNotIn("secret", buf.getvalue())
+
+    def test_timeout_falls_back(self) -> None:
+        self.error = subprocess.TimeoutExpired(cmd="transcribe", timeout=40)
+        w = FakeWhisper("kk", 0.9)
+        self.assertEqual(worker.transcribe_audio(w, "a.oga"), "whisper says")
+
+    def test_nonzero_exit_falls_back(self) -> None:
+        self.error = RuntimeError("tinyasr exit 3")
+        w = FakeWhisper("kk", 0.9)
+        self.assertEqual(worker.transcribe_audio(w, "a.oga"), "whisper says")
+
+    def test_empty_text_falls_back(self) -> None:
+        self.result = "   "
+        w = FakeWhisper("kk", 0.9)
+        self.assertEqual(worker.transcribe_audio(w, "a.oga"), "whisper says")
+        self.assertTrue(w.segments.consumed)
+
+    def test_transcribe_kazakh_runs_argv_without_shell(self) -> None:
+        seen = {}
+
+        def run(argv, timeout):
+            seen["argv"], seen["timeout"] = argv, timeout
+            wav = argv[-1]
+            seen["wav_ok"] = os.path.exists(wav)
+            return types.SimpleNamespace(returncode=0, stdout='{"text": " salem "}\n', stderr="")
+
+        text = self.real(
+            "a.oga", folder=self.folder, decode=lambda p: [0.0, 2.0, -2.0, 0.5], run=run
+        )
+        self.assertEqual(text, "salem")
+        self.assertEqual(seen["timeout"], 40)
+        self.assertTrue(seen["wav_ok"])
+        self.assertEqual(seen["argv"][0], os.path.join(self.folder, "transcribe"))
+        self.assertEqual(
+            seen["argv"][1:9],
+            ["--model", os.path.join(self.folder, "kk-ky.tzf"), "--vad", os.path.join(self.folder, "silero_vad.onnx"),
+             "--lang", "kk", "--threads", "4"],
+        )
+
+    def test_wav_is_mono_16k_pcm16_clipped(self) -> None:
+        out = os.path.join(self.folder, "t.wav")
+        worker.write_wav16k([0.0, 2.0, -2.0, 0.5], out)
+        with wave.open(out, "rb") as r:
+            self.assertEqual((r.getnchannels(), r.getsampwidth(), r.getframerate(), r.getnframes()), (1, 2, 16000, 4))
+            frames = array.array("h", r.readframes(4))
+        self.assertEqual(list(frames), [0, 32767, -32767, round(0.5 * 32767)])
+
 
 
 if __name__ == "__main__":

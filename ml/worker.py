@@ -8,7 +8,8 @@ payload.deadline (optional) is epoch milliseconds set by the host. A request who
 it starts, so no model runs for a caller that already gave up.
 
 ops
-  transcribe  payload {audioPath}            -> {text, device, secs}   faster-whisper large-v3-turbo
+  transcribe  payload {audioPath}            -> {text, device, secs}   faster-whisper large-v3-turbo; Kazakh (kk, prob >= 0.5)
+                                                                      goes to the TinyASR binary when its files are in ML_TINYASR_DIR
   clean       payload {text, vocab: [...]}   -> {text, device, secs}   Qwen3-4B-Instruct-2507 Q4_K_M (llama.cpp)
   generate    payload {text, maxTokens}      -> {text, device, secs}   the same Qwen model, the caller's prompt
 
@@ -19,6 +20,7 @@ The cleanup guard (empty or over 1.3x the input) is not here: it is in the voice
 Run as: python -I ml/worker.py. Env from the addon host: CUDA_DEVICE_ORDER, CUDA_VISIBLE_DEVICES, HF_HOME.
 """
 
+import array
 import ctypes
 import glob
 import gc
@@ -30,7 +32,9 @@ import select
 import site
 import subprocess
 import sys
+import tempfile
 import time
+import wave
 
 WHISPER_MODEL = "large-v3-turbo"
 CLEAN_REPO = os.environ.get("ML_CLEAN_REPO", "unsloth/Qwen3-4B-Instruct-2507-GGUF")
@@ -307,8 +311,83 @@ def chat(llm, system, user: str, max_tokens: int) -> str:
     return THINK_RE.sub("", content).strip()
 
 
+KAZAKH_MIN_PROB = 0.5
+TINYASR_TIMEOUT_S = 40
+TINYASR_THREADS = 4
+TINYASR_FILES = ("transcribe", "kk-ky.tzf", "silero_vad.onnx")
+
+
+def tinyasr_dir() -> str:
+    return os.path.expanduser(os.environ.get("ML_TINYASR_DIR") or "~/.local/share/stolik/tinyasr")
+
+
+def tinyasr_ready(folder: str) -> bool:
+    return all(os.path.isfile(os.path.join(folder, name)) for name in TINYASR_FILES)
+
+
+def decode_for_tinyasr(path: str):
+    from faster_whisper.audio import decode_audio
+
+    return decode_audio(path)
+
+
+def write_wav16k(samples, wav_path: str) -> None:
+    """Mono PCM16 WAV at 16 kHz. Samples are floats in [-1, 1]; values outside are clipped."""
+    pcm = array.array("h", (round(min(1.0, max(-1.0, float(x))) * 32767) for x in samples))
+    if sys.byteorder == "big":
+        pcm.byteswap()
+    with wave.open(wav_path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(pcm.tobytes())
+
+
+def run_tinyasr(argv: list, timeout: float) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, shell=False)
+
+
+def transcribe_kazakh(path: str, *, folder: str = None, decode=decode_for_tinyasr, run=run_tinyasr) -> str:
+    """Run the TinyASR binary on one voice note. Raises on any failure; the caller falls back to Whisper."""
+    folder = folder or tinyasr_dir()
+    samples = decode(path)
+    with tempfile.TemporaryDirectory() as tmp:
+        wav = os.path.join(tmp, "in.wav")
+        write_wav16k(samples, wav)
+        argv = [
+            os.path.join(folder, "transcribe"),
+            "--model", os.path.join(folder, "kk-ky.tzf"),
+            "--vad", os.path.join(folder, "silero_vad.onnx"),
+            "--lang", "kk",
+            "--threads", str(TINYASR_THREADS),
+            wav,
+        ]
+        done = run(argv, TINYASR_TIMEOUT_S)
+    if done.returncode != 0:
+        raise RuntimeError(f"tinyasr exit {done.returncode}")
+    lines = [ln for ln in (done.stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        raise ValueError("tinyasr printed nothing")
+    text = json.loads(lines[-1])["text"]
+    if not isinstance(text, str):
+        raise ValueError("tinyasr text is not a string")
+    return text.strip()
+
+
 def transcribe_audio(model, path: str) -> str:
-    segments, _info = model.transcribe(path, vad_filter=True, beam_size=5)
+    segments, info = model.transcribe(path, vad_filter=True, beam_size=5)
+    folder = tinyasr_dir()
+    if info.language == "kk" and info.language_probability >= KAZAKH_MIN_PROB and tinyasr_ready(folder):
+        t0 = time.monotonic()
+        try:
+            text = transcribe_kazakh(path, folder=folder)
+        except Exception as e:  # any failure, timeout included: Whisper below
+            log(f"kazakh: tinyasr failed ({type(e).__name__}), using whisper")
+        else:
+            if text.strip():
+                log(f"kazakh: tinyasr, {round(time.monotonic() - t0, 2)} s")
+                return text.strip()
+            log("kazakh: tinyasr gave no text, using whisper")
     return " ".join(s.text.strip() for s in segments).strip()
 
 
