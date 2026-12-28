@@ -23,7 +23,7 @@ import type { Router } from './core.ts'
 import { advance, track } from './reactions.ts'
 import type { MessageId } from '../brain/chat-types.ts'
 import { contextStamp } from '../brain/msgmap.ts'
-import { labelOf } from '../brain/sessions.ts'
+import { chatId, labelOf } from '../brain/sessions.ts'
 
 // The message id in the channel protocol meta: Telegram's own number ("tg:123" gives "123"), and the old negative number
 // for an e2e id (ringNum in the Telegram adapter). An id of another platform has no number: the id string itself.
@@ -258,10 +258,11 @@ function isOwnReply(router: Router, s: Session, m: Inbound): boolean {
   const e = router.msgMap.get(m.replyToId)
   return e !== undefined && e.key === s.key && e.ctx === contextStamp(s)
 }
-// The short quote of the session's own message: its text without the `[label] ` prefix (or the older `[name] ` one),
-// cut to SHORT_QUOTE_MAX.
+// The short quote of the session's own message: its text without the `[label] ` prefix (or the older `[name·id] ` and
+// `[name] ` ones, which messages sent before keep), cut to SHORT_QUOTE_MAX.
 function shortQuoteText(text: string, own: Pick<Session, 'name' | 'backendSessionId'>): string {
-  const prefix = [`[${labelOf(own)}] `, `[${own.name}] `].find((p) => text.startsWith(p)) ?? ''
+  const dotted = own.backendSessionId ? [`[${own.name}·${chatId(own.backendSessionId)}] `] : []
+  const prefix = [`[${labelOf(own)}] `, ...dotted, `[${own.name}] `].find((p) => text.startsWith(p)) ?? ''
   const body = text.slice(prefix.length)
   const chars = Array.from(body)
   return chars.length > SHORT_QUOTE_MAX ? `${chars.slice(0, SHORT_QUOTE_MAX).join('')}…` : body

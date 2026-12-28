@@ -23,9 +23,9 @@ test('chatId: 3 characters from the alphabet, the same for the same session id, 
   for (const bad of ['0', '1', 'i', 'l', 'o']) assert.ok(!id.includes(bad))
 })
 
-test('labelOf: the bare name without a backend session id, name·id with one', () => {
+test('labelOf: the bare name without a backend session id, name-id with one', () => {
   assert.equal(labelOf({ name: 'vault', backendSessionId: null }), 'vault')
-  assert.equal(labelOf({ name: 'vault', backendSessionId: SID }), `vault·${chatId(SID)}`)
+  assert.equal(labelOf({ name: 'vault', backendSessionId: SID }), `vault-${chatId(SID)}`)
 })
 
 test('stampSessionId: the session id of a context stamp; none when it is the text null or missing', () => {
@@ -52,11 +52,13 @@ test('a sent message carries the label once a hook has set the backend session i
   assert.ok(h.chat.sent.some((m) => m.text.startsWith(`[${label}] `)), `no message starts with [${label}]`)
 })
 
-test('a reply to the own message: the short quote drops the label prefix, and the older name prefix too', () => {
+test('a reply to the own message: the short quote drops the label prefix, and the older dotted and name prefixes too', () => {
   const own = { name: 'proj', backendSessionId: SID }
   const body = 'a'.repeat(20)
-  const labelled = textFrom('ok', { replyToId: tgMsg(5), replyToText: `[proj·${chatId(SID)}] ${body}` })
-  assert.equal(withReplyQuote(labelled, 'ok', [], own), `[reply to #5 (your message): "${body}"]\nok`)
+  for (const sep of ['-', '·']) {
+    const labelled = textFrom('ok', { replyToId: tgMsg(5), replyToText: `[proj${sep}${chatId(SID)}] ${body}` })
+    assert.equal(withReplyQuote(labelled, 'ok', [], own), `[reply to #5 (your message): "${body}"]\nok`)
+  }
   const old = textFrom('ok', { replyToId: tgMsg(5), replyToText: `[proj] ${body}` })
   assert.equal(withReplyQuote(old, 'ok', [], own), `[reply to #5 (your message): "${body}"]\nok`)
 })
@@ -66,7 +68,7 @@ test('a reply to a dead session names it with its chat id, taken from the messag
   const dead = { status: 'dead' as const, name: 'beta', backendSessionId: SID }
   const r = routeInbound('hi', 0, ctxWith(live, dead))
   assert.equal(r.type, 'error')
-  assert.match((r as { text: string }).text, new RegExp(`^\\[beta·${chatId(SID)}\\] is no longer running\\.`))
+  assert.match((r as { text: string }).text, new RegExp(`^\\[beta-${chatId(SID)}\\] is no longer running\\.`))
   const bare = routeInbound('hi', 0, ctxWith(live, { status: 'dead', name: 'beta', backendSessionId: null }))
   assert.match((bare as { text: string }).text, /^\[beta\] is no longer running\./)
 })

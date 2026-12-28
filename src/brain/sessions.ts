@@ -161,9 +161,9 @@ export function chatId(backendSessionId: string): string {
   return Array.from(digest.subarray(0, 3), (b) => CHAT_ID_ALPHABET[b % CHAT_ID_ALPHABET.length]).join('')
 }
 
-// What the owner reads for a session: its name, and `name·id` once it has a backend session id.
+// What the owner reads for a session: its name, and `name-id` once it has a backend session id.
 export function labelOf(s: Pick<Session, 'name' | 'backendSessionId'>): string {
-  return s.backendSessionId ? `${s.name}·${chatId(s.backendSessionId)}` : s.name
+  return s.backendSessionId ? `${s.name}-${chatId(s.backendSessionId)}` : s.name
 }
 
 // Records one exchanged message. Redacts first, then truncates, so a secret cut at the limit cannot leak.

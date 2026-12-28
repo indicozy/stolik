@@ -2,7 +2,7 @@
 
 Asked by the owner on 2026-12-26: a closed chat and a new one in the same folder must be distinguishable.
 
-Messages show `[vault·k3f]` instead of `[vault]`.
+Messages show `[vault-k3f]` instead of `[vault]`.
 
 - The id is 3 characters derived from the backend session id (sha256, alphabet `23456789abcdefghjkmnpqrstuvwxyz`, no 0 1 i l o).
   Nothing is stored. It survives a router restart, /resume keeps it, a new chat and /clear get a new one.
@@ -12,7 +12,7 @@ Messages show `[vault·k3f]` instead of `[vault]`.
 ## Code
 
 `src/brain/sessions.ts`: `chatId(backendSessionId: string): string`, and
-`labelOf(s: Pick<Session, 'name' | 'backendSessionId'>): string` = `name` or `name·id`.
+`labelOf(s: Pick<Session, 'name' | 'backendSessionId'>): string` = `name` or `name-id`.
 
 Use `labelOf(s)` for text the owner reads:
 
