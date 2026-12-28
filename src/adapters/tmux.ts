@@ -289,3 +289,53 @@ export async function watchDevChannelsDialog(
   }
   return { kind: 'timeout', pane }
 }
+
+export type TypeOutcome = { kind: 'sent' } | { kind: 'refused'; reason: 'unsent-text' | 'no-prompt' } | { kind: 'failed'; error: string }
+export type TypeOptions = { run?: TmuxRun; sleep?: (ms: number) => Promise<void> }
+
+// The pause between the typed text and Enter, so the prompt has taken the text in first.
+const TYPE_ENTER_MS = 500
+const PROMPT = '❯'
+const RULE_RE = /^─+$/
+
+// A prompt line with the dim runs (ESC[2m up to ESC[0m or ESC[22m), the other SGR codes, the no-break spaces and the
+// spaces removed. What is left is the prompt's own text.
+function bareLine(line: string): string {
+  return stripSpaces(line.replace(/\x1b\[2m[\s\S]*?(?:\x1b\[0m|\x1b\[22m)/g, ''))
+}
+
+// A rule line with the SGR codes, the no-break spaces and the spaces removed. Its dim styling is kept out of the way.
+function ruleLine(line: string): string {
+  return stripSpaces(line)
+}
+
+// Removes the SGR codes, the no-break spaces and the spaces.
+function stripSpaces(s: string): string {
+  return s.replace(/\x1b\[[0-9;]*m/g, '').replace(/[\u00a0 ]/g, '')
+}
+
+// Types `text` into the session's prompt and presses Enter. The prompt is the last line with ❯, and it must be followed by
+// a rule of ─. When the prompt holds text already, nothing is typed. Never throws.
+export async function typeCommand(name: string, text: string, opts: TypeOptions = {}): Promise<TypeOutcome> {
+  const run = opts.run ?? runTmux
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
+  const target = exactTarget(name)
+  const cap = await run('tmux', ['capture-pane', '-e', '-p', '-t', target])
+  if (cap.code !== 0) return { kind: 'failed', error: cap.stderr.trim() || `capture-pane exit ${cap.code}` }
+  const lines = cap.stdout.split('\n')
+  let at = -1
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].includes(PROMPT)) {
+      at = i
+      break
+    }
+  }
+  if (at < 0 || at + 1 >= lines.length || !RULE_RE.test(ruleLine(lines[at + 1]))) return { kind: 'refused', reason: 'no-prompt' }
+  if (bareLine(lines[at]) !== PROMPT) return { kind: 'refused', reason: 'unsent-text' }
+  const typed = await run('tmux', ['send-keys', '-t', target, '-l', text])
+  if (typed.code !== 0) return { kind: 'failed', error: typed.stderr.trim() || `send-keys exit ${typed.code}` }
+  await sleep(TYPE_ENTER_MS)
+  const enter = await run('tmux', ['send-keys', '-t', target, 'Enter'])
+  if (enter.code !== 0) return { kind: 'failed', error: enter.stderr.trim() || `send-keys exit ${enter.code}` }
+  return { kind: 'sent' }
+}
