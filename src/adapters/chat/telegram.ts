@@ -744,10 +744,12 @@ export class Telegram implements ChatPort {
     void this.bot.api.setMyCommands([...list], { scope: { type: 'all_private_chats' } }).catch(() => {})
   }
 
-  async ackButton(id: string, text?: string): Promise<void> {
+  async ackButton(id: string, text?: string, opts?: { alert?: boolean }): Promise<void> {
     // A driver tap has no Telegram callback to answer.
     if (isE2eCallbackId(id)) return
-    await boundary(this.bot.api.answerCallbackQuery(id, text ? { text } : undefined))
+    // alert: a popup the user dismisses (show_alert), not a toast that fades.
+    const options = { ...(text ? { text } : {}), ...(opts?.alert ? { show_alert: true } : {}) }
+    await boundary(this.bot.api.answerCallbackQuery(id, Object.keys(options).length > 0 ? options : undefined))
   }
 
   // Downloads a Telegram file to dest. Errors never include the download URL (it contains the token).

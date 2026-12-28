@@ -288,11 +288,12 @@ export class FakeChat implements ChatPort {
     this.rowEdits.push({ messageId, text, rows })
   }
 
-  readonly answers: Array<{ id: string; text?: string }> = []
+  readonly answers: Array<{ id: string; text?: string; opts?: { alert: boolean } }> = []
 
-  async ackButton(id: string, text?: string): Promise<void> {
+  async ackButton(id: string, text?: string, opts?: { alert?: boolean }): Promise<void> {
     this.refuse()
-    this.answers.push({ id, text })
+    // opts is recorded only when alert is set, so the answers of the other taps keep their shape.
+    this.answers.push({ id, text, ...(opts?.alert ? { opts: { alert: true } } : {}) })
   }
 
   async react(messageId: MessageId, kind: ReactKind): Promise<void> {

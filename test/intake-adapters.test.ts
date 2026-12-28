@@ -392,3 +392,23 @@ test('discord: another person`s message and tap never reach the intake', async (
   assert.equal(d.inbound.length, 0)
   assert.equal(d.buttons.length, 0)
 })
+
+test('telegram: ackButton sends show_alert only with alert, and a plain ack sends what it always sent', async () => {
+  const g = tgAdapter()
+  // The fake transformer records each call but does not answer it ok, so the rejection is ignored: the payloads are the check.
+  const ack = (...args: Parameters<typeof g.tg.ackButton>) => g.tg.ackButton(...args).catch(() => {})
+  await ack('cbAlert', 'Popup text', { alert: true })
+  await ack('cbToast', 'Toast text')
+  await ack('cbPlain')
+  await ack('cbNoAlert', 'Quiet text', { alert: false })
+  const answered = g.sent.filter((s) => s.method === 'answerCallbackQuery')
+  assert.deepEqual(
+    answered.map((s) => s.payload),
+    [
+      { callback_query_id: 'cbAlert', text: 'Popup text', show_alert: true },
+      { callback_query_id: 'cbToast', text: 'Toast text' },
+      { callback_query_id: 'cbPlain' },
+      { callback_query_id: 'cbNoAlert', text: 'Quiet text' },
+    ],
+  )
+})

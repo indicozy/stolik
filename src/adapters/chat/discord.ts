@@ -856,6 +856,7 @@ export class Discord implements ChatPort {
 
   // Answers a button press. The type-6 ack went out on the press; the text is an ephemeral follow-up (a toast). No text
   // means nothing more is sent, and a press that is unknown or expired is a no-op.
+  // No alert option here: Discord's ack text is an ephemeral message only the owner sees, popup or not.
   async ackButton(id: string, text?: string): Promise<void> {
     const p = this.presses.get(id)
     if (!text || !p) return

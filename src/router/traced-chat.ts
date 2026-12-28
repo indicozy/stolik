@@ -150,8 +150,8 @@ export class TracedChat implements ChatPort {
     return this.inner.reopenThread(threadId)
   }
 
-  ackButton(id: string, text?: string): Promise<void> {
-    return this.inner.ackButton(id, text)
+  ackButton(id: string, text?: string, opts?: { alert?: boolean }): Promise<void> {
+    return this.inner.ackButton(id, text, opts)
   }
 
   react(messageId: MessageId, kind: ReactKind): Promise<void> {

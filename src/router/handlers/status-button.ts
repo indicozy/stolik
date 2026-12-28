@@ -2,14 +2,13 @@
 // a turn, and a newer answer moves it. A new message of the owner does not take it off: it stays while the session works.
 // It goes with the close of the session and with the sweep that finds the session gone. A tap on a message whose key is a
 // live session works, so the button still works after a router restart (the key is a process id and a start time). A tap
-// only reads the session: its status goes out as a silent reply, and nothing about the session changes.
+// only reads the session: its status goes out as a popup (ackButton with alert), never as a message, and nothing about the
+// session changes.
 import type { ButtonPress, MessageId } from '../../brain/chat-types.ts'
 import type { SessionKey } from '../../brain/sessions.ts'
 import type { Router } from '../core.ts'
 import { errMsg } from '../log.ts'
-import { logOutgoing, recordMsg } from '../send.ts'
 import type { Session } from '../state.ts'
-import { inTopic, sendTarget } from '../topics.ts'
 import { buildStatusText } from '../status-text.ts'
 
 const PREFIX = 'st:'
@@ -56,26 +55,14 @@ export function dropOldStatusButtons(router: Router): void {
 }
 
 export async function onStatusButton(router: Router, cb: ButtonPress, key: string): Promise<void> {
-  const ack = (text?: string) => router.chat.ackButton(cb.pressId, text).catch(() => {})
   const s = router.registry.list().find((x) => String(x.key) === key)
   if (!s) {
-    await ack('This session has ended.')
+    await router.chat.ackButton(cb.pressId, 'This session has ended.').catch(() => {})
     if (cb.message !== null) await router.chat.editKeyboard?.(cb.message, [], { dm: cb.chat.kind === 'dm' }).catch(() => {})
     return
   }
-  await ack()
   const text = buildStatusText(router, s, router.clock.now())
-  const replyTo = cb.message
-  // The notice goes the way close.ts sends its notices, in the session's topic. Not sendForSession: no history, no ledger,
-  // no button, and no markSent.
-  await inTopic(router, s, sendTarget(router, 'answer', s), (t) =>
-    router.chat.sendText(text, { ...t, ...(replyTo !== null ? { replyTo } : {}), level: 'silent' }),
-  )
-    .then(({ value, to }) => {
-      recordMsg(router, s, value, to.thread ?? null)
-      logOutgoing(router, { kind: 'notice', text, tg_message_id: value })
-    })
-    .catch((e: unknown) => router.logger.log(`status failed for ${s.name}: ${errMsg(e)}`))
+  await router.chat.ackButton(cb.pressId, text, { alert: true }).catch((e: unknown) => router.logger.log(`status popup failed for ${s.name}: ${errMsg(e)}`))
 }
 
 // The retired [Done, close] button: it closes nothing. The owner is told to send /close, and the button comes off.

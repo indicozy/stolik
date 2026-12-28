@@ -10,6 +10,7 @@ import { FakeChat, FakeConn, OWNER, flush, harness, textFrom } from './helpers/f
 import { tgMsg } from '../src/adapters/chat/tg-ids.ts'
 import { transcriptPath } from '../src/adapters/transcripts.ts'
 import type { PendingPerm } from '../src/router/shared.ts'
+import { STATUS_MAX } from '../src/router/status-text.ts'
 
 const PROJ = '/work/cb/proj'
 const PID = 4343
@@ -45,7 +46,8 @@ const kb = (h: { chat: FakeChat }) => h.chat.keyboards.map((k) => ({ messageId: 
 const signalsTo = (h: { platform: { signals: Array<{ pid: number; sig: string }> } }) => h.platform.signals.filter((x) => x.pid === PID)
 const press = (h: { chat: { callback: (c: any) => Promise<void> } }, data: string, message: unknown, pressId = 'cb-1') =>
   h.chat.callback({ pressId, data, message, from: OWNER, chat: undefined })
-const statusText = (h: { chat: FakeChat }) => h.chat.sent.at(-1)!.text
+// The popup text of the last tap (the Status button no longer sends a message).
+const statusText = (h: { chat: FakeChat }) => h.chat.answers.at(-1)?.text ?? ''
 
 test('the button is on the answer as soon as it is sent, also mid-turn', async () => {
   const h = await session()
@@ -106,17 +108,17 @@ test('the state line: idle after a turn, working mid-turn, waiting, closing', as
   assert.match(statusText(h), /🚪 Closing/)
 })
 
-test('a tap reads the session: the history and the busy flag do not change, and it is a reply to the tapped message', async () => {
+test('a tap reads the session: the history and the busy flag do not change, and a tap sends no chat message', async () => {
   const h = await session()
   await reply(h, h.conn, 'Answer.')
   await hook(h, h.conn, 'UserPromptSubmit')
   const historyBefore = h.s.history.length
-  const id = lastId(h)
-  await press(h, `st:${h.key}`, id)
+  const sentBefore = h.chat.sent.length
+  await press(h, `st:${h.key}`, lastId(h))
   await flush()
   assert.equal(h.s.history.length, historyBefore)
   assert.equal(h.s.inTurn, true)
-  assert.equal(h.chat.sent.at(-1)!.opts?.replyTo, id)
+  assert.equal(h.chat.sent.length, sentBefore)
   assert.equal(h.chat.answers.at(-1)?.id, 'cb-1')
 })
 
@@ -129,8 +131,7 @@ test('a real transcript and a helper in a temp home: the status shows the helper
     mkdirSync(join(file.replace(/\.jsonl$/, ''), 'subagents'), { recursive: true })
     writeFileSync(join(file.replace(/\.jsonl$/, ''), 'subagents', 'agent-abc123.jsonl'), '{}\n')
     await press(h, `st:${h.key}`, lastId(h))
-    assert.match(statusText(h), /Helpers: 1 running/)
-    assert.match(statusText(h), /Latest messages\nBot: Answer\./)
+    assert.equal(statusText(h), '🛠 1 helper is working\nLast: Answer.')
   } finally {
     rmSync(home, { recursive: true, force: true })
   }
@@ -221,7 +222,7 @@ test('a tap mid-turn shows the tool in use, and the same tap when idle shows no 
   }
 })
 
-test('an idle session with an unfinished helper says helpers are working and names it', async () => {
+test('an idle session with an unfinished helper says one helper is working, without its name', async () => {
   const home = mkdtempSync(join(tmpdir(), 'status-helper-'))
   try {
     const h = await session({ home })
@@ -230,8 +231,8 @@ test('an idle session with an unfinished helper says helpers are working and nam
     writeHelper(home, 'x', { description: 'Build it' })
     freshen(home, h.clock.now())
     await press(h, `st:${h.key}`, lastId(h))
-    assert.match(statusText(h), /🛠 Helpers are working/)
-    assert.match(statusText(h), /• Build it/)
+    assert.match(statusText(h), /^🛠 1 helper is working$/m)
+    assert.doesNotMatch(statusText(h), /Build it/)
   } finally {
     rmSync(home, { recursive: true, force: true })
   }
@@ -303,11 +304,69 @@ test('a failed keyboard edit is logged as a status button failure, and the answe
   assert.ok(h.chat.sent.some((m) => m.text.includes('Answer still goes out.')))
 })
 
-test('the status is sent as a silent message', async () => {
+test('the status is a popup: the answer carries alert, and the text is the state and the newest answer', async () => {
   const h = await session()
   await reply(h, h.conn, 'Answer.')
+  await stop(h, h.conn)
   await press(h, `st:${h.key}`, lastId(h))
-  assert.match(statusText(h), /📊/)
-  // The router's level 'silent' reaches the port as silent: true (mute.ts drops the level at the choke point).
-  assert.equal(h.chat.sent.at(-1)!.opts?.silent, true)
+  assert.deepEqual(h.chat.answers.at(-1)?.opts, { alert: true })
+  assert.match(statusText(h), /^💤 Idle for .*\nLast: Answer\.$/)
+})
+
+test('the popup is at most 200 characters: a long step, a long answer with emoji and three helpers', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'status-long-'))
+  try {
+    const h = await session({ home })
+    await reply(h, h.conn, '😀'.repeat(150) + ' the end of a long answer')
+    writeTranscript(home, [bashUse({ command: `echo ${'x'.repeat(400)}` })])
+    for (const id of ['a1', 'b2', 'c3']) writeHelper(home, id, { description: 'Helper' })
+    freshen(home, h.clock.now())
+    await hook(h, h.conn, 'UserPromptSubmit')
+    await press(h, `st:${h.key}`, lastId(h))
+    const text = statusText(h)
+    assert.ok(text.length <= STATUS_MAX, `${text.length}: ${text}`)
+    assert.doesNotMatch(text, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/)
+    assert.match(text, /^🛠 Working for .* · 3 helpers$/m)
+    assert.match(text, /^Now: Bash: /m)
+    assert.match(text, /^Last: 😀/m)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('one helper is singular and two are plural, in the idle line and in the busy line', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'status-count-'))
+  try {
+    const h = await session({ home })
+    await reply(h, h.conn, 'Answer.')
+    await stop(h, h.conn)
+    writeHelper(home, 'a1', { description: 'One' })
+    freshen(home, h.clock.now())
+    await press(h, `st:${h.key}`, lastId(h))
+    assert.equal(statusText(h), '🛠 1 helper is working\nLast: Answer.')
+    writeHelper(home, 'b2', { description: 'Two' })
+    freshen(home, h.clock.now())
+    await press(h, `st:${h.key}`, lastId(h), 'cb-2')
+    assert.equal(statusText(h), '🛠 2 helpers are working\nLast: Answer.')
+    await hook(h, h.conn, 'UserPromptSubmit')
+    freshen(home, h.clock.now())
+    await press(h, `st:${h.key}`, lastId(h), 'cb-3')
+    assert.match(statusText(h), /^🛠 Working for .+ · 2 helpers$/m)
+    assert.doesNotMatch(statusText(h), /· 2 helpers.*·/)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a failed popup is logged as a status failure, and no chat message goes out', async () => {
+  const h = await session()
+  await reply(h, h.conn, 'Answer.')
+  h.chat.ackButton = async () => {
+    throw new Error('query is too old')
+  }
+  const sentBefore = h.chat.sent.length
+  await press(h, `st:${h.key}`, lastId(h))
+  await flush()
+  assert.ok(h.logger.lines.some((l) => l.includes('status popup failed') && l.includes(h.name)), h.logger.lines.join('\n'))
+  assert.equal(h.chat.sent.length, sentBefore)
 })

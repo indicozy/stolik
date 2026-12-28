@@ -278,8 +278,8 @@ export class QueuedChat implements ChatPort {
   }
 
   // Not queued (see the header comment).
-  ackButton(id: string, text?: string): Promise<void> {
-    return this.inner.ackButton(id, text)
+  ackButton(id: string, text?: string, opts?: { alert?: boolean }): Promise<void> {
+    return this.inner.ackButton(id, text, opts)
   }
 
   // Queued as a droppable hint (see the header comment), except the terminal states: those must land, so they wait in line.

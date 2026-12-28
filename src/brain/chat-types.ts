@@ -207,8 +207,9 @@ export interface ChatPort {
   editKeyboard?(messageId: MessageId, rows: Rows, target?: SendTarget): Promise<void>
   // Whether a message was sent to the owner's DM (undefined when the adapter has no record of it).
   isDm?(messageId: MessageId): boolean | undefined
-  // Answers a button tap (clears the spinner; `text` is the toast shown to the user).
-  ackButton(id: string, text?: string): Promise<void>
+  // Answers a button tap (clears the spinner; `text` is the toast shown to the user). `alert` makes it a popup the user
+  // must dismiss, where the platform has one (Telegram); otherwise the text is a toast as before.
+  ackButton(id: string, text?: string, opts?: { alert?: boolean }): Promise<void>
   // Puts a reaction of the given kind on a message. The adapter maps the kind to the platform's own reaction.
   react(messageId: MessageId, kind: ReactKind): Promise<void>
   // Sets the bot's command menu (names and descriptions, see brain/commands.ts). Optional: a platform without a menu skips it.
