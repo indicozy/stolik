@@ -2,12 +2,14 @@
 // the buttons have their tables already, their methods come with their own change. Each write is one transaction. The
 // state rules are not here: the `next` the caller passes decides the state that follows a change (brain/inbox.ts).
 // A file this build cannot use is moved aside with a notice, and an empty one starts: the store never refuses to open.
+import { randomInt } from 'node:crypto'
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, renameSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import type { ChatId, MessageId, SendTarget, ThreadId } from '../brain/chat-types.ts'
 import type { NotifyLevel } from '../brain/notify-level.ts'
+import { CHAT_ID_ALPHABET } from '../brain/sessions.ts'
 import type {
   ButtonKind, ButtonRow, ButtonState, InboxChange, InboxEvent, InboxKind, InboxNext, InboxPatch, InboxRow, InboxState, InboxStep,
   IntakeItem, IntakeVerdict, MessagesStore, NewButton, NewOutbox, OutboxPart, OutboxRow, OutboxSource, OutboxState, PartState,
@@ -16,8 +18,20 @@ import type {
 
 export const MESSAGES_FILE = 'messages.db'
 
-// The schema this build writes and reads. A file whose min_reader is above it is set aside.
-const SCHEMA_VERSION = 1
+// The schema this build writes. Schema 2 added `mark` to outbox_parts: a nullable column, so a build of schema 1 reads
+// and writes such a file as before.
+const SCHEMA_VERSION = 2
+// The min_reader this build writes into a new file, and the highest one it opens. A file whose min_reader is above it is
+// set aside. It stays 1 while every change is one an older build can ignore.
+const MIN_READER = 1
+// A part's mark differs from the marks of all parts written in this time.
+export const MARK_KEEP_MS = 7 * 24 * 60 * 60_000
+// Tries for a mark that no recent part has. After them the clash is taken: an id seen twice is better than no row.
+const MARK_TRIES = 40
+
+function randomMark(): string {
+  return Array.from({ length: 3 }, () => CHAT_ID_ALPHABET[randomInt(CHAT_ID_ALPHABET.length)]).join('')
+}
 
 // SQLite primary result codes: corrupt, and not a database.
 const SQLITE_CORRUPT = 11
@@ -38,6 +52,8 @@ export type MessagesOptions = {
   redact?: (s: string) => string
   readOnly?: boolean
   now?: () => number
+  // Makes one candidate for a part's mark (tests pass their own). Default: three random symbols of the chat id alphabet.
+  mark?: () => string
 }
 
 const SCHEMA = `
@@ -137,6 +153,7 @@ CREATE TABLE IF NOT EXISTS outbox_parts (
   sent_at     INTEGER,
   error       TEXT,
   may_repeat  INTEGER NOT NULL DEFAULT 0,
+  mark        TEXT,
   PRIMARY KEY (outbox_id, seq)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS buttons (
@@ -251,6 +268,8 @@ function toOutboxPart(r: Rec): OutboxPart {
     sentAt: nullableNum(r.sent_at),
     error: nullable(r.error),
     mayRepeat: Number(r.may_repeat) === 1,
+    // A read-only look at a file of schema 1 has no such column.
+    mark: r.mark === undefined ? null : nullable(r.mark),
   }
 }
 
@@ -330,7 +349,7 @@ function inspect(db: DatabaseSync): Problem | null {
   if (!table) return null
   const meta = db.prepare('SELECT min_reader FROM meta').get()
   const minReader = Number(meta?.min_reader ?? 0)
-  if (minReader <= SCHEMA_VERSION) return null
+  if (minReader <= MIN_READER) return null
   let openRows: number | null = null
   try {
     openRows = Number(db.prepare('SELECT COUNT(*) AS n FROM inbox WHERE settled_at IS NULL').get()?.n ?? 0)
@@ -346,6 +365,7 @@ class Messages implements MessagesStore {
   private readonly next: InboxNext
   private readonly redact: (s: string) => string
   private readonly now: () => number
+  private readonly makeMark: () => string
   private readonly readOnly: boolean
   private readonly file: string | null
   // Open write transactions on this connection. A write inside another one joins it and does not begin its own.
@@ -355,6 +375,7 @@ class Messages implements MessagesStore {
     this.next = opts.next
     this.redact = opts.redact ?? ((s) => s)
     this.now = opts.now ?? Date.now
+    this.makeMark = opts.mark ?? randomMark
     this.readOnly = opts.readOnly === true
     this.file = stateDir === ':memory:' ? null : join(stateDir, MESSAGES_FILE)
     this.db = this.file === null ? this.init(new (loadSqlite().DatabaseSync)(':memory:'), true, false) : this.openFile(stateDir)
@@ -409,9 +430,13 @@ class Messages implements MessagesStore {
     db.exec('PRAGMA foreign_keys = ON')
     if (!create) return db
     db.exec(SCHEMA)
+    // A file of schema 1 gains the column of schema 2. min_reader is left as it is: the build before can still use the file.
+    const columns = db.prepare('PRAGMA table_info(outbox_parts)').all().map((c) => String(c.name))
+    if (!columns.includes('mark')) db.exec('ALTER TABLE outbox_parts ADD COLUMN mark TEXT')
     const at = this.now()
     db.prepare(`INSERT INTO meta (schema_version, min_reader, created_at, last_alive_at)
-                SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM meta)`).run(SCHEMA_VERSION, SCHEMA_VERSION, at, at)
+                SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM meta)`).run(SCHEMA_VERSION, MIN_READER, at, at)
+    db.prepare('UPDATE meta SET schema_version = ? WHERE schema_version < ?').run(SCHEMA_VERSION, SCHEMA_VERSION)
     db.prepare('UPDATE meta SET last_stop = NULL, last_alive_at = ?').run(at)
     return db
   }
@@ -650,10 +675,10 @@ class Messages implements MessagesStore {
         msg.format, msg.level, msg.buttons ?? null, now,
       )
       const id = Number(res.lastInsertRowid)
-      const part = this.db.prepare(`INSERT INTO outbox_parts (outbox_id, seq, kind, body, path, optional, state)
-          VALUES (?, ?, ?, ?, ?, ?, 'pending')`)
+      const part = this.db.prepare(`INSERT INTO outbox_parts (outbox_id, seq, kind, body, path, optional, state, mark)
+          VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`)
       msg.parts.forEach((p, seq) => {
-        part.run(id, seq, p.kind, p.body === undefined ? null : this.redact(p.body), p.path ?? null, p.optional ? 1 : 0)
+        part.run(id, seq, p.kind, p.body === undefined ? null : this.redact(p.body), p.path ?? null, p.optional ? 1 : 0, this.freshMark(now))
       })
       return { id, joined: false }
     })
@@ -806,6 +831,15 @@ class Messages implements MessagesStore {
   }
 
   // The outbox helpers, inside a transaction the caller holds.
+  // A mark no part of the last seven days has (the parts of the row being written count: they are in the table already).
+  private freshMark(now: number): string {
+    const taken = this.db.prepare(`SELECT 1 FROM outbox_parts p JOIN outbox o ON o.id = p.outbox_id
+        WHERE p.mark = ? AND o.created_at > ? LIMIT 1`)
+    let mark = this.makeMark()
+    for (let i = 1; i < MARK_TRIES && taken.get(mark, now - MARK_KEEP_MS); i++) mark = this.makeMark()
+    return mark
+  }
+
   private openOutbox(id: number): void {
     const r = this.db.prepare('SELECT settled_at FROM outbox WHERE id = ?').get(id)
     if (!r) throw new Error(`no outbox row ${id}`)

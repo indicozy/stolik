@@ -138,6 +138,9 @@ export type OutboxPart = {
   error: string | null
   // An earlier send of this part may have arrived. It stays set, so the next send can say so.
   mayRepeat: boolean
+  // The visible id of the part: three symbols the owner sees in the label of the message (`[name-id-mark]`). Made by
+  // enqueue, different from every part of the last seven days. Null for a part a build before schema 2 wrote.
+  mark: string | null
 }
 
 export type OutboxRow = Omit<NewOutbox, 'parts' | 'buttons'> & {

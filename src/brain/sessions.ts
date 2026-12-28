@@ -155,7 +155,7 @@ export function validSessionId(v: unknown): string | null {
 
 // The short id of a chat: 3 characters from the sha256 of its backend session id. Nothing is stored, so it is the same
 // after a restart; a new backend session (a new chat, /clear) gets a new one.
-const CHAT_ID_ALPHABET = '23456789abcdefghjkmnpqrstuvwxyz'
+export const CHAT_ID_ALPHABET = '23456789abcdefghjkmnpqrstuvwxyz'
 export function chatId(backendSessionId: string): string {
   const digest = createHash('sha256').update(backendSessionId).digest()
   return Array.from(digest.subarray(0, 3), (b) => CHAT_ID_ALPHABET[b % CHAT_ID_ALPHABET.length]).join('')
