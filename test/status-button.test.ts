@@ -3,9 +3,9 @@
 import './helpers/isolate.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { FakeChat, FakeConn, OWNER, flush, harness, textFrom } from './helpers/fakes.ts'
 import { tgMsg } from '../src/adapters/chat/tg-ids.ts'
 import { transcriptPath } from '../src/adapters/transcripts.ts'
@@ -169,4 +169,145 @@ test('the keyboard edit reaches the inner port through TracedChat and the queued
   const chat = new TracedChat(queued, null)
   await chat.editKeyboard(tgMsg(7), buttonRows('k1'))
   assert.deepEqual(inner.keyboards.map((k) => ({ messageId: k.messageId, rows: k.rows })), [{ messageId: tgMsg(7), rows: buttonRows('k1') }])
+})
+
+// The transcript and helper files are written now, but the fake clock is in 2023: every file and folder under the temp
+// home gets the fake time, so the status reads them as fresh (or old) on the fake clock.
+function freshen(home: string, at: number): void {
+  const walk = (p: string): void => {
+    utimesSync(p, at / 1000, at / 1000)
+    if (statSync(p).isDirectory()) for (const n of readdirSync(p)) walk(join(p, n))
+  }
+  walk(join(home, '.claude'))
+}
+
+// Writes the session's transcript (JSONL) under the temp home and returns its path.
+function writeTranscript(home: string, lines: unknown[]): string {
+  const file = transcriptPath(home, PROJ, SID)!
+  mkdirSync(dirname(file), { recursive: true })
+  writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n')
+  return file
+}
+
+// An assistant line with one Bash tool call.
+const bashUse = (input: Record<string, string>) => ({
+  type: 'assistant',
+  message: { content: [{ type: 'tool_use', name: 'Bash', input }] },
+})
+
+// Writes a helper (subagent) of the session: its transcript file and its meta file.
+function writeHelper(home: string, id: string, meta: Record<string, unknown>): void {
+  const dir = join(transcriptPath(home, PROJ, SID)!.replace(/\.jsonl$/, ''), 'subagents')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, `agent-${id}.jsonl`), '{}\n')
+  writeFileSync(join(dir, `agent-${id}.meta.json`), JSON.stringify(meta))
+}
+
+test('a tap mid-turn shows the tool in use, and the same tap when idle shows no Now line', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'status-now-'))
+  try {
+    const h = await session({ home })
+    await reply(h, h.conn, 'Answer.')
+    writeTranscript(home, [bashUse({ description: 'Run the tests', command: 'npm test' })])
+    freshen(home, h.clock.now())
+    await hook(h, h.conn, 'UserPromptSubmit')
+    await press(h, `st:${h.key}`, lastId(h))
+    assert.match(statusText(h), /^Now: Bash: Run the tests$/m)
+    await stop(h, h.conn)
+    await press(h, `st:${h.key}`, lastId(h), 'cb-2')
+    assert.doesNotMatch(statusText(h), /Now:/)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('an idle session with an unfinished helper says helpers are working and names it', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'status-helper-'))
+  try {
+    const h = await session({ home })
+    await reply(h, h.conn, 'Answer.')
+    await stop(h, h.conn)
+    writeHelper(home, 'x', { description: 'Build it' })
+    freshen(home, h.clock.now())
+    await press(h, `st:${h.key}`, lastId(h))
+    assert.match(statusText(h), /🛠 Helpers are working/)
+    assert.match(statusText(h), /• Build it/)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a helper that finished is not listed: the idle session says idle, with no helpers', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'status-finished-'))
+  try {
+    const h = await session({ home })
+    await reply(h, h.conn, 'Answer.')
+    await stop(h, h.conn)
+    writeHelper(home, 'x', { description: 'Build it', finished: true })
+    freshen(home, h.clock.now())
+    await press(h, `st:${h.key}`, lastId(h))
+    assert.match(statusText(h), /💤 Idle/)
+    assert.doesNotMatch(statusText(h), /Helpers/)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a busy session quiet for over five minutes says how long it has been quiet', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'status-quiet-'))
+  try {
+    const h = await session({ home })
+    await reply(h, h.conn, 'Answer.')
+    writeTranscript(home, [bashUse({ command: 'sleep 999' })])
+    await hook(h, h.conn, 'UserPromptSubmit')
+    freshen(home, h.clock.now())
+    h.clock.advance(6 * 60_000)
+    await press(h, `st:${h.key}`, lastId(h))
+    assert.match(statusText(h), /🛠 Working for .*\(quiet for /)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a secret in a tool line of the transcript does not appear in the status text', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'status-secret-'))
+  try {
+    const h = await session({ home })
+    await reply(h, h.conn, 'Answer.')
+    writeTranscript(home, [bashUse({ command: 'curl -H "Authorization: SECRET-TOKEN" https://example.test' })])
+    freshen(home, h.clock.now())
+    await hook(h, h.conn, 'UserPromptSubmit')
+    await press(h, `st:${h.key}`, lastId(h))
+    assert.match(statusText(h), /Now: Bash: /)
+    assert.equal(statusText(h).includes('SECRET-TOKEN'), false)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('/close <name> takes the status button off and sends SIGTERM to the session', async () => {
+  const h = await session()
+  await reply(h, h.conn, 'Answer.')
+  const id = lastId(h)
+  await h.chat.inbound(textFrom(`/close ${h.name}`))
+  await flush()
+  assert.deepEqual(kb(h).at(-1), { messageId: id, rows: [] })
+  assert.deepEqual(signalsTo(h).filter((x) => x.sig === 'SIGTERM'), [{ pid: PID, sig: 'SIGTERM' }])
+})
+
+test('a failed keyboard edit is logged as a status button failure, and the answer still goes out', async () => {
+  const h = await session()
+  h.chat.keyboardFails = true
+  await reply(h, h.conn, 'Answer still goes out.')
+  assert.ok(h.logger.lines.some((l) => l.includes('status button failed') && l.includes(h.name)), h.logger.lines.join('\n'))
+  assert.ok(h.chat.sent.some((m) => m.text.includes('Answer still goes out.')))
+})
+
+test('the status is sent as a silent message', async () => {
+  const h = await session()
+  await reply(h, h.conn, 'Answer.')
+  await press(h, `st:${h.key}`, lastId(h))
+  assert.match(statusText(h), /📊/)
+  // The router's level 'silent' reaches the port as silent: true (mute.ts drops the level at the choke point).
+  assert.equal(h.chat.sent.at(-1)!.opts?.silent, true)
 })
