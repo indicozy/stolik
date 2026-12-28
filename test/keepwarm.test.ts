@@ -59,3 +59,16 @@ test('keepwarmUntil refuses a session id that is not the hooks shape, and never 
     assert.equal(keepwarmUntil(home, 'x'.repeat(129)), null)
   })
 })
+
+test('keepwarmUntil ignores a deadline more than 168 h + 5 min ahead, and keeps one just inside', () => {
+  const NOW = 1_700_000_000_000
+  const LIMIT = NOW + 168 * 60 * 60 * 1000 + 5 * 60 * 1000
+  withHome({ 'cache-tax_main.json': JSON.stringify({ [`deadline:${SID}`]: LIMIT }) }, (home) =>
+    assert.equal(keepwarmUntil(home, SID, NOW), LIMIT))
+  withHome({ 'cache-tax_main.json': JSON.stringify({ [`deadline:${SID}`]: LIMIT + 1 }) }, (home) =>
+    assert.equal(keepwarmUntil(home, SID, NOW), null))
+  withHome({
+    'cache-tax_a.json': JSON.stringify({ [`deadline:${SID}`]: NOW + 1000 }),
+    'cache-tax_b.json': JSON.stringify({ [`deadline:${SID}`]: LIMIT + 9_999_999 }),
+  }, (home) => assert.equal(keepwarmUntil(home, SID, NOW), NOW + 1000))
+})

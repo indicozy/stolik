@@ -8,11 +8,15 @@ import { typeCommand, type TmuxRun } from './tmux.ts'
 
 const STORE_DIR = ['.claude', 'plugins', 'store']
 const STORE_FILE_PREFIX = 'cache-tax_'
+// The longest a deadline may lie ahead: 168 h, the mod's own maximum for `always`, plus 5 min of slack. A later value is
+// corrupt and is ignored, so it cannot keep a session open forever.
+const KEEPWARM_MAX_MS = 168 * 60 * 60 * 1000 + 5 * 60 * 1000
 
 // The deadline (epoch ms) the mod holds for a session, or null when there is none: no session id that fits the hooks'
 // shape, no store file, a bad JSON file, or a value that is not a positive finite number. Never throws. When several
-// store files hold a deadline for the session, the latest one counts.
-export function keepwarmUntil(home: string, sessionId: string | null): number | null {
+// store files hold a deadline for the session, the latest one counts. A deadline more than 168 h + 5 min past `now` is corrupt
+// and is skipped.
+export function keepwarmUntil(home: string, sessionId: string | null, now: number = Date.now()): number | null {
   if (sessionId === null || !SESSION_ID_RE.test(sessionId)) return null
   const key = `deadline:${sessionId}`
   const dir = join(home, ...STORE_DIR)
@@ -26,7 +30,7 @@ export function keepwarmUntil(home: string, sessionId: string | null): number | 
   for (const name of names) {
     if (!name.startsWith(STORE_FILE_PREFIX) || !name.endsWith('.json')) continue
     const value = deadlineIn(join(dir, name), key)
-    if (value !== null && (latest === null || value > latest)) latest = value
+    if (value !== null && value <= now + KEEPWARM_MAX_MS && (latest === null || value > latest)) latest = value
   }
   return latest
 }
