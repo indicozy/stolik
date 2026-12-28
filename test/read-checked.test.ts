@@ -4,7 +4,7 @@ import { ISOLATED_ROOT } from './helpers/isolate.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readSync, readlinkSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { readChecked, type ReadIo } from '../src/adapters/platform/read-checked.ts'
 import type { CheckedFacts } from '../src/ports.ts'
@@ -34,7 +34,7 @@ function counting(): { io: ReadIo; open: () => number; opened: () => number } {
       opened++
       return fd
     }) as typeof openSync,
-    fstatSync, realpathSync: (p) => realpathSync(p), statSync, readSync,
+    fstatSync, realpathSync: (p) => realpathSync(p), statSync, readSync, readlinkSync: (p) => readlinkSync(p),
     closeSync: (fd) => {
       closeSync(fd)
       open--
@@ -169,4 +169,68 @@ test('the descriptor is closed after a refusal by the rules and after a failed r
     throw new Error('rules failed')
   }, c.io)), 'refused: error')
   assert.deepEqual([c.opened(), c.open()], [3, 0])
+})
+
+// A parent folder that flips: a link to the other folder when the file is opened, the real folder again when the path
+// is walked a second and a third time. The walks after the open are answered as if the folder had never been a link.
+function flipping(): { file: string; other: string; io: ReadIo } {
+  const { dir, file } = place()
+  renameSync(join(dir, 'proj'), join(dir, 'proj.real'))
+  symlinkSync(join(dir, 'other'), join(dir, 'proj'))
+  const c = counting()
+  const io: ReadIo = {
+    ...c.io,
+    realpathSync: () => file,
+    statSync: ((_p: string, o: { bigint: true }) => statSync(join(dir, 'other', 'out.txt'), o)) as typeof statSync,
+  }
+  return { file, other: join(dir, 'other', 'out.txt'), io }
+}
+
+test('Linux: the real path is the one of the descriptor, so a parent folder that flips between the open and the later walks is refused', () => {
+  const { file, other, io } = flipping()
+  let seen: CheckedFacts | null = null
+  const linux = readChecked(file, 1000, (f) => {
+    seen = f
+    return f.real === file ? null : 'not the file'
+  }, io, 'linux')
+  assert.equal(text(linux), 'refused: refused')
+  assert.equal((seen as CheckedFacts | null)?.real, other, 'the kernel names the file that was really opened')
+  // The check of the other systems walks the path again and is fooled by the same flip: the race its comment names.
+  assert.equal(text(readChecked(file, 1000, (f) => (f.real === file && f.same ? null : 'not the file'), io, 'darwin')), 'the secret')
+})
+
+test('Linux: when the descriptor cannot be named the file is refused, with no second way', () => {
+  const { file } = place()
+  const c = counting()
+  const io: ReadIo = { ...c.io, readlinkSync: () => {
+    throw new Error('no /proc')
+  } }
+  assert.equal(text(readChecked(file, 1000, yes, io, 'linux')), 'refused: error')
+  assert.equal(c.open(), 0)
+})
+
+test('on this machine: a real file is read, a really swapped parent folder is refused, and so is a file deleted after the open', { skip: process.platform !== 'linux' }, () => {
+  const a = place()
+  const { refused, h } = realFiles()
+  assert.equal(Buffer.from(readCheckedFile(h.router, null, a.file).data).toString(), 'the answer')
+  renameSync(join(a.dir, 'proj'), join(a.dir, 'proj.gone'))
+  symlinkSync(join(a.dir, 'other'), join(a.dir, 'proj'))
+  assert.equal(refused(a.file), FILE_CHANGED)
+
+  const b = place()
+  const c = counting()
+  let seen: CheckedFacts | null = null
+  // The file is deleted right after the open: the descriptor still reads it, and its name says that it is gone.
+  const io: ReadIo = { ...c.io, fstatSync: ((...args: Parameters<typeof fstatSync>) => {
+    const st = fstatSync(...args)
+    unlinkSync(b.file)
+    return st
+  }) as typeof fstatSync }
+  h.platform.readChecked = (path, max, allow) => readChecked(path, max, (f) => {
+    seen = f
+    return allow(f)
+  }, io)
+  assert.equal(refused(b.file), FILE_CHANGED)
+  assert.equal((seen as CheckedFacts | null)?.real, `${b.file} (deleted)`)
+  assert.equal(c.open(), 0)
 })

@@ -477,8 +477,9 @@ export interface AddonsPort {
   isAddon?(name: string): boolean
 }
 
-// The facts of a file opened for sending: of the descriptor (`isFile`, `size`), the realpath of the path it was opened
-// by (null when the path leads nowhere now), and `same`: that realpath is the very file the descriptor holds.
+// The facts of a file opened for sending: of the descriptor (`isFile`, `size`), and `real`: the real path of the file the
+// descriptor holds (Linux: as the kernel names it). Elsewhere `real` is the realpath of the path it was opened by (null
+// when that leads nowhere now) and `same` says whether that realpath is the very file the descriptor holds.
 export type CheckedFacts = { isFile: boolean; size: number; real: string | null; same: boolean }
 // The bytes, or why there are none: the path does not exist, its last part is a link, it is no regular file, it grew
 // over the limit while it was read, the caller's rules refused it (`reason` is theirs), or the read failed.
