@@ -10,7 +10,7 @@ import {
   relativeAgo, resumeCallbackData, resumeLabel, RESUME_LIST_MAX, RESUME_TITLE_MAX,
   type ResumeItem, type TranscriptMeta,
 } from '../src/brain/resume.ts'
-import { liveSessions, readTranscript, scanTranscripts, sessionStartedAt } from '../src/adapters/transcripts.ts'
+import { liveSessions, readTranscript, scanTranscripts, sessionPane, sessionStartedAt } from '../src/adapters/transcripts.ts'
 import { processComm } from '../src/adapters/platform/process.ts'
 import { chatId } from '../src/brain/sessions.ts'
 import { newSession, validSessionId, type Session } from '../src/router/state.ts'
@@ -282,6 +282,36 @@ test('liveSessions: only alive claude processes; dead, non-claude and malformed 
     assert.equal(liveSessions(dir).size, 0)
     assert.equal(liveSessions(join(FIXTURE, 'absent')).size, 0)
   } finally {
+    rmSync(FIXTURE, { recursive: true, force: true })
+  }
+})
+
+test('sessionPane: the pane id of a live claude file on the stolik tmux session; null for another session, a bad pane or a dead one', async () => {
+  rmSync(FIXTURE, { recursive: true, force: true })
+  const home = join(FIXTURE, 'home')
+  const dir = join(home, '.claude', 'sessions')
+  mkdirSync(dir, { recursive: true })
+  const live = await spawnClaude(join(FIXTURE, 'bin-p'))
+  const other = await spawnClaude(join(FIXTURE, 'bin-q'))
+  const badPane = await spawnClaude(join(FIXTURE, 'bin-r'))
+  try {
+    const write = (name: string, data: unknown) => writeFileSync(join(dir, name), JSON.stringify(data))
+    write(`${live.pid}.json`, { pid: live.pid, sessionId: ID_A, tmux: 'tg-proga:@24.%24' })
+    write(`${other.pid}.json`, { pid: other.pid, sessionId: ID_B, tmux: 'tg-other:@1.%3' })
+    write(`${badPane.pid}.json`, { pid: badPane.pid, sessionId: ID_C, tmux: 'tg-proga:@1.24' })
+    // A dead pid with a pane id: not counted.
+    write('999999999.json', { pid: 999999999, sessionId: ID_C, tmux: 'tg-proga:@2.%5' })
+    assert.equal(sessionPane(home, ID_A, 'tg-proga'), '%24')
+    assert.equal(sessionPane(home, ID_B, 'tg-proga'), null, 'a file on another tmux session')
+    assert.equal(sessionPane(home, ID_C, 'tg-proga'), null, 'a pane id that is not %digits, and a dead pid')
+    assert.equal(sessionPane(home, ID_A, 'tg-prog'), null, 'the name must match the part before the colon exactly')
+    assert.equal(sessionPane(home, '77777777-7777-7777-7777-777777777777', 'tg-proga'), null, 'an unknown session')
+    assert.equal(sessionPane(home, '../escape', 'tg-proga'), null, 'an id that is not a session id')
+    assert.equal(sessionPane(join(FIXTURE, 'absent'), ID_A, 'tg-proga'), null, 'no sessions folder')
+  } finally {
+    live.kill()
+    other.kill()
+    badPane.kill()
     rmSync(FIXTURE, { recursive: true, force: true })
   }
 })

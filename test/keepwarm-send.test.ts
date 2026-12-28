@@ -3,11 +3,13 @@
 import './helpers/isolate.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { sendKeepwarm, type KeepwarmOutcome } from '../src/adapters/keepwarm.ts'
 import { transcriptPath } from '../src/adapters/transcripts.ts'
+import { processComm } from '../src/adapters/platform/process.ts'
 import type { Run, TmuxRun } from '../src/adapters/tmux.ts'
 
 const SID = 'sess-1'
@@ -19,7 +21,7 @@ const ANSWER = (text: string) =>
 
 // A temp home with the transcript in place, a fake tmux (pane idle unless `pane` says otherwise), and a fake clock. `onSleep`
 // runs on each poll sleep, with the call count, so a test can write to the transcript.
-function setup(opts: { pane?: string; after?: string; sendFail?: boolean; onSleep?: (n: number, file: string) => void; initial?: string } = {}) {
+function setup(opts: { pane?: string; after?: string; sendFail?: boolean; onSleep?: (n: number, file: string) => void; initial?: string; mode?: string } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'keepwarm-send-'))
   const file = transcriptPath(home, CWD, SID) as string
   mkdirSync(dirname(file), { recursive: true })
@@ -38,6 +40,7 @@ function setup(opts: { pane?: string; after?: string; sendFail?: boolean; onSlee
       if (captures > 1 && typed !== null) return { code: 0, stdout: `\x1b[39m❯\u00a0${typed}\n${RULE}\n`, stderr: '' }
       return { code: 0, stdout: opts.pane ?? IDLE, stderr: '' }
     }
+    if (args[0] === 'display-message') return { code: 0, stdout: `${opts.mode ?? '0'}\n`, stderr: '' }
     if (opts.sendFail) return { code: 1, stdout: '', stderr: 'boom' }
     if (args.includes('-l')) typed = args[args.length - 1]
     return { code: 0, stdout: '', stderr: '' }
@@ -53,6 +56,16 @@ function setup(opts: { pane?: string; after?: string; sendFail?: boolean; onSlee
   const send = (command = 'cache-tax status') =>
     sendKeepwarm(home, { tmux: 'tg-a', cwd: CWD, sessionId: SID }, command, { run, sleep, now })
   return { home, file, calls, send, polls: () => polls, cleanup: () => rmSync(home, { recursive: true, force: true }) }
+}
+
+// A sleeping process whose executable is named claude (a link to sleep), so its comm reads 'claude'. The caller stops it.
+async function spawnClaude(dir: string): Promise<ChildProcess> {
+  mkdirSync(dir, { recursive: true })
+  const link = join(dir, 'claude')
+  symlinkSync('/bin/sleep', link)
+  const child = spawn(link, ['60'], { stdio: 'ignore' })
+  for (let i = 0; i < 300 && processComm(child.pid as number) !== 'claude'; i++) await new Promise((r) => setTimeout(r, 10))
+  return child
 }
 
 test('the answer added after the command is returned without the tags and the cache-tax prefix', async () => {
@@ -165,4 +178,32 @@ test('a throwing tmux never escapes: failed', async () => {
     sleep: async () => {},
   })
   assert.deepEqual(r, { kind: 'failed', error: 'spawn exploded' })
+})
+
+test('the pane id of the session\'s live claude file aims every tmux call at that pane', async () => {
+  const bin = mkdtempSync(join(tmpdir(), 'keepwarm-bin-'))
+  const claude = await spawnClaude(bin)
+  const t = setup()
+  try {
+    const dir = join(t.home, '.claude', 'sessions')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, `${claude.pid}.json`), JSON.stringify({ pid: claude.pid, sessionId: SID, tmux: 'tg-a:@24.%24' }))
+    assert.equal((await t.send()).kind, 'no-answer')
+    assert.ok(t.calls.length > 0 && t.calls.every((c) => !c.startsWith('tmux') || c.includes(' -t %24')), t.calls.join('\n'))
+    assert.equal(t.calls.some((c) => c.includes('=tg-a:')), false)
+  } finally {
+    claude.kill()
+    rmSync(bin, { recursive: true, force: true })
+    t.cleanup()
+  }
+})
+
+test('a copy-mode pane is refused with nothing typed and no answer read', async () => {
+  const t = setup({ mode: '2' })
+  try {
+    assert.deepEqual(await t.send(), { kind: 'refused', reason: 'copy-mode' })
+    assert.equal(t.calls.some((c) => c.includes('send-keys')), false)
+  } finally {
+    t.cleanup()
+  }
 })

@@ -83,6 +83,13 @@ test('a bare /keepwarm in a folder topic asks for status', async () => {
   assert.deepEqual(h.calls.map((c) => c.command), ['/keepwarm status'])
 })
 
+test('/keepwarm 8H in a folder topic sends the length in lower case', async () => {
+  const h = await groupWithSession()
+  inTerminal(h)
+  await h.chat.inbound(textFrom('/keepwarm 8H', { chat: topicChat(100) }))
+  assert.deepEqual(h.calls.map((c) => c.command), ['/keepwarm 8h'])
+})
+
 test('/keepwarm 90m in a folder topic sends the length as typed', async () => {
   const h = await groupWithSession()
   inTerminal(h)
@@ -161,7 +168,12 @@ test('a keep-warm answer that did not come back is said in one plain sentence', 
 })
 
 test('a keep-warm command the terminal refuses is said in one plain sentence, for each refusal', async () => {
-  for (const [reason, text] of [['no-prompt', 'has no prompt'], ['unsent-text', 'did not take the text'], ['prompt-changed', 'prompt changed while I was typing']] as const) {
+  for (const [reason, text] of [
+    ['no-prompt', 'has no prompt'],
+    ['unsent-text', "The session's input box has unsent text, so I typed nothing. Send or clear it at the terminal, then try again."],
+    ['copy-mode', 'Someone is scrolling in that terminal, so I typed nothing. Leave scroll mode there and try again.'],
+    ['prompt-changed', 'The prompt changed while I was typing, so I did not press Enter. The command may still be in the input box: clear it at the terminal before trying again.'],
+  ] as const) {
     const h = await groupWithSession({ kind: 'refused', reason })
     inTerminal(h)
     await h.chat.inbound(textFrom('/keepwarm status', { chat: topicChat(100) }))

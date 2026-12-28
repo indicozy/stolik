@@ -20,5 +20,5 @@ export function parseKeepwarmCommand(arg: string): KeepwarmCommand {
   if (!m || word === '') return { kind: 'refuse', text: GENERIC_REFUSAL }
   const minutes = (m[1] ? Number(m[1]) * 60 : 0) + (m[2] ? Number(m[2]) : 0)
   if (minutes < MIN_MINUTES || minutes > MAX_MINUTES) return { kind: 'refuse', text: 'Keep-warm length must be from 1 minute to 24 hours, such as 90m, 8h or 2h30m.' }
-  return { kind: 'length', length: word, minutes }
+  return { kind: 'length', length: word.toLowerCase(), minutes }
 }

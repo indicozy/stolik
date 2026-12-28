@@ -271,9 +271,10 @@ function isClaudeProcess(pid: number): boolean {
 }
 
 // The session files of live claude processes: one entry per ~/.claude/sessions/<pid>.json whose process is alive and is claude.
-// startedAt is the process start in epoch ms, or null when the file has none.
-function liveSessionFiles(dir: string): Array<{ sid: string; pid: number; startedAt: number | null }> {
-  const out: Array<{ sid: string; pid: number; startedAt: number | null }> = []
+// startedAt is the process start in epoch ms, or null when the file has none. tmux is the file's `tmux` value ("name:@w.%p"),
+// or null when it has none.
+function liveSessionFiles(dir: string): Array<{ sid: string; pid: number; startedAt: number | null; tmux: string | null }> {
+  const out: Array<{ sid: string; pid: number; startedAt: number | null; tmux: string | null }> = []
   let names: string[]
   try {
     names = readdirSync(dir)
@@ -284,16 +285,17 @@ function liveSessionFiles(dir: string): Array<{ sid: string; pid: number; starte
     const m = /^(\d{1,9})\.json$/.exec(name)
     if (!m) continue
     const pid = Number(m[1])
-    let data: { sessionId?: unknown; startedAt?: unknown } | null
+    let data: { sessionId?: unknown; startedAt?: unknown; tmux?: unknown } | null
     try {
-      data = JSON.parse(readFileSync(join(dir, name), 'utf8')) as { sessionId?: unknown; startedAt?: unknown } | null
+      data = JSON.parse(readFileSync(join(dir, name), 'utf8')) as { sessionId?: unknown; startedAt?: unknown; tmux?: unknown } | null
     } catch {
       continue
     }
     const sid = validSessionId(data?.sessionId)
     if (sid === null || !isClaudeProcess(pid)) continue
     const startedAt = typeof data?.startedAt === 'number' && Number.isFinite(data.startedAt) ? data.startedAt : null
-    out.push({ sid, pid, startedAt })
+    const tmux = typeof data?.tmux === 'string' ? data.tmux : null
+    out.push({ sid, pid, startedAt, tmux })
   }
   return out
 }
@@ -314,6 +316,24 @@ export function sessionStartedAt(home: string, sessionId: string): number | null
       if (f.sid === sessionId && f.startedAt !== null && (latest === null || f.startedAt > latest)) latest = f.startedAt
     }
     return latest
+  } catch {
+    return null
+  }
+}
+
+// The pane id (%digits) of a session's live claude process in the tmux session `name`, or null. The file's `tmux` value is
+// "name:@window.%pane": only a value whose part before the first ':' is `name` counts, and its pane id is the part after the
+// last '.'. Never throws.
+export function sessionPane(home: string, sessionId: string, name: string): string | null {
+  try {
+    for (const f of liveSessionFiles(join(home, '.claude', 'sessions'))) {
+      if (f.sid !== sessionId || f.tmux === null) continue
+      const colon = f.tmux.indexOf(':')
+      if (colon < 0 || f.tmux.slice(0, colon) !== name) continue
+      const pane = f.tmux.slice(f.tmux.lastIndexOf('.') + 1)
+      if (/^%\d+$/.test(pane)) return pane
+    }
+    return null
   } catch {
     return null
   }

@@ -37,7 +37,7 @@ import { voiceRawTranscript } from '../voice.ts'
 import { LOCK_TEXT, type Prepared, type SpawnQueue } from '../shared.ts'
 import { effectiveModel, spawnFor, type SpawnOptions, type StartChoice } from '../spawn.ts'
 import { MODEL_RE, PROFILE_NAME_RE } from '../../config.ts'
-import { helpText, INBOUND_RATE_LIMIT, formatList, permissionRefusal, permissionVerdict, resolveMsgRef, resolveProject, chunkText, textLimit, routeInbound, isCommandText, isOwnerUser, liveSummary, turnBusy, type ReplyRef } from '../state.ts'
+import { helpText, INBOUND_RATE_LIMIT, formatList, permissionRefusal, permissionVerdict, resolveMsgRef, resolveProject, chunkText, textLimit, routeInbound, isCommandText, isOwnerUser, liveSummary, type ReplyRef } from '../state.ts'
 import { currentTrace, isTraceCommand } from '../../brain/observe.ts'
 import { log } from '../log.ts'
 import type { Router } from '../core.ts'
@@ -526,7 +526,7 @@ async function keepwarmRequested(router: Router, s: Session, arg: string, m: Inb
   const tmux = router.tmuxBySession.get(s.key)
   if (s.agent !== 'claude') return say(router, `${s.name} is not a Claude session, so keep-warm does not apply.`, m.messageId, to)
   if (tmux === undefined) return say(router, `${s.name} is not in a terminal stolik can reach, so keep-warm cannot be set.`, m.messageId, to)
-  if (turnBusy(s, router.clock.now())) return say(router, `${s.name} is mid-turn; try again when it is idle.`, m.messageId, to)
+  if (s.inTurn) return say(router, `${s.name} is mid-turn; try again when it is idle.`, m.messageId, to)
   const typed = cmd.kind === 'status' ? 'status' : cmd.length
   router.audit.event({ event: 'keepwarm_command', session: s.name, command: typed })
   const outcome = await router.sendKeepwarm(tmux, s.cwd, s.backendSessionId, `/keepwarm ${typed}`).catch((error: unknown): KeepwarmOutcome => ({ kind: 'failed', error: String(error) }))
@@ -540,7 +540,9 @@ function keepwarmText(name: string, o: KeepwarmOutcome): string {
     case 'no-answer': return `${name} did not answer.`
     case 'refused':
       if (o.reason === 'no-prompt') return `${name} has no prompt yet, so the command was not sent; try again in a moment.`
-      if (o.reason === 'prompt-changed') return "The session's prompt changed while I was typing, so I did not send it. The text may still be in its input box."
+      if (o.reason === 'unsent-text') return "The session's input box has unsent text, so I typed nothing. Send or clear it at the terminal, then try again."
+      if (o.reason === 'copy-mode') return 'Someone is scrolling in that terminal, so I typed nothing. Leave scroll mode there and try again.'
+      if (o.reason === 'prompt-changed') return "The prompt changed while I was typing, so I did not press Enter. The command may still be in the input box: clear it at the terminal before trying again."
       return `${name}'s terminal did not take the text, so the command was not sent.`
     case 'failed': return `Couldn't reach ${name}'s terminal.`
   }

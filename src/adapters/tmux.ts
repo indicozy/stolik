@@ -292,9 +292,10 @@ export async function watchDevChannelsDialog(
 
 export type TypeOutcome =
   | { kind: 'sent' }
-  | { kind: 'refused'; reason: 'unsent-text' | 'no-prompt' | 'prompt-changed' }
+  | { kind: 'refused'; reason: 'unsent-text' | 'no-prompt' | 'prompt-changed' | 'copy-mode' }
   | { kind: 'failed'; error: string }
-export type TypeOptions = { run?: TmuxRun; sleep?: (ms: number) => Promise<void> }
+// `pane` is the session's pane id (%n) when known: every tmux call then aims at that pane, else at the named session.
+export type TypeOptions = { run?: TmuxRun; sleep?: (ms: number) => Promise<void>; pane?: string | null }
 
 // The pause between the typed text and the second look at the pane, so the prompt has taken the text in first.
 const TYPE_ENTER_MS = 500
@@ -328,14 +329,24 @@ function ruleUnder(lines: string[], at: number): boolean {
   return at >= 0 && at + 1 < lines.length && RULE_RE.test(ruleLine(lines[at + 1]))
 }
 
-// Types `text` into the session's prompt and presses Enter. The prompt is the last line with ❯, and it must be followed by
-// a rule of ─. When the prompt holds text already, nothing is typed. After the text is typed and the pause, the pane is
-// captured again: Enter is pressed only when the prompt still holds exactly the typed text, with the rule under it. Otherwise
-// (a dialog opened, the text changed, or the capture failed) no key is sent, so Enter cannot approve a dialog. Never throws.
+// The pane's `#{pane_in_mode}`: '0' when the pane shows its own screen, else it is in a mode such as copy-mode (scrolling).
+async function paneMode(run: TmuxRun, target: string): Promise<Run> {
+  return run('tmux', ['display-message', '-p', '-t', target, '#{pane_in_mode}'])
+}
+
+// Types `text` into the session's prompt and presses Enter. The pane must not be in a mode such as copy-mode, or nothing is
+// typed (copy-mode). The prompt is the last line with ❯, and it must be followed by a rule of ─. When the prompt holds text
+// already, nothing is typed. After the text is typed and the pause, the pane is captured again: Enter is pressed only when the
+// prompt still holds exactly the typed text, with the rule under it, and the pane is still out of any mode. Otherwise (a dialog
+// opened, the text changed, the pane entered a mode, or the capture failed) no key is sent, so Enter cannot approve a dialog.
+// Never throws.
 export async function typeCommand(name: string, text: string, opts: TypeOptions = {}): Promise<TypeOutcome> {
   const run = opts.run ?? runTmux
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
-  const target = exactTarget(name)
+  const target = opts.pane ?? exactTarget(name)
+  const mode = await paneMode(run, target)
+  if (mode.code !== 0) return { kind: 'failed', error: mode.stderr.trim() || `display-message exit ${mode.code}` }
+  if (mode.stdout.trim() !== '0') return { kind: 'refused', reason: 'copy-mode' }
   const cap = await run('tmux', ['capture-pane', '-e', '-p', '-t', target])
   if (cap.code !== 0) return { kind: 'failed', error: cap.stderr.trim() || `capture-pane exit ${cap.code}` }
   const lines = cap.stdout.split('\n')
@@ -352,6 +363,8 @@ export async function typeCommand(name: string, text: string, opts: TypeOptions 
   if (!ruleUnder(lines2, at2) || bareLine(lines2[at2]) !== PROMPT + stripSpaces(text)) {
     return { kind: 'refused', reason: 'prompt-changed' }
   }
+  const mode2 = await paneMode(run, target)
+  if (mode2.code !== 0 || mode2.stdout.trim() !== '0') return { kind: 'refused', reason: 'prompt-changed' }
   const enter = await run('tmux', ['send-keys', '-t', target, 'Enter'])
   if (enter.code !== 0) return { kind: 'failed', error: enter.stderr.trim() || `send-keys exit ${enter.code}` }
   return { kind: 'sent' }

@@ -13,13 +13,20 @@ const DIALOG = ['WARNING: Loading development channels', '', '❯ 1. I am using 
 
 // A fake tmux. The first capture-pane returns `pane`; the second one (after the text is typed) returns `after`: a string, or
 // 'fail' to exit 1. By default it shows the prompt with the typed text and the rule under it, as a real pane would. `sendFail`
-// makes send-keys exit 1. Every call and every sleep is recorded in `log`, in order.
-function fakeTmux(pane: string, opts: { captureFail?: boolean; sendFail?: boolean; after?: string | 'fail' } = {}) {
+// makes send-keys exit 1. `mode` is the pane_in_mode the first display-message reads (default '0', not in a mode); `modeAfter`
+// is the one read before Enter; `modeFail` makes display-message exit 1. Every call and every sleep is recorded in `log`, in order.
+function fakeTmux(pane: string, opts: { captureFail?: boolean; sendFail?: boolean; after?: string | 'fail'; mode?: string; modeAfter?: string; modeFail?: boolean } = {}) {
   const log: string[] = []
   let typed = ''
   let captures = 0
+  let modes = 0
   const run: TmuxRun = async (cmd, args): Promise<Run> => {
     log.push([cmd, ...args].join(' '))
+    if (args[0] === 'display-message') {
+      modes++
+      if (opts.modeFail) return { code: 1, stdout: '', stderr: "can't find pane" }
+      return { code: 0, stdout: `${(modes === 1 ? opts.mode : opts.modeAfter ?? opts.mode) ?? '0'}\n`, stderr: '' }
+    }
     if (args[0] === 'capture-pane') {
       captures++
       if (opts.captureFail) return { code: 1, stdout: '', stderr: "can't find session: x" }
@@ -46,12 +53,42 @@ test('an idle prompt (dim hint, SGR, NBSP) is typed into, paused, then Enter is 
   assert.deepEqual(r, { kind: 'sent' })
   const t = exactTarget('tg-a')
   assert.deepEqual(f.log, [
+    `tmux display-message -p -t ${t} #{pane_in_mode}`,
     `tmux capture-pane -e -p -t ${t}`,
     `tmux send-keys -t ${t} -l cache-tax status`,
     'sleep 500',
     `tmux capture-pane -e -p -t ${t}`,
+    `tmux display-message -p -t ${t} #{pane_in_mode}`,
     `tmux send-keys -t ${t} Enter`,
   ])
+})
+
+test('a pane id aims every tmux call at that pane, not the named session', async () => {
+  const f = fakeTmux(`${IDLE}\n${RULE}`)
+  assert.deepEqual(await typeCommand('tg-a', 'x', { run: f.run, sleep: f.sleep, pane: '%24' }), { kind: 'sent' })
+  assert.equal(f.log.length, 7)
+  assert.ok(f.log.every((l) => l.startsWith('tmux') ? l.includes(' -t %24') : true), f.log.join('\n'))
+  assert.equal(f.log.some((l) => l.includes(exactTarget('tg-a'))), false)
+})
+
+test('a pane that is in copy-mode is refused before the first capture: nothing typed', async () => {
+  const f = fakeTmux(`${IDLE}\n${RULE}`, { mode: '1' })
+  assert.deepEqual(await typeCommand('tg-a', 'x', { run: f.run, sleep: f.sleep }), { kind: 'refused', reason: 'copy-mode' })
+  assert.deepEqual(f.log, [`tmux display-message -p -t ${exactTarget('tg-a')} #{pane_in_mode}`])
+})
+
+test('a pane that enters copy-mode after the text is typed gets no Enter: prompt-changed', async () => {
+  const f = fakeTmux(`${IDLE}\n${RULE}`, { modeAfter: '1' })
+  assert.deepEqual(await typeCommand('tg-a', 'x', { run: f.run, sleep: f.sleep }), { kind: 'refused', reason: 'prompt-changed' })
+  assert.equal(enters(f.log), 0)
+  assert.equal(f.log.filter((l) => l.includes('send-keys')).length, 1)
+})
+
+test('a failed copy-mode check is failed, nothing typed', async () => {
+  const f = fakeTmux(`${IDLE}\n${RULE}`, { modeFail: true })
+  const r = await typeCommand('tg-a', 'x', { run: f.run, sleep: f.sleep })
+  assert.equal(r.kind, 'failed')
+  assert.equal(f.log.some((l) => l.includes('send-keys') || l.includes('capture-pane')), false)
 })
 
 test('a prompt with only ❯ and NBSP is idle too', async () => {
@@ -78,7 +115,7 @@ test('text left on the prompt line is refused as unsent-text, nothing is typed',
 test('no ❯ line is refused as no-prompt', async () => {
   const f = fakeTmux(`just output\nmore output\n${RULE}`)
   assert.deepEqual(await typeCommand('tg-a', 'x', { run: f.run, sleep: f.sleep }), { kind: 'refused', reason: 'no-prompt' })
-  assert.equal(f.log.length, 1)
+  assert.equal(f.log.length, 2, 'the copy-mode check and the capture, nothing else')
 })
 
 test('a ❯ line whose next line is not a rule is refused as no-prompt', async () => {

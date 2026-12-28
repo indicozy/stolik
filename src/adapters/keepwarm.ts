@@ -3,7 +3,7 @@
 // deadline in the future means the mod still keeps the session warm. This module only reads; it never writes the store.
 import { closeSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { SESSION_ID_RE, transcriptPath } from './transcripts.ts'
+import { SESSION_ID_RE, sessionPane, transcriptPath } from './transcripts.ts'
 import { typeCommand, type TmuxRun } from './tmux.ts'
 
 const STORE_DIR = ['.claude', 'plugins', 'store']
@@ -51,7 +51,7 @@ function deadlineIn(path: string, key: string): number | null {
 export type KeepwarmOutcome =
   | { kind: 'answered'; text: string }
   | { kind: 'no-answer' }
-  | { kind: 'refused'; reason: 'unsent-text' | 'no-prompt' | 'prompt-changed' }
+  | { kind: 'refused'; reason: 'unsent-text' | 'no-prompt' | 'prompt-changed' | 'copy-mode' }
   | { kind: 'failed'; error: string }
 
 export type KeepwarmTarget = { tmux: string; cwd: string; sessionId: string | null }
@@ -75,7 +75,9 @@ export async function sendKeepwarm(
     const path = transcriptPath(home, target.cwd, target.sessionId)
     if (path === null) return { kind: 'failed', error: 'no transcript for the session' }
     const start = transcriptSize(path)
-    const typed = await typeCommand(target.tmux, command, { run: opts.run, sleep: opts.sleep })
+    // The session's own pane when its live claude file names one on this tmux session; else the named session's active pane.
+    const pane = target.sessionId === null ? null : sessionPane(home, target.sessionId, target.tmux)
+    const typed = await typeCommand(target.tmux, command, { run: opts.run, sleep: opts.sleep, pane })
     if (typed.kind !== 'sent') return typed
     const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
     const now = opts.now ?? Date.now
