@@ -659,7 +659,7 @@ class Messages implements MessagesStore {
         ORDER BY id`, now - olderThanMs)
   }
 
-  enqueue(msg: NewOutbox, now: number): { id: number; joined: boolean } {
+  enqueue(msg: NewOutbox, now: number, opts: { carryFrom?: number } = {}): { id: number; joined: boolean } {
     if (msg.parts.length === 0) throw new Error('an outbox row needs a part')
     const session = this.sessionJson(msg.session)
     return this.write(now, () => {
@@ -680,6 +680,7 @@ class Messages implements MessagesStore {
       msg.parts.forEach((p, seq) => {
         part.run(id, seq, p.kind, p.body === undefined ? null : this.redact(p.body), p.path ?? null, p.optional ? 1 : 0, this.freshMark(now))
       })
+      if (opts.carryFrom !== undefined) this.carry(opts.carryFrom, id, msg.idemKey, now)
       return { id, joined: false }
     })
   }
@@ -841,6 +842,23 @@ class Messages implements MessagesStore {
   }
 
   // The outbox helpers, inside a transaction the caller holds.
+  // Takes the progress of the failed row `from` over into the new row `to` (see enqueue). In the same transaction as the
+  // insert: a kill cannot leave the new row without it, and so cannot send a part that is through a second time.
+  private carry(from: number, to: number, idemKey: string, now: number): void {
+    const old = this.db.prepare("SELECT id FROM outbox WHERE id = ? AND idem_key = ? AND state = 'failed'").get(from, idemKey)
+    if (!old) return
+    const sent = this.db.prepare("UPDATE outbox_parts SET state = 'sent', message_id = ?, sent_at = ?, mark = ?, may_repeat = ? WHERE outbox_id = ? AND seq = ?")
+    const maybe = this.db.prepare('UPDATE outbox_parts SET state = ?, may_repeat = 1, mark = ? WHERE outbox_id = ? AND seq = ?')
+    for (const q of this.db.prepare('SELECT * FROM outbox_parts WHERE outbox_id = ? ORDER BY seq').all(from)) {
+      const p = this.db.prepare('SELECT kind, body, path FROM outbox_parts WHERE outbox_id = ? AND seq = ?').get(to, Number(q.seq))
+      if (!p || p.kind !== q.kind || p.body !== q.body || p.path !== q.path) continue
+      const mark = q.mark === undefined ? null : q.mark
+      if (q.state === 'sent' && q.message_id !== null) sent.run(q.message_id, q.sent_at ?? now, mark, q.may_repeat, to, Number(q.seq))
+      else if (q.state === 'unknown' || Number(q.may_repeat) === 1) maybe.run(q.state === 'unknown' ? 'unknown' : 'pending', mark, to, Number(q.seq))
+    }
+    this.settleIfDone(to, now)
+  }
+
   // A mark no part of the last seven days has (the parts of the row being written count: they are in the table already).
   private freshMark(now: number): string {
     const taken = this.db.prepare(`SELECT 1 FROM outbox_parts p JOIN outbox o ON o.id = p.outbox_id

@@ -89,14 +89,14 @@ export function isCertainlyNotSent(e: unknown): boolean {
   return reason instanceof Error && /^not sent: |outbound queue is shutting down/.test(reason.message)
 }
 
-// The Node error codes along the chain of causes of an error.
+// The Node error codes along the chain of causes of an error. grammY keeps the failed fetch in `error`, not in `cause`.
 function causeCodes(e: unknown): string[] {
   const out: string[] = []
   let at: unknown = e
-  for (let i = 0; i < 6 && at !== null && typeof at === 'object'; i++) {
-    const code = (at as { code?: unknown }).code
-    if (typeof code === 'string') out.push(code)
-    at = (at as { cause?: unknown }).cause
+  for (let i = 0; i < 8 && at !== null && typeof at === 'object'; i++) {
+    const o = at as { code?: unknown; cause?: unknown; error?: unknown }
+    if (typeof o.code === 'string') out.push(o.code)
+    at = o.cause ?? o.error
   }
   return out
 }
@@ -149,19 +149,12 @@ function joinable(store: MessagesStore, msg: NewOutbox, now: number): OutboxRow 
   return rows.filter((r) => r.settledAt === null || (r.state === 'sent' && r.settledAt > now - DUPLICATE_WINDOW_MS)).at(-1) ?? null
 }
 
-// A message that failed part-way and is sent again makes a new row. The parts that were through in the failed row are
-// taken over as sent, with their message ids, so only the rest goes out.
-function carryOver(store: MessagesStore, id: number, msg: NewOutbox, now: number): void {
-  if (msg.session?.key == null || msg.turn === null) return
-  const before = store.outboxOfTurn(msg.session.key, msg.turn).filter((r) => r.id < id && r.idemKey === msg.idemKey && r.state === 'failed').at(-1)
-  const row = before ? store.outboxGet(id) : null
-  if (!before || !row) return
-  for (const p of row.parts) {
-    const old = before.parts[p.seq]
-    if (!old || old.state !== 'sent' || old.messageId === null || old.body !== p.body || old.path !== p.path) continue
-    store.partStart(id, p.seq, now)
-    store.partDone(id, p.seq, old.messageId, now)
-  }
+// A message that failed part-way and is sent again makes a new row. This is the failed row whose progress the new row
+// takes over when it is written (MessagesStore.enqueue carryFrom): the parts that were through are not sent again, and
+// the part that may have arrived goes out with the repeat note and the id it had.
+function failedBefore(store: MessagesStore, msg: NewOutbox): number | undefined {
+  if (msg.session?.key == null || msg.turn === null) return undefined
+  return store.outboxOfTurn(msg.session.key, msg.turn).filter((r) => r.idemKey === msg.idemKey && r.state === 'failed').at(-1)?.id
 }
 
 // ---------- what a sent part leaves behind ----------
@@ -252,13 +245,22 @@ export async function pump(router: Router): Promise<void> {
   }
   for (const key of new Set(rows.map((r) => conversationOf(router, r)))) {
     if (st.lanes.has(key)) continue
-    const lane = runLane(router, st, key).finally(() => st.lanes.delete(key))
-    st.lanes.set(key, lane)
+    st.lanes.set(key, runLane(router, st, key))
   }
   await Promise.all([...st.lanes.values()])
 }
 
+// The lane takes itself out of the list in the same step in which it finds nothing left: a row written right after is
+// then seen by a pump that starts a new lane, not skipped for a lane that is already over.
 async function runLane(router: Router, st: State, key: string): Promise<void> {
+  try {
+    await laneRows(router, st, key)
+  } finally {
+    st.lanes.delete(key)
+  }
+}
+
+async function laneRows(router: Router, st: State, key: string): Promise<void> {
   for (;;) {
     let row: OutboxRow | undefined
     try {
@@ -431,14 +433,11 @@ export async function sendDurable(router: Router, msg: NewOutbox, waitMs: number
     id = existing.id
     joined = true
   } else {
-    const made = store.enqueue(msg, now)
+    const made = store.enqueue(msg, now, { carryFrom: failedBefore(store, msg) })
     id = made.id
     joined = made.joined
     crashPoint('outbox:after-enqueue')
-    if (!joined) {
-      carryOver(store, id, msg, now)
-      if (live) st.live.set(id, live)
-    }
+    if (!joined && live) st.live.set(id, live)
   }
   if (store.outboxGet(id)?.settledAt === null) {
     const settled = new Promise<void>((resolve) => {
@@ -553,14 +552,13 @@ export function openShadow(router: Router, s: Session, text: string, kind: Kind,
     try {
       const store = storeOf(router)
       const msg = answerRow(router, s, text, kind, paths, source, format, level, answerParts(router, s, text, paths, format).parts)
-      const made = store.enqueue(msg, now())
+      const made = store.enqueue(msg, now(), { carryFrom: failedBefore(store, msg) })
       if (made.joined) {
         // The store holds this message as sent, the ledger does not: the ledger decides, and this send has no row.
         dead = true
         router.logger.log(`outbox shadow: row ${made.id} already holds this message; the send goes out without an id`)
         return null
       }
-      carryOver(store, made.id, msg, now())
       row = store.outboxGet(made.id)
     } catch (e) {
       dead = true

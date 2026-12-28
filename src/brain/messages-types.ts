@@ -220,7 +220,10 @@ export interface MessagesStore {
   due(now: number, olderThanMs: number): InboxRow[]
   // The outbox. enqueue writes the row and its parts in one transaction; `joined` means an open or recently sent row of
   // the same session, idem key and turn was found, and nothing new was written.
-  enqueue(msg: NewOutbox, now: number): { id: number; joined: boolean }
+  // `carryFrom`: a failed row of the same message (same idem key) whose progress the new row takes over in the same
+  // write: a part that was sent there is sent here, with its message id; a part that may have arrived keeps that mark
+  // and its visible id. Parts are matched by place and content.
+  enqueue(msg: NewOutbox, now: number, opts?: { carryFrom?: number }): { id: number; joined: boolean }
   // From 'pending' or 'unknown'. A part with mayRepeat goes out with the repeat label.
   partStart(outboxId: number, seq: number, now: number): void
   partDone(outboxId: number, seq: number, messageId: MessageId, now: number): void

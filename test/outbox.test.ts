@@ -4,6 +4,8 @@ import './helpers/isolate.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { openMessages } from '../src/adapters/messages-sqlite.ts'
+import { HttpError } from 'grammy'
+import { toChatError } from '../src/adapters/chat/telegram.ts'
 import { tgMsg } from '../src/adapters/chat/tg-ids.ts'
 import { ChatError, type Inbound } from '../src/brain/chat-types.ts'
 import type { ChatLine } from '../src/brain/chatlog.ts'
@@ -355,5 +357,82 @@ test('isCertainlyNotSent: a refused connection, a failed lookup, a 429 and a 5xx
   assert.equal(isCertainlyNotSent(new ChatError('other', 'timed out', { transient: true, cause: Object.assign(new Error('t'), { name: 'TimeoutError' }) })), false)
   assert.equal(isCertainlyNotSent(new Error('something else')), false)
   assert.equal(isCertainlyNotSent(new ChunkSendError(net('ECONNREFUSED'), [])), true, 'the error that stopped a chunk group is read')
+  // grammY's HttpError keeps the failed fetch in `error`, and the fetch keeps Node's error in `cause`.
+  const fetchFailed = (code: string): unknown => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error(code), { code }) })
+  for (const [code, certain] of [['ECONNREFUSED', true], ['ECONNRESET', false]] as const) {
+    const http = new HttpError('Network request for sendMessage failed!', fetchFailed(code))
+    assert.equal(isCertainlyNotSent(toChatError(http)), certain, `grammY ${code}`)
+  }
   assert.equal(isCertainlyNotSent(new ChunkSendError(net('ECONNRESET'), [])), false)
+})
+
+test('durable: a chunk whose send was cut off with no result is sent again, in the retry, with the repeat note and the id it had', async () => {
+  const x = await started('durable')
+  const sendText = x.h.chat.sendText.bind(x.h.chat)
+  let n = 0
+  x.h.chat.sendText = async (text, opts) => {
+    if (++n === 2) throw new ChatError('other', 'timed out', { transient: true })
+    return sendText(text, opts)
+  }
+  reply(x, 'r1', LONG)
+  await flush()
+  const [first] = rowsOf(x.store)
+  assert.deepEqual([first.state, first.parts.map((p) => p.state)], ['failed', ['sent', 'unknown', 'pending']])
+  reply(x, 'r2', LONG)
+  await flush()
+  const second = rowsOf(x.store)[1]
+  assert.equal(second.state, 'sent')
+  assert.deepEqual(second.parts.map((p) => p.mark).slice(0, 2), first.parts.map((p) => p.mark).slice(0, 2), 'the ids of the parts that were tried stay')
+  const texts = x.h.chat.sent.map((s) => s.text)
+  assert.equal(texts.length, 3, 'chunk 1 once, and chunks 2 and 3')
+  assert.ok(texts[1].startsWith(`[proj-${first.parts[1].mark}] ${REPEAT_NOTE} `), texts[1].slice(0, 40))
+  assert.ok(!texts[2].includes(REPEAT_NOTE))
+})
+
+test('the store takes the progress of a failed row over in the write of the new row, so a kill right after it repeats nothing', () => {
+  const store = openMessages(':memory:', { next })
+  const session = { agent: 'claude' as const, name: 'proj', cwd: PROJ, backendSessionId: null, spawnToken: null, key: 'k' }
+  const msg = {
+    idemKey: 'i', bodyKey: 'b', source: 'reply' as const, klass: 'answer' as const, session, turn: 1, inboxId: null, target: {}, replyTo: null,
+    format: null, level: 'default' as const, parts: [{ kind: 'text' as const, body: 'one' }, { kind: 'text' as const, body: 'two' }, { kind: 'text' as const, body: 'three' }],
+  }
+  const a = store.enqueue(msg, 1000).id
+  store.partStart(a, 0, 1000)
+  store.partDone(a, 0, 'tg:7' as never, 1001)
+  store.partStart(a, 1, 1002)
+  store.partFail(a, 1, 'timed out', true, 1003)
+  store.outboxSettle(a, 'failed', 1004)
+  // Nothing is called after the enqueue: this is what a router killed right behind it leaves.
+  const b = store.enqueue(msg, 2000, { carryFrom: a }).id
+  const [old, row] = [store.outboxGet(a) as OutboxRow, store.outboxGet(b) as OutboxRow]
+  assert.deepEqual(row.parts.map((p) => [p.state, p.messageId, p.mayRepeat]), [['sent', 'tg:7', false], ['unknown', null, true], ['pending', null, false]])
+  assert.deepEqual(row.parts.slice(0, 2).map((p) => p.mark), old.parts.slice(0, 2).map((p) => p.mark))
+  assert.equal(row.state, 'pending')
+  // A row of another message, or one that did not fail, gives nothing.
+  const c = store.enqueue({ ...msg, idemKey: 'other' }, 3000, { carryFrom: a }).id
+  assert.ok(store.outboxGet(c)?.parts.every((p) => p.state === 'pending'))
+})
+
+test('durable: when the chat says it is connected, the rows of before the restart go out (the hook in core.ts)', async () => {
+  const store = openMessages(':memory:', { next })
+  const a = await started('durable', store)
+  const key = String(a.h.router.registry.list()[0].key)
+  store.enqueue({
+    idemKey: 'k', bodyKey: 'b', source: 'reply', klass: 'answer', turn: 0, inboxId: null, target: {}, replyTo: null, format: null, level: 'default',
+    session: { agent: 'claude', name: 'proj', cwd: PROJ, backendSessionId: null, spawnToken: null, key },
+    parts: [{ kind: 'text', body: '[proj] from before' }],
+  }, a.h.clock.now())
+  const b = setup('durable', store)
+  let connected: () => void = () => {}
+  b.h.chat.onStarted = (fn) => {
+    connected = fn
+  }
+  await b.h.router.start()
+  await flush()
+  assert.equal(b.h.chat.sent.filter((m) => m.text.includes('from before')).length, 0, 'not before the chat is there')
+  connected()
+  await flush()
+  await flush()
+  assert.equal(b.h.chat.sent.filter((m) => m.text.includes('from before')).length, 1)
+  assert.equal(store.outboxGet(1)?.state, 'sent')
 })
