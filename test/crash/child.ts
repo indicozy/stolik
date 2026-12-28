@@ -9,6 +9,7 @@ import { SqliteStore } from '../../src/adapters/store-sqlite.ts'
 import { tgMsg } from '../../src/adapters/chat/tg-ids.ts'
 import { KeyedSerial } from '../../src/adapters/chat/telegram.ts'
 import { makeIntake, openIntake, type Intake } from '../../src/router/intake.ts'
+import { resumeAtStart } from '../../src/router/outbox.ts'
 import { FakeConn, flush, harness, textFrom, writeDownload } from '../helpers/fakes.ts'
 import { JOURNAL_FILE, type ChildMsg, type FakeUpdate, type JournalRec, type ParentMsg } from './world.ts'
 
@@ -75,8 +76,10 @@ async function pass(h: { clock: { advance(ms: number): void } }, ms: number): Pr
 }
 
 // A session of the scenario's folder registers with the spawn token it was started with (none for the folder's own).
-function register(h: { agent: { receive(conn: FakeConn, msg: object): void } }, spawnToken: string | null, pid: number): void {
-  h.agent.receive(new FakeConn(), { t: 'register', claudePid: pid, cwd: PROJ, ...(spawnToken === null ? {} : { spawnToken }) })
+function register(h: { agent: { receive(conn: FakeConn, msg: object): void } }, spawnToken: string | null, pid: number): FakeConn {
+  const conn = new FakeConn()
+  h.agent.receive(conn, { t: 'register', claudePid: pid, cwd: PROJ, ...(spawnToken === null ? {} : { spawnToken }) })
+  return conn
 }
 
 // One start of the child: the router runs on the store in the state folder, the updates are fed in order, each one
@@ -120,7 +123,7 @@ async function run(m: ParentMsg): Promise<void> {
     },
     close: (): void => {},
   }
-  const h = harness({ intake, store, ml })
+  const h = harness({ intake, store, ml, ...(m.outbox ? { outbox: m.outbox } : {}) })
   now = () => h.clock.now()
   // The real chat hands every inbound message, new or requeued, to one queue per chat and topic (telegram.ts receive).
   // The fake chat would call the handler at once, so a new message could overtake a recovered one; the same queue here.
@@ -169,7 +172,9 @@ async function run(m: ParentMsg): Promise<void> {
   h.agent.trusted.add(PROJ)
   await h.router.start()
   await flush()
-  if (m.startup) register(h, null, 4242)
+  // The fake chat does not say that it is connected; the real one does, and the outbox goes on then (core.ts onStarted).
+  if (m.outbox) await resumeAtStart(h.router)
+  const folder = m.startup ? register(h, null, 4242) : null
   await flush()
   await pass(h, REGISTER_MS)
   if (m.registerToken !== null) register(h, m.registerToken, 4343)
@@ -188,6 +193,8 @@ async function run(m: ParentMsg): Promise<void> {
       else await h.chat.inbound(inbound)
     }
     await Promise.all(handled)
+    // The session's answer: a reply through its channel, as the reply tool sends it.
+    if (m.answer !== undefined && folder) h.agent.receive(folder, { t: 'reply', reqId: 'answer', text: m.answer, kind: 'response' })
   })()
   chain.catch(e => {
     process.stderr.write(`update feed failed: ${String(e)}\n`)

@@ -34,11 +34,19 @@ export type Scenario = {
   thirdStart?: boolean
   mayNotReach?: boolean
   burst?: boolean
+  // The outbox scenarios: the router's outbox mode, the text the folder's session answers with in the first start, and
+  // whether it gives the same answer again in the second start (the model's retry of a reply it got no result for).
+  outbox?: 'durable'
+  answer?: string
+  answerAgain?: boolean
 }
 
 // What one start of a child does: whether the folder's session registers at the start, whether the chat refuses sends,
 // whether a started session registers in this start, and the ms the child was down before it (from the last journal time).
-export type StartPlan = { startup: boolean; refuseSends: boolean; register: 'now' | 'later' | 'never'; gapMs: number; burst: boolean }
+export type StartPlan = { startup: boolean; refuseSends: boolean; register: 'now' | 'later' | 'never'; gapMs: number; burst: boolean; outbox?: 'durable'; answer?: string }
+
+// One part of an outbox row, as the file has it after the last child ended.
+export type PartOut = { outbox: number; seq: number; state: string; rowState: string; body: string; mark: string | null; mayRepeat: boolean }
 
 export type RowOut = { id: number; message_id: string; state: string; reason: string | null; step: string | null }
 
@@ -56,6 +64,7 @@ export type Report = {
   partFiles: string[] // the .part files left in the inbox folder: a download that was cut off
   crashed: boolean // the first start was killed
   rows: RowOut[] // read after the last child ended
+  parts: PartOut[] // the outbox parts, read after the last child ended
   ms: number
 }
 
@@ -134,6 +143,8 @@ export function launchChild(stateDir: string, updates: FakeUpdate[], crashAt?: s
           // A session started by an earlier start registers now, with its token, when this start is the one it waits for.
           registerToken: plan.register === 'later' && folded.started.length > 0 ? folded.started[folded.started.length - 1] : null,
           burst: plan.burst,
+          ...(plan.outbox ? { outbox: plan.outbox } : {}),
+          ...(plan.answer !== undefined ? { answer: plan.answer } : {}),
         }
         child.send(msg)
       } else if (m.t === 'settled') {
@@ -156,6 +167,22 @@ function readRows(stateDir: string): RowOut[] {
         state: String(r.state),
         reason: r.reason === null ? null : String(r.reason),
         step: r.step === null ? null : String(r.step),
+      }))
+  } finally {
+    db.close()
+  }
+}
+
+function readParts(stateDir: string): PartOut[] {
+  const file = join(stateDir, 'state', MESSAGES_FILE)
+  if (!existsSync(file)) return []
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    return db.prepare(`SELECT p.outbox_id, p.seq, p.state, o.state AS row_state, p.body, p.mark, p.may_repeat
+        FROM outbox_parts p JOIN outbox o ON o.id = p.outbox_id ORDER BY p.outbox_id, p.seq`).all()
+      .map(r => ({
+        outbox: Number(r.outbox_id), seq: Number(r.seq), state: String(r.state), rowState: String(r.row_state),
+        body: String(r.body ?? ''), mark: r.mark === null ? null : String(r.mark), mayRepeat: Number(r.may_repeat) === 1,
       }))
   } finally {
     db.close()
@@ -186,8 +213,9 @@ export async function runScenario(s: Scenario): Promise<Report> {
   const updates: FakeUpdate[] = s.updates.map((u, i) => (typeof u === 'string' ? { id: i + 1, text: u } : { id: i + 1, text: '', voice: true }))
   const register = s.register ?? 'first'
   const burst = s.burst === true
-  const first: StartPlan = { startup: s.startup ?? true, refuseSends: false, register: register === 'first' ? 'now' : 'never', gapMs: RESTART_GAP_MS, burst }
-  const second: StartPlan = { startup: s.startup ?? true, refuseSends: s.refuseSends === true, register: register === 'second' ? 'later' : 'never', gapMs: s.downFor ?? RESTART_GAP_MS, burst }
+  const outbox = s.outbox ? { outbox: s.outbox } : {}
+  const first: StartPlan = { startup: s.startup ?? true, refuseSends: false, register: register === 'first' ? 'now' : 'never', gapMs: RESTART_GAP_MS, burst, ...outbox, ...(s.answer !== undefined ? { answer: s.answer } : {}) }
+  const second: StartPlan = { startup: s.startup ?? true, refuseSends: s.refuseSends === true, register: register === 'second' ? 'later' : 'never', gapMs: s.downFor ?? RESTART_GAP_MS, burst, ...outbox, ...(s.answerAgain && s.answer !== undefined ? { answer: s.answer } : {}) }
   // The children of this scenario: only these are ended at its end, so scenarios run at once do not kill each other.
   const live = new Set<ChildProcess>()
   try {
@@ -227,6 +255,7 @@ export async function runScenario(s: Scenario): Promise<Report> {
       partFiles: partFiles(stateDir),
       crashed,
       rows: readRows(stateDir),
+      parts: readParts(stateDir),
       ms: Date.now() - started,
     }
   } finally {
