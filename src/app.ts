@@ -339,6 +339,7 @@ export async function buildRouter(cfg: Config, fatal: (reason: string) => void =
   if (intake) port.setIntake?.(intake.intake)
   const router: Router = new Router({
     intake,
+    outbox: tg.outbox,
     build: readBuildId(),
     schema: store.schemaVersion(),
     outboundPending: () => Object.values(queues.depths()).reduce((a, b) => a + b, 0),

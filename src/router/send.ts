@@ -18,6 +18,8 @@ import { ChunkSendError } from '../brain/outbound-queue.ts'
 import { DEFAULT_LEVEL, type NotifyLevel } from '../brain/notify-level.ts'
 import { inTopic, outKindFor, sendTarget } from './topics.ts'
 import { contextStamp } from '../brain/msgmap.ts'
+import { MARK_ROOM } from '../brain/outbox-label.ts'
+import { attachOutbox, openShadow, sendAnswerDurable, type Shadow } from './outbox.ts'
 
 // Realpaths of the secrets files the router reads (the resolved secrets file and the legacy one). A file that does not
 // exist has no realpath, so its path is used as given.
@@ -108,7 +110,7 @@ export const SESSION_BACKEND = 'claude-code'
 // rows are read back before the first Stop-forward or requested-dedupe check; this call also covers the first send.
 // The prune timer is started by the router at start (core.ts), not here.
 export function attachLedger(router: Router, s: Session): void {
-  s.outbound.attach(router.store, s.key, (msg) => router.logger.log(msg))
+  s.outbound.attach(router.store, s.key, (msg) => router.logger.log(msg), attachOutbox(router, s))
 }
 
 // Returns whether the message was a duplicate of one just sent (nothing was sent then; see DUPLICATE_WINDOW_MS).
@@ -124,7 +126,11 @@ export async function sendForSession(
   level: NotifyLevel = DEFAULT_LEVEL,
 ): Promise<{ deduped: boolean; messageIds: MessageId[] }> {
   attachLedger(router, s)
-  const texts = text.trim() ? formatForSession(labelOf(s), text, router.secrets, format, textLimit(router.chat)) : []
+  if (router.outbox === 'durable') return sendAnswerDurable(router, s, text, kind, paths, source, format, level)
+  // "shadow": this path sends, and the outbox row is written beside it. Room is left in every chunk for the visible id.
+  const shadow = router.outbox === 'shadow'
+  const texts = text.trim() ? formatForSession(labelOf(s), text, router.secrets, format, textLimit(router.chat) - (shadow ? MARK_ROOM : 0)) : []
+  const beside = shadow ? openShadow(router, s, text, kind, paths, source, format, level, texts.length) : undefined
   const parts: Part[] = [
     ...(texts.length > 0 ? [{ kind: 'text', value: texts[0], chunks: texts } as Part] : []),
     ...paths.map((value): Part => ({ kind: 'file', value, photo: isImagePath(value) })),
@@ -138,16 +144,18 @@ export async function sendForSession(
     source,
     parts,
     now: router.clock.now(),
-    deliver: async (part) => {
+    deliver: async (part, index) => {
       try {
         if (part.kind === 'text') {
-          const r = await inTopic(router, s, to, (t) => sendChunkPart(router, s, kind, source, text, part, t, format, level))
+          const r = await inTopic(router, s, to, (t) => sendChunkPart(router, s, kind, source, text, part, t, format, level, beside))
           to = r.to
           return r.value
         }
+        beside?.fileStart(index)
         const r = await inTopic(router, s, to, async (t) => ({ id: await router.chat.sendFile(part.value, part.photo === true, { ...t, level }), t }))
         to = r.to
         const id = r.value.id
+        beside?.fileDone(index, id)
         recordMsg(router, s, id, to.thread ?? null)
         logOutgoing(router, {
           kind,
@@ -162,10 +170,12 @@ export async function sendForSession(
         return id
       } catch (e) {
         if (part.optional) router.logger.debug(`image attach failed for ${part.value}: ${errMsg(e)}`)
+        beside?.failed(e)
         throw e
       }
     },
   })
+  beside?.close(res.ok)
   if (!res.ok) throw new Error(res.error ?? 'send failed')
   if (res.messageIds.length > 0) markSent(s, kind, router.clock.now())
   return { deduped: res.deduped && res.messageIds.length > 0, messageIds: res.messageIds }
@@ -173,7 +183,7 @@ export async function sendForSession(
 
 // The message an answer quotes: the session's pending Telegram message, when this text is the session's answer to it
 // (a response or the end-of-turn text), it is in the same topic, and no answer has quoted it yet. Undefined otherwise.
-function quotedMessage(s: Session, kind: Kind, source: OutboundSource, to: SendTarget): MessageId | undefined {
+export function quotedMessage(s: Session, kind: Kind, source: OutboundSource, to: SendTarget): MessageId | undefined {
   const pending = s.pendingTg
   if (!pending || pending.replied || kind !== 'response') return undefined
   if (source !== 'reply' && source !== 'hook') return undefined
@@ -184,13 +194,16 @@ function quotedMessage(s: Session, kind: Kind, source: OutboundSource, to: SendT
 // The text chunks of one message as one group. A partly sent group keeps only its unsent chunks in the part (the
 // ledger stores that object, so a retry sends the rest). Returns the message ids of all chunks. The first chunk quotes the
 // pending message when quotedMessage says so; once it has gone out, that message counts as answered.
-async function sendChunkPart(router: Router, s: Session, kind: Kind, source: OutboundSource, text: string, part: Part, to: SendTarget, format: SessionFormat, level: NotifyLevel): Promise<MessageId[]> {
+// `beside` (config outbox "shadow"): the chunks go to the chat with their visible ids, and each one is recorded as it goes.
+// The chat log, the audit line and the unsent rest keep the chunks as they are without the ids.
+async function sendChunkPart(router: Router, s: Session, kind: Kind, source: OutboundSource, text: string, part: Part, to: SendTarget, format: SessionFormat, level: NotifyLevel, beside?: Shadow): Promise<MessageId[]> {
   const chunks = part.chunks ?? [part.value]
+  const marked = beside?.texts(chunks)
   const quote = quotedMessage(s, kind, source, to)
   const sendTo: SendTarget & { replyTo?: MessageId; format?: 'markdown'; level?: NotifyLevel } = { ...to, ...(quote === undefined ? {} : { replyTo: quote }), ...(format === 'markdown' ? { format: 'markdown' as const } : {}), level }
   let ids: MessageId[]
   try {
-    ids = await router.chat.sendChunks(chunks, sendTo)
+    ids = await (marked ? router.chat.sendChunks(marked.texts, { ...sendTo, ...marked.hooks }) : router.chat.sendChunks(chunks, sendTo))
   } catch (e) {
     if (e instanceof ChunkSendError) {
       if (quote !== undefined && e.sentIds.length > 0 && s.pendingTg) s.pendingTg.replied = true

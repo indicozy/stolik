@@ -183,6 +183,11 @@ export const REPO_DIR = join(dirname(fileURLToPath(import.meta.url)), '..')
 //                                  folder known, only the attachments and temp folders. The refuse rules apply in both modes.
 //   inbox          "off"|"shadow"  the message store (messages.db in the state folder). "shadow": every message, edit and tap is
 //                                  written there before it is handled; nothing else changes (default "off": no file).
+//   outbox         "memory"|"shadow"|"durable"  how answers go out (src/router/outbox.ts). "memory" (default, also when the
+//                                  key is absent): as before. "shadow": as before, and every answer is also written to the
+//                                  message store, with a three-symbol id in its label. "durable": the answer is written first
+//                                  and sent from the store, so a restart in the middle sends the rest. Needs the message store
+//                                  (inbox not "off"); without it this counts as "memory".
 //   startWhenNoSession boolean     with no live session at all, a plain General message that is not a reply starts a session
 //                                  by itself (a folder named or picked by the route addon, quota permitting), and a message in
 //                                  a folder topic with no live session in that folder starts one there (default true).
@@ -367,6 +372,8 @@ export const TgConfigSchema = z
     outboundFiles: z.enum(['denylist', 'strict']).default('denylist'),
     // The message store (src/router/intake.ts): "off" (default), "shadow" or "on".
     inbox: z.enum(['off', 'shadow', 'on']).default('off'),
+    // How answers go out (src/router/outbox.ts): "memory", "shadow" or "durable". Absent means "memory" (outboxMode).
+    outbox: z.enum(['memory', 'shadow', 'durable']).optional(),
     // With no live session, a plain message that is not a reply starts one by itself (route.ts, inbound.ts topics). Default on.
     startWhenNoSession: z.boolean().default(true),
     // Minutes a session may sit idle before the router closes it (idle close, docs/design-v3.md §4.1). 0 turns it off.

@@ -25,6 +25,7 @@ import { onCallback } from './handlers/callbacks.ts'
 import { onInbound } from './handlers/inbound.ts'
 import { logSocketDrop } from './outcome.ts'
 import type { Intake } from './intake.ts'
+import { resumeAtStart, type OutboxMode } from './outbox.ts'
 import { handleOrReplay, replayAtStart } from './replay.ts'
 import { onChatEvent } from './handlers/group.ts'
 import { announceBoot, stripStaleKeyboards, sweep } from './handlers/timers.ts'
@@ -142,6 +143,8 @@ export type RouterDeps = {
   statusButton?: boolean
   // The message store's intake (config inbox). Undefined: messages are not stored.
   intake?: Intake
+  // How answers go out (config outbox). Default 'memory'. Without a message store it counts as 'memory'.
+  outbox?: OutboxMode
   // How many router-started sessions may run at once (config maxSpawnedSessions). Default 12.
   maxSpawnedSessions?: number
   // The resolved profiles (config, see brain/profiles.ts). Absent: the built-in claude and opencode profiles from claudeModel.
@@ -211,6 +214,8 @@ export class Router {
   // Whether answers get the [📊 Status] button, and the message that carries it per session (see handlers/status-button.ts).
   readonly statusButton: boolean
   readonly intake: Intake | undefined
+  // How answers go out: 'memory' (as ever), 'shadow' (also written to the message store) or 'durable' (sent from it).
+  readonly outbox: OutboxMode
   readonly statusButtons = new Map<SessionKey, MessageId>()
   // The cap on router-started sessions running at once (see RouterDeps.maxSpawnedSessions).
   readonly maxSpawnedSessions: number
@@ -370,6 +375,8 @@ export class Router {
     this.idleCloseMinutes = deps.idleCloseMinutes ?? 60
     this.statusButton = deps.statusButton ?? true
     this.intake = deps.intake
+    this.outbox = deps.intake ? (deps.outbox ?? 'memory') : 'memory'
+    if (this.outbox !== (deps.outbox ?? 'memory')) this.logger.log(`outbox "${deps.outbox}" needs the message store (inbox); answers go out as with "memory"`)
     this.maxSpawnedSessions = deps.maxSpawnedSessions ?? 12
   }
 
@@ -427,6 +434,8 @@ export class Router {
       this.ready = true
       this.chat.setCommands?.(BOT_COMMANDS)
       runTraced(newTraceId(), () => announceBoot(this))
+      // The answers the router before left in the outbox go on now that the chat is there (config outbox "durable").
+      void runTraced(newTraceId(), () => resumeAtStart(this)).catch((e: unknown) => this.logger.log(`outbox resume failed: ${errMsg(e)}`))
     })
     this.chat.onAccessError?.((reason) => runTraced(newTraceId(), () => onAccessLost(this, reason)))
     // Stale keyboards from the last run are stripped (their handlers are gone). The new ones are saved as they come.
