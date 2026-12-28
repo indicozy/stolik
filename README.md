@@ -19,7 +19,7 @@ stolik runs as a router on your machine, next to your sessions. It does not run 
 
 See the [install guide](https://stolik.indicozy.dev/docs/install/).
 
-When a session you started from the chat finishes its answer, the answer gets a **Done, close** button. Tap it to close the session, the same as `/close`. Set `closeButton` to `false` in the config to turn it off.
+Each answer has a **Status** button. Tap it to see if the session is working, idle or waiting for you, what it does now, and its latest messages. To close a session, send `/close`. Set `statusButton` to `false` in the config to turn the button off.
 
 ## opencode
 

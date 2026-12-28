@@ -400,7 +400,7 @@ export async function buildRouter(cfg: Config, fatal: (reason: string) => void =
     outboundFiles: tg.outboundFiles,
     startWhenNoSession: tg.startWhenNoSession,
     idleCloseMinutes: tg.idleCloseMinutes,
-    closeButton: tg.closeButton,
+    statusButton: tg.statusButton,
     maxSpawnedSessions: tg.maxSpawnedSessions,
     askDelay: tg.askDelay,
     claudeModel: tg.claudeModel,

@@ -212,7 +212,7 @@ export const REPO_DIR = join(dirname(fileURLToPath(import.meta.url)), '..')
 //                                  Five minutes before, the topic gets a warning with a [Keep open] button. A session is closed only
 //                                  when no busy check fails (a running command, a turn in progress, a scheduled wake-up, an unreadable
 //                                  process tree or transcript): any check that cannot run keeps it open.
-//   closeButton    boolean         a [Done, close] button under the last answer of a session the router started (default true).
+//   statusButton   boolean         a [📊 Status] button under each answer: its session's state, helpers and latest messages (default true).
 //   maxSpawnedSessions integer 1-50  how many router-started sessions may run at once (default 12).
 
 const CPU_LIST_RE = /^\d+(-\d+)?(,\d+(-\d+)?)*$/
@@ -371,8 +371,8 @@ export const TgConfigSchema = z
     startWhenNoSession: z.boolean().default(true),
     // Minutes a session may sit idle before the router closes it (idle close, docs/design-v3.md §4.1). 0 turns it off.
     idleCloseMinutes: z.number().int().min(0).max(1440).default(60),
-    // The [Done, close] button under the last answer of a router-started session (close-button.ts).
-    closeButton: z.boolean().default(true),
+    // The [📊 Status] button under each answer (status-button.ts).
+    statusButton: z.boolean().default(true),
     // How many router-started sessions may run at once (spawn.ts, addon-bridge.ts). 1 to 50.
     maxSpawnedSessions: z.number().int().min(1).max(50).default(12),
     // The node binary the plugin hooks and channel run with (bin/tg-plugin-node). Written by `stolik setup`.

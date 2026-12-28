@@ -1,5 +1,5 @@
 // Router socket handlers: messages from channel servers and hooks (register, reply, permission, hook, notify, ctl).
-import { noteAnswer, offerCloseButton } from './close-button.ts'
+import { noteAnswer } from './status-button.ts'
 import type { AskMsg, ChClose, ChPermReq, ChRegister, ChReply, ChTurn, HookMsg, NotifyMsg } from '../../adapters/channel/protocol.ts'
 import type { SocketConn } from '../../ports.ts'
 import type { MessageId, SendTarget } from '../../brain/chat-types.ts'
@@ -379,14 +379,11 @@ export async function onTurnEnded(
   // message queued during the turn (phoneQueued) is still waiting for its own turn: its pendingTg stays, and so does the
   // phone turn; the next Stop clears them.
   const queued = s.phoneQueued && s.pendingTg !== null && !s.pendingTg.replied
-  // Read before the reset: a message of the owner still waits for its turn, so this answer is not the last one.
-  const more = s.phoneQueued || p.keepPending === true
   s.phoneTurn = s.phoneQueued
   s.phoneQueued = false
   s.taskTurn = false
   if (!p.keepPending && !queued) s.pendingTg = null
   advance(router, s, 'stop')
-  offerCloseButton(router, s, more)
 }
 
 // A tool finished. When it is the call of a pending permission prompt of this session, that prompt was answered at the

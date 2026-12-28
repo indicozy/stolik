@@ -914,7 +914,7 @@ export function harness(opts: {
   profiles?: ResolvedProfiles
   // The backend registry (RouterDeps.backends). Absent: a profile with a backend is refused as not available here.
   backends?: Backends
-  idleCloseMinutes?: number; closeButton?: boolean; intake?: Intake; maxSpawnedSessions?: number; home?: string
+  idleCloseMinutes?: number; statusButton?: boolean; intake?: Intake; maxSpawnedSessions?: number; home?: string
   // The speech-to-text port (RouterDeps.ml). Absent: a transcription that is always empty.
   ml?: Pick<MlPort, 'transcribe' | 'close'>
   // The router's state and attachments folders (RouterDeps.stateDir, inboxDir) and the outbound file mode (outboundFiles).
@@ -960,7 +960,7 @@ export function harness(opts: {
     inboxDir: opts.inboxDir,
     outboundFiles: opts.outboundFiles,
     idleCloseMinutes: opts.idleCloseMinutes,
-    closeButton: opts.closeButton,
+    statusButton: opts.statusButton,
     intake,
     maxSpawnedSessions: opts.maxSpawnedSessions,
     socketPath: '/fake/router.sock',
