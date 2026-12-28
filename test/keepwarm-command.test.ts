@@ -202,3 +202,85 @@ function minutesOf(s: string): number {
   const m = /(\d+)m/.exec(s)
   return (h ? Number(h[1]) * 60 : 0) + (m ? Number(m[1]) : 0)
 }
+
+// A claude session registered after a router restart: its register carries the claude pid and (unless `spawnToken` is
+// null) the token of the spawn that started it. The router's tmux lookup is `lookup`; no spawn queue is waiting.
+async function restartedSession(lookup: (pid: number) => Promise<string | null>, spawnToken: string | null = 'tok-restart') {
+  const h = harness({ groupId: tgChat(GROUP) })
+  await h.router.start()
+  h.platform.dirs.add(PROJ)
+  h.router.tmuxOfPid = lookup
+  const conn = new FakeConn()
+  h.agent.receive(conn, spawnToken === null ? { t: 'register', claudePid: PID, cwd: PROJ } : { t: 'register', claudePid: PID, cwd: PROJ, spawnToken })
+  await flush()
+  const calls: Call[] = []
+  h.router.sendKeepwarm = async (tmux, cwd, sessionId, command) => {
+    calls.push({ tmux, cwd, sessionId, command })
+    return { kind: 'answered', text: 'Warm until 19:40.' }
+  }
+  const s = h.router.registry.list()[0]
+  return { ...h, conn, s, name: s.name, calls }
+}
+
+test('after a restart, a claude session with a spawn token gets its tmux name back, so /keepwarm status reaches it', async () => {
+  const looked: number[] = []
+  const h = await restartedSession(async (pid) => {
+    looked.push(pid)
+    return TMUX
+  })
+  assert.deepEqual(looked, [PID])
+  assert.equal(h.router.tmuxBySession.get(h.s.key), TMUX)
+  await h.chat.inbound(textFrom('/keepwarm status', { chat: topicChat(100) }))
+  assert.deepEqual(h.calls.map((c) => c.tmux), [TMUX])
+})
+
+test('a claude session without a spawn token is never looked up or mapped, so /keepwarm is refused', async () => {
+  let looks = 0
+  const h = await restartedSession(async () => {
+    looks++
+    return TMUX
+  }, null)
+  assert.equal(looks, 0)
+  assert.equal(h.router.tmuxBySession.has(h.s.key), false)
+  await h.chat.inbound(textFrom('/keepwarm status', { chat: topicChat(100) }))
+  assert.deepEqual(h.calls, [])
+  sentWith(h.chat, 'not in a terminal stolik can reach')
+})
+
+test('a lookup that finds no session leaves the session unmapped, and /keepwarm is refused', async () => {
+  const h = await restartedSession(async () => null)
+  assert.equal(h.router.tmuxBySession.has(h.s.key), false)
+  await h.chat.inbound(textFrom('/keepwarm status', { chat: topicChat(100) }))
+  assert.deepEqual(h.calls, [])
+  sentWith(h.chat, 'not in a terminal stolik can reach')
+})
+
+test('a lookup that rejects leaves the session registered and unmapped, and does not crash', async () => {
+  const h = await restartedSession(async () => {
+    throw new Error('tmux is down')
+  })
+  assert.equal(h.conn.sent.some((m) => m.t === 'registered' && m.name === h.name), true)
+  assert.equal(h.router.registry.get(h.s.key), h.s)
+  assert.equal(h.router.tmuxBySession.has(h.s.key), false)
+  await h.chat.inbound(textFrom('/keepwarm status', { chat: topicChat(100) }))
+  assert.deepEqual(h.calls, [])
+  sentWith(h.chat, 'not in a terminal stolik can reach')
+})
+
+test('a lookup result does not overwrite a tmux name already in the map', async () => {
+  let answer: (v: string | null) => void = () => {}
+  const h = await restartedSession(() => new Promise((resolve) => (answer = resolve)))
+  h.router.tmuxBySession.set(h.s.key, 'set-by-hand')
+  answer(TMUX)
+  await flush()
+  assert.equal(h.router.tmuxBySession.get(h.s.key), 'set-by-hand')
+})
+
+test('a session gone before the lookup resolves leaves no map entry', async () => {
+  let answer: (v: string | null) => void = () => {}
+  const h = await restartedSession(() => new Promise((resolve) => (answer = resolve)))
+  h.router.registry.remove(h.s.key)
+  answer(TMUX)
+  await flush()
+  assert.equal(h.router.tmuxBySession.has(h.s.key), false)
+})

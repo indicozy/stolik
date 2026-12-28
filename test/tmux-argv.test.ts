@@ -5,7 +5,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { REPO_DIR, SOCKET_PATH } from '../src/config.ts'
-import { defaultSocketPath, tmuxNewSessionArgs } from '../src/adapters/tmux.ts'
+import { defaultSocketPath, tmuxNewSessionArgs, tmuxSessionOfPid, type Run } from '../src/adapters/tmux.ts'
 
 function withEnv(over: Record<string, string | undefined>, fn: () => void): void {
   const saved = { ...process.env }
@@ -66,4 +66,31 @@ test('tmuxNewSessionArgs: the default socket gets no channel flag, whatever the 
 
 test('defaultSocketPath: $XDG_RUNTIME_DIR/stolik.sock', () => {
   assert.equal(defaultSocketPath({ XDG_RUNTIME_DIR: '/run/user/1000' }), '/run/user/1000/stolik.sock')
+})
+
+// tmuxSessionOfPid: the session whose pane pid matches exactly; names with spaces are kept whole.
+function listPanes(stdout: string, code = 0): { calls: string[][]; run: (cmd: string, args: string[]) => Promise<Run> } {
+  const calls: string[][] = []
+  return {
+    calls,
+    run: async (cmd, args) => {
+      calls.push([cmd, ...args])
+      return { code, stdout, stderr: '' }
+    },
+  }
+}
+
+test('tmuxSessionOfPid: lists the panes and returns the session whose pane pid matches exactly', async () => {
+  const fake = listPanes('4241 stolik-other\n4242 my project name\n42420 stolik-long\n')
+  assert.equal(await tmuxSessionOfPid(4242, fake.run), 'my project name')
+  assert.deepEqual(fake.calls, [['tmux', 'list-panes', '-a', '-F', '#{pane_pid} #{session_name}']])
+})
+
+test('tmuxSessionOfPid: no line with that pane pid gives null, and a prefix of a pid does not match', async () => {
+  assert.equal(await tmuxSessionOfPid(424, listPanes('4242 stolik-proj\n').run), null)
+  assert.equal(await tmuxSessionOfPid(4242, listPanes('').run), null)
+})
+
+test('tmuxSessionOfPid: a failed tmux gives null', async () => {
+  assert.equal(await tmuxSessionOfPid(4242, listPanes('4242 stolik-proj\n', 1).run), null)
 })
