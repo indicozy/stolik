@@ -90,7 +90,8 @@ export class TracedChat implements ChatPort {
     )
   }
 
-  sendFile(path: string, asPhoto: boolean, target?: SendTarget & { silent?: boolean }): Promise<MessageId> {
+  // The target goes on whole: its `verify` is for the queue or the port inside.
+  sendFile(path: string, asPhoto: boolean, target?: SendTarget & { silent?: boolean; verify?: () => void }): Promise<MessageId> {
     const trace = currentTrace()
     return this.inner.sendFile(path, asPhoto, target).then(
       (id) => {

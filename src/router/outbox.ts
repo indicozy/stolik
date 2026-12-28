@@ -378,12 +378,16 @@ async function sendRow(router: Router, st: State, row: OutboxRow): Promise<void>
         i = end
       } else {
         try {
+          // The file is checked by the chat port right before each try (ChatPort.sendFile verify): after its wait in the
+          // rate queue, and again when the queue tries a second time. Left open, as in every mode: the adapter opens the
+          // file by its path a moment after the check.
+          const verify = (): void => {
+            const refusal = storedFileRefusal(router, s, p.path ?? '')
+            if (refusal !== null) throw new FileRefused(refusal)
+          }
           const id = await within((t) => {
             start(p)
-            // Checked on every try, and nothing is awaited between the check and the call that hands the path over.
-            const refusal = storedFileRefusal(router, s, p.path ?? '')
-            if (refusal !== null) return Promise.reject(new FileRefused(refusal))
-            return router.chat.sendFile(p.path ?? '', p.kind === 'photo', { ...t, level: row.level })
+            return router.chat.sendFile(p.path ?? '', p.kind === 'photo', { ...t, level: row.level, verify })
           })
           record(p, id)
         } catch (e) {

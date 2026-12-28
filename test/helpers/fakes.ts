@@ -200,7 +200,10 @@ export class FakeChat implements ChatPort {
     return ids
   }
 
-  async sendFile(path: string, asPhoto: boolean, target?: { thread?: ThreadId; dm?: boolean; silent?: boolean }): Promise<MessageId> {
+  async sendFile(path: string, asPhoto: boolean, given?: { thread?: ThreadId; dm?: boolean; silent?: boolean; verify?: () => void }): Promise<MessageId> {
+    // Like an adapter with no queue around it: the caller's check runs here. It is not part of the recorded target.
+    given?.verify?.()
+    const target = given?.verify ? (({ verify: _verify, ...rest }) => rest)(given) : given
     this.refuse()
     if (existsSync(path) && statSync(path).size > this.capabilities.files.maxUploadBytes) throw new ChatError('too-long', 'fake telegram: file is too big')
     const id = this.msgId(this.nextId++, target)

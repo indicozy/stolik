@@ -218,8 +218,15 @@ export class QueuedChat implements ChatPort {
     return sentIds
   }
 
-  sendFile(path: string, asPhoto: boolean, target?: SendTarget & { silent?: boolean }): Promise<MessageId> {
-    return this.run(target ?? {}, () => this.inner.sendFile(path, asPhoto, target), { lane: 'files', session: target?.session })
+  sendFile(path: string, asPhoto: boolean, target?: SendTarget & { silent?: boolean; verify?: () => void }): Promise<MessageId> {
+    if (target?.verify === undefined) return this.run(target ?? {}, () => this.inner.sendFile(path, asPhoto, target), { lane: 'files', session: target?.session })
+    // The caller's check runs here, inside what the queue runs: after the wait in the queue and again on each of its
+    // retries. It is not passed on, so it runs once per try. Its throw is no ChatError, and the queue retries only those.
+    const { verify, ...rest } = target
+    return this.run(rest, async () => {
+      verify()
+      return this.inner.sendFile(path, asPhoto, rest)
+    }, { lane: 'files', session: rest.session })
   }
 
   setHome(groupId: ChatId | null): void {

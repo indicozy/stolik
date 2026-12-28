@@ -201,7 +201,10 @@ export interface ChatPort {
   // `format: 'markdown'`: the text is Markdown, sent as Telegram HTML (src/markdown.ts), plain text when Telegram refuses it.
   // Sends a local file as a document, or as a photo when `asPhoto`. Returns the message id.
   // `silent` (in the target): no ping, as for sendText.
-  sendFile(path: string, asPhoto: boolean, target?: SendTarget & { silent?: boolean; level?: NotifyLevel }): Promise<MessageId>
+  // `verify` is the caller's last check of the file. It is called right before the path is handed on, on every try (the
+  // queue calls it before each call of the port inside it, so a file that waited or is tried again is checked again; a
+  // port with no queue around it calls it itself). What it throws ends the send for good: it is not tried again.
+  sendFile(path: string, asPhoto: boolean, target?: SendTarget & { silent?: boolean; level?: NotifyLevel; verify?: () => void }): Promise<MessageId>
   // Sets the bound supergroup (null: DM mode). Sends and edits without a `dm` target go there, else to the DM chat.
   setHome(groupId: ChatId | null): void
   // The link that opens the bound home for its members (Telegram: t.me/c/<id>), null when there is none. Optional.

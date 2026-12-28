@@ -627,7 +627,9 @@ export class Discord implements ChatPort {
   }
 
   // One upload kind on Discord: a photo is an image attachment, rendered inline. Files over the cap are refused here.
-  async sendFile(path: string, _asPhoto: boolean, target: SendTarget & { silent?: boolean } = {}): Promise<MessageId> {
+  async sendFile(path: string, _asPhoto: boolean, target: SendTarget & { silent?: boolean; verify?: () => void } = {}): Promise<MessageId> {
+    // With no queue around this port the caller's check runs here (the queue calls it itself and does not pass it on).
+    target.verify?.()
     const size = (await stat(path)).size
     if (size > this.capabilities.files.maxUploadBytes) {
       throw new ChatError('too-long', `file is ${size} bytes; Discord allows ${this.capabilities.files.maxUploadBytes}`)

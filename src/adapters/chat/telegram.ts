@@ -656,7 +656,9 @@ export class Telegram implements ChatPort {
 
   // A photo goes as a photo when Telegram takes it that way; a large image, a GIF, or a photo Telegram refuses goes as
   // a document. Uploads use the longer-bounded client.
-  async sendFile(path: string, asPhoto: boolean, target: SendTarget & { silent?: boolean } = {}): Promise<MessageId> {
+  async sendFile(path: string, asPhoto: boolean, target: SendTarget & { silent?: boolean; verify?: () => void } = {}): Promise<MessageId> {
+    // With no queue around this port the caller's check runs here (the queue calls it itself and does not pass it on).
+    target.verify?.()
     const input = new InputFile(path)
     const extra = { message_thread_id: threadNum(target.thread), disable_notification: target.silent ? true : undefined }
     const chat = this.chatFor(target)
