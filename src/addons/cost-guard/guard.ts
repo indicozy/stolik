@@ -5,6 +5,7 @@ import { basename } from 'node:path'
 import { analyzeTranscript, transcriptPath, type Analysis } from './transcript.ts'
 import { decide, holdNotice, newSessionPrompt } from './decide.ts'
 import { keepwarmUntil } from '../../adapters/keepwarm.ts'
+import { sessionStartedAt } from '../../adapters/transcripts.ts'
 
 // What the host gives the addon (the AddonPeer of ../sdk.ts satisfies it).
 export type GuardHost = {
@@ -20,6 +21,9 @@ export type GuardDeps = {
   analyze?: (path: string) => Analysis | null
   // Reads the keep-warm deadline of a session (epoch ms, or null). Defaults to keepwarmUntil under `home`; the tests replace it.
   warmUntil?: (sessionId: string) => number | null
+  // Reads when the session's live claude process started (epoch ms, or null). Read only while a window is open. Defaults to
+  // sessionStartedAt under `home`; the tests replace it.
+  startedAt?: (sessionId: string) => number | null
   log: (msg: string) => void
 }
 
@@ -54,6 +58,7 @@ function parseGate(payload: Record<string, unknown>): GateRequest | null {
 export function makeGuard(deps: GuardDeps) {
   const analyze = deps.analyze ?? analyzeTranscript
   const warmUntil = deps.warmUntil ?? ((sid: string) => keepwarmUntil(deps.home, sid))
+  const startedAt = deps.startedAt ?? ((sid: string) => sessionStartedAt(deps.home, sid))
   // Held messages this addon made: the session's backend id, for marking a release.
   const held = new Map<string, { backendSessionId: string | null }>()
   // The last release per backend session id (epoch ms). A release lets that session's follow-ups through for a while.
@@ -114,12 +119,17 @@ export function makeGuard(deps: GuardDeps) {
     const sid = req.session.backendSessionId
     const path = transcriptPath(deps.home, req.session.cwd, sid)
     const analysis = path === null ? null : analyze(path)
+    const now = deps.now()
+    const windowUntil = sid === null ? null : warmUntil(sid)
+    // The start matters only while a window is open: it tells whether the window's cache was warm at the last turn.
+    const open = windowUntil != null && now < windowUntil
     const d = decide({
       backendSessionId: sid,
       analysis,
-      now: deps.now(),
+      now,
       releasedAt: sid === null ? undefined : released.get(sid),
-      warmUntil: sid === null ? null : warmUntil(sid),
+      warmUntil: windowUntil,
+      startedAt: sid !== null && open ? startedAt(sid) : null,
     })
     if (!d.hold) return { hold: false }
     held.set(req.messageId, { backendSessionId: sid })

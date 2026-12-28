@@ -33,13 +33,24 @@ test('passes when the session id is unknown, the transcript is unusable, the con
   assert.equal(decide({ ...base, analysis: { contextTokens: 154_000, lastAt: NOW - 59 * MIN - 59_999 } }).hold, false, 'one ms short of 60 min')
 })
 
-test('an open keep-warm window passes an expired cache; a window that has ended holds again', () => {
+test('an open keep-warm window passes an expired cache that the process was running through; a window that has ended holds again', () => {
   const old = big(125)
-  assert.deepEqual(decide({ ...base, analysis: old, warmUntil: NOW + MIN }), { hold: false, reason: 'kept warm' })
+  assert.deepEqual(decide({ ...base, analysis: old, warmUntil: NOW + MIN, startedAt: NOW - 200 * MIN }), { hold: false, reason: 'kept warm' })
   assert.equal(decide({ ...base, analysis: old, warmUntil: NOW }).hold, true, 'a window ending now no longer counts')
   assert.equal(decide({ ...base, analysis: old, warmUntil: NOW - MIN }).hold, true)
   assert.equal(decide({ ...base, analysis: old, warmUntil: null }).hold, true)
   assert.equal(decide({ ...base, analysis: old }).hold, true, 'no window read is the same as none')
+})
+
+test('an open keep-warm window passes only when the process started before the last turn', () => {
+  const old = big(125) // the last turn was 125 minutes ago
+  const open = { ...base, analysis: old, warmUntil: NOW + MIN }
+  assert.deepEqual(decide({ ...open, startedAt: NOW - 200 * MIN }), { hold: false, reason: 'kept warm' }, 'running since before the last turn')
+  assert.equal(decide({ ...open, startedAt: old.lastAt }).hold, false, 'started at the last turn')
+  assert.equal(decide({ ...open, startedAt: NOW - 10 * MIN }).hold, true, 'resumed after the last turn: the cache is cold')
+  assert.equal(decide({ ...open, startedAt: null }).hold, true, 'unknown start: no bypass')
+  assert.equal(decide(open).hold, true, 'start not given: no bypass')
+  assert.equal(decide({ ...open, warmUntil: NOW - MIN, startedAt: NOW - 200 * MIN }).hold, true, 'an expired window holds')
 })
 
 test('a release of this session in the last 10 minutes lets its follow-ups through; after 10 minutes it holds again', () => {

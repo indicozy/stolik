@@ -18,19 +18,26 @@ export type DecideInput = {
   // When the owner last released a message of this session (epoch ms), or undefined.
   releasedAt: number | undefined
   // The keep-warm deadline the cache-tax mod holds for the session (epoch ms), or null/undefined: while it is in the future,
-  // the cache is kept warm and the message passes.
+  // the window is open. An open window alone does not prove the cache is warm: the mod opens a new window when a session
+  // is resumed, and a killed process leaves its window behind.
   warmUntil?: number | null
+  // When the session's live claude process started (epoch ms), or null/undefined when it is not known. A process that
+  // started at or before the transcript's last turn has kept the cache warm through that turn.
+  startedAt?: number | null
 }
 
-// Holds only when every condition holds: the session id is known, no keep-warm window is open, its transcript analysis is
-// usable, the context is at least BIG_CTX, the last turn is at least CACHE_TTL_MIN old, and the owner did not release this
-// session in the last RELEASE_WINDOW_MIN minutes.
+// Holds only when every condition holds: the session id is known, its transcript analysis is usable, no keep-warm window
+// passes it (see below), the context is at least BIG_CTX, the last turn is at least CACHE_TTL_MIN old, and the owner did not
+// release this session in the last RELEASE_WINDOW_MIN minutes.
 export function decide(input: DecideInput): Decision {
   const pass = (reason: string): Decision => ({ hold: false, reason })
   if (input.backendSessionId === null) return pass('no session id')
-  if (input.warmUntil != null && input.now < input.warmUntil) return pass('kept warm')
   if (input.analysis === null) return pass('no usable transcript')
   const { contextTokens, lastAt } = input.analysis
+  // An open window passes only when the session's process started before the last turn, so the cache was warm at that
+  // turn. An unknown start gets no bypass: the normal rule below applies.
+  const windowOpen = input.warmUntil != null && input.now < input.warmUntil
+  if (windowOpen && input.startedAt != null && input.startedAt <= lastAt) return pass('kept warm')
   if (contextTokens < BIG_CTX) return pass('context is small')
   const idleMs = input.now - lastAt
   if (idleMs < CACHE_TTL_MIN * MIN) return pass('cache is still warm')

@@ -270,9 +270,10 @@ function isClaudeProcess(pid: number): boolean {
   return processComm(pid) === 'claude'
 }
 
-// Session id -> pid, for ~/.claude/sessions/<pid>.json entries whose process is alive and is claude.
-export function liveSessions(dir: string = join(homedir(), '.claude', 'sessions')): Map<string, number> {
-  const out = new Map<string, number>()
+// The session files of live claude processes: one entry per ~/.claude/sessions/<pid>.json whose process is alive and is claude.
+// startedAt is the process start in epoch ms, or null when the file has none.
+function liveSessionFiles(dir: string): Array<{ sid: string; pid: number; startedAt: number | null }> {
+  const out: Array<{ sid: string; pid: number; startedAt: number | null }> = []
   let names: string[]
   try {
     names = readdirSync(dir)
@@ -283,14 +284,37 @@ export function liveSessions(dir: string = join(homedir(), '.claude', 'sessions'
     const m = /^(\d{1,9})\.json$/.exec(name)
     if (!m) continue
     const pid = Number(m[1])
-    let sid: string | null = null
+    let data: { sessionId?: unknown; startedAt?: unknown } | null
     try {
-      const data = JSON.parse(readFileSync(join(dir, name), 'utf8')) as { sessionId?: unknown } | null
-      sid = validSessionId(data?.sessionId)
+      data = JSON.parse(readFileSync(join(dir, name), 'utf8')) as { sessionId?: unknown; startedAt?: unknown } | null
     } catch {
       continue
     }
-    if (sid !== null && isClaudeProcess(pid)) out.set(sid, pid)
+    const sid = validSessionId(data?.sessionId)
+    if (sid === null || !isClaudeProcess(pid)) continue
+    const startedAt = typeof data?.startedAt === 'number' && Number.isFinite(data.startedAt) ? data.startedAt : null
+    out.push({ sid, pid, startedAt })
   }
   return out
+}
+
+// Session id -> pid, for ~/.claude/sessions/<pid>.json entries whose process is alive and is claude.
+export function liveSessions(dir: string = join(homedir(), '.claude', 'sessions')): Map<string, number> {
+  const out = new Map<string, number>()
+  for (const f of liveSessionFiles(dir)) out.set(f.sid, f.pid)
+  return out
+}
+
+// When the live claude process of a session started (epoch ms), or null when no live claude process of it is known.
+// Several live files for the session: the latest start. Never throws.
+export function sessionStartedAt(home: string, sessionId: string): number | null {
+  try {
+    let latest: number | null = null
+    for (const f of liveSessionFiles(join(home, '.claude', 'sessions'))) {
+      if (f.sid === sessionId && f.startedAt !== null && (latest === null || f.startedAt > latest)) latest = f.startedAt
+    }
+    return latest
+  } catch {
+    return null
+  }
 }

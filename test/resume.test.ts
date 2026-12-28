@@ -1,7 +1,8 @@
 import './helpers/isolate.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -9,7 +10,8 @@ import {
   relativeAgo, resumeCallbackData, resumeLabel, RESUME_LIST_MAX, RESUME_TITLE_MAX,
   type ResumeItem, type TranscriptMeta,
 } from '../src/brain/resume.ts'
-import { liveSessions, readTranscript, scanTranscripts } from '../src/adapters/transcripts.ts'
+import { liveSessions, readTranscript, scanTranscripts, sessionStartedAt } from '../src/adapters/transcripts.ts'
+import { processComm } from '../src/adapters/platform/process.ts'
 import { chatId } from '../src/brain/sessions.ts'
 import { newSession, validSessionId, type Session } from '../src/router/state.ts'
 import { tmuxNewSessionArgs } from '../src/adapters/tmux.ts'
@@ -280,6 +282,46 @@ test('liveSessions: only alive claude processes; dead, non-claude and malformed 
     assert.equal(liveSessions(dir).size, 0)
     assert.equal(liveSessions(join(FIXTURE, 'absent')).size, 0)
   } finally {
+    rmSync(FIXTURE, { recursive: true, force: true })
+  }
+})
+
+// A sleeping process whose executable is named claude (a link to sleep), so its comm reads 'claude'. The caller stops it.
+async function spawnClaude(dir: string): Promise<ChildProcess> {
+  mkdirSync(dir, { recursive: true })
+  const link = join(dir, 'claude')
+  symlinkSync('/bin/sleep', link)
+  const child = spawn(link, ['60'], { stdio: 'ignore' })
+  for (let i = 0; i < 300 && processComm(child.pid as number) !== 'claude'; i++) await new Promise((r) => setTimeout(r, 10))
+  return child
+}
+
+test('sessionStartedAt: the latest start of a live claude process for the session; none when dead, not claude or unknown', async () => {
+  rmSync(FIXTURE, { recursive: true, force: true })
+  const home = join(FIXTURE, 'home')
+  const dir = join(home, '.claude', 'sessions')
+  mkdirSync(dir, { recursive: true })
+  const older = await spawnClaude(join(FIXTURE, 'bin-a'))
+  const newer = await spawnClaude(join(FIXTURE, 'bin-b'))
+  const odd = await spawnClaude(join(FIXTURE, 'bin-c'))
+  try {
+    const write = (name: string, data: unknown) => writeFileSync(join(dir, name), JSON.stringify(data))
+    write(`${older.pid}.json`, { pid: older.pid, sessionId: ID_A, startedAt: NOW - 3_600_000 })
+    write(`${newer.pid}.json`, { pid: newer.pid, sessionId: ID_A, startedAt: NOW - 600_000 })
+    // A dead pid and this test process (node, not claude) are newer still, and are not counted.
+    write('999999999.json', { pid: 999999999, sessionId: ID_A, startedAt: NOW })
+    write(`${process.pid}.json`, { pid: process.pid, sessionId: ID_A, startedAt: NOW })
+    // A live claude process whose start is not a number: the session has no known start.
+    write(`${odd.pid}.json`, { pid: odd.pid, sessionId: ID_B, startedAt: '2026-01-01' })
+    assert.equal(sessionStartedAt(home, ID_A), NOW - 600_000)
+    assert.equal(sessionStartedAt(home, ID_B), null, 'a start that is not a number is unknown')
+    assert.equal(sessionStartedAt(home, '77777777-7777-7777-7777-777777777777'), null, 'an unknown session')
+    assert.equal(sessionStartedAt(home, '../escape'), null, 'an id that is not a session id')
+    assert.equal(sessionStartedAt(join(FIXTURE, 'absent'), ID_A), null, 'no sessions folder')
+  } finally {
+    older.kill()
+    newer.kill()
+    odd.kill()
     rmSync(FIXTURE, { recursive: true, force: true })
   }
 })
