@@ -1,0 +1,30 @@
+// Mode "keep": a message that failed on the way (its start, its transcription, its download) is not ended. Its row waits
+// with the failure as its reason, and the owner gets Retry / Drop under it (handlers/late.ts).
+import type { Inbound } from '../brain/chat-types.ts'
+import type { InboxRow } from '../brain/messages-types.ts'
+import type { Router } from './core.ts'
+import { askOwner } from './handlers/late.ts'
+import { waitOf } from './intake.ts'
+import { closeKept, flowOf, settle, type OutcomeFields } from './outcome.ts'
+
+// Makes the row of `m` wait for `reason` (one of the WAIT_ names of intake.ts). Null when the message is not kept: the
+// mode is another one, the message has no row, or the store refused the wait. The caller then ends it as it did before.
+export function keepRow(router: Router, m: Inbound, reason: string, fields: OutcomeFields = {}): InboxRow | null {
+  const intake = router.intake
+  if (!intake?.keeps || flowOf(m) === undefined) return null
+  const id = intake.rowOf(m.intakeKeys ?? [])
+  if (id === null) return null
+  settle(router, m, 'queued', { ...fields, reason })
+  const row = intake.messages.get(id)
+  if (!row || row.state !== 'waiting' || row.reason !== waitOf(reason)) return null
+  closeKept(m)
+  return row
+}
+
+// The same, and the owner is asked under the message with `text`. True when the message is kept.
+export async function keepFailed(router: Router, m: Inbound, reason: string, text: string, fields: OutcomeFields = {}): Promise<boolean> {
+  const row = keepRow(router, m, reason, fields)
+  if (!row) return false
+  await askOwner(router, row, m, text)
+  return true
+}

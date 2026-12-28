@@ -19,7 +19,7 @@ import { findSession, inboundOf, rightsFit } from './dispatch.ts'
 import { WAIT_NOT_CONNECTED } from './intake.ts'
 import { errMsg } from './log.ts'
 import { onInbound } from './handlers/inbound.ts'
-import { askOwner } from './handlers/late.ts'
+import { askOwner, offerRoute } from './handlers/late.ts'
 import { openInbound, settle, settleNotDelivered } from './outcome.ts'
 import { spawnFor } from './spawn.ts'
 import { say } from './send.ts'
@@ -198,11 +198,8 @@ const GONE_START = "The session this was for is gone, and I don't know which rig
 const OTHER_RIGHTS = 'The session this was for has other rights than the message was meant for, so it is not sent. Send it again to start a new one.'
 const OTHER_STARTING = 'Another session is starting in this folder with other rights. Send it again when it is ready.'
 
-// The same three in mode "keep": the message is not refused. The owner's "send now" stays on its row, so it goes on as soon
-// as a session with its rights can take it, however late.
+// Mode "keep": the owner's "send now" stays on the row, so it goes on as soon as its session can take it, however late.
 const HOWEVER_LATE = 'It goes however late that is. Drop it below if it should not.'
-const OTHER_RIGHTS_KEPT = `The session this was for has other rights than the message was meant for, so it is not sent there. I keep it and send it when a session with its rights is back. ${HOWEVER_LATE}`
-const OTHER_STARTING_KEPT = `Another session is starting in this folder with other rights. I keep your message and send it when a session with its rights is back. ${HOWEVER_LATE}`
 
 // Mode "keep": a message the owner sent on, and that cannot go on now, waits for its session again, with its buttons.
 async function keepLate(router: Router, m: Inbound, row: InboxRow, target: SessionRef, text: string): Promise<void> {
@@ -224,11 +221,12 @@ async function goLate(router: Router, m: Inbound, row: InboxRow): Promise<void> 
   // A message that was meant for a session's rights goes to that session only when the rights fit.
   if (s && rightsFit(s, target)) return give(router, s, m, fresh, fresh.isRepeat)
   openInbound(m)
-  if (s) return keeps ? keepLate(router, m, fresh, target, OTHER_RIGHTS_KEPT) : refuse(router, m, 'other rights', OTHER_RIGHTS)
+  if (keeps) return goLateKept(router, m, row, fresh, target, s)
+  if (s) return refuse(router, m, 'other rights', OTHER_RIGHTS)
   if (await refusedNow(router, m)) return
   // The rights are never guessed: a row without them, or for a profile that is gone, starts nothing.
   const start = target.start
-  if (!start || !router.profiles.profiles.get(start.profile)) return keeps ? keepLate(router, m, fresh, target, `${keptLine(target)} ${HOWEVER_LATE}`) : refuse(router, m, 'start unknown', GONE_START)
+  if (!start || !router.profiles.profiles.get(start.profile)) return refuse(router, m, 'start unknown', GONE_START)
   const p = fresh.prepared ?? (await prepare(router, m, m.text))
   if (!p) return settleNotDelivered(router, m)
   // Asked again: the download and the transcription take time, and the router may have been locked meanwhile.
@@ -236,7 +234,29 @@ async function goLate(router: Router, m: Inbound, row: InboxRow): Promise<void> 
   // Checked after the last await, so a start queued while the message was waiting is seen here. A start queued for the
   // folder joins only when it has the same rights.
   const queued = router.spawns.get(target.cwd)
-  if (queued && (queued.profile !== start.profile || queued.spec.readOnly !== start.readOnly)) return keeps ? keepLate(router, m, fresh, target, OTHER_STARTING_KEPT) : refuse(router, m, 'other start', OTHER_STARTING)
+  if (queued && (queued.profile !== start.profile || queued.spec.readOnly !== start.readOnly)) return refuse(router, m, 'other start', OTHER_STARTING)
+  await spawnFor(router, basename(target.cwd), target.cwd, m, p.body, p, { profile: start.profile, readOnly: start.readOnly }, { repeat: fresh.isRepeat })
+}
+
+// Mode "keep": the same message, when no session with its rights can take it now. Nothing is refused and nothing is guessed.
+//  - Its start had failed (Retry): the start is made again with the rights of the row. A start that is refused again asks
+//    again (spawn.ts).
+//  - Its session is there with other or unknown rights, or a start with other rights is on its way: the owner gets the
+//    route buttons and picks the session.
+//  - Its session is away: with known rights it is started again, as without the mode; else the message waits for it,
+//    however late, with its buttons.
+async function goLateKept(router: Router, m: Inbound, row: InboxRow, fresh: InboxRow, target: SessionRef, s: Session | null): Promise<void> {
+  if (await refusedNow(router, m)) return
+  const retry = row.reason === 'start-failed'
+  const start = target.start
+  const known = start !== undefined && (retry || router.profiles.profiles.get(start.profile) !== undefined)
+  if (s === null && !known) return keepLate(router, m, fresh, target, `${keptLine(target)} ${HOWEVER_LATE}`)
+  const p = fresh.prepared ?? (await prepare(router, m, m.text))
+  if (!p) return settleNotDelivered(router, m)
+  if (await refusedNow(router, m)) return
+  const queued = router.spawns.get(target.cwd)
+  const otherStart = queued !== undefined && start !== undefined && (queued.profile !== start.profile || queued.spec.readOnly !== start.readOnly)
+  if (s !== null || !start || otherStart) return offerRoute(router, fresh, m, p)
   await spawnFor(router, basename(target.cwd), target.cwd, m, p.body, p, { profile: start.profile, readOnly: start.readOnly }, { repeat: fresh.isRepeat })
 }
 

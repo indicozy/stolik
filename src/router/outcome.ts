@@ -77,6 +77,15 @@ export function settle(router: Router, m: Inbound, outcome: Outcome, fields: Out
   )
 }
 
+// The message is kept in the message store and waits there (mode "keep"): its flow is over. What the code that was handling
+// it settles after this (a "not delivered" of its caller) must not end the row that waits.
+export function closeKept(m: Inbound): void {
+  const s = slots.get(m)
+  if (!s) return
+  s.any = true
+  s.final = true
+}
+
 // A message that prepare or a routing step did not deliver: failed when a problem was noted (a download or transcription
 // that failed), else dropped with the reason given.
 export function settleNotDelivered(router: Router, m: Inbound, reason = 'not_delivered'): void {

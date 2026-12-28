@@ -20,8 +20,10 @@ import { inboundTarget } from './topics.ts'
 import { dropTopicNext, SPAWN_TIMEOUT_MS, type Prepared, type SpawnQueue } from './shared.ts'
 import { flowOf, logStart, settle, settleNotDelivered } from './outcome.ts'
 import { crashPoint } from './crashpoint.ts'
-import { WAIT_STARTING } from './intake.ts'
-import type { SessionRef } from '../brain/messages-types.ts'
+import { WAIT_START_FAILED, WAIT_STARTING } from './intake.ts'
+import { keepFailed, keepRow } from './keep.ts'
+import { askOwner } from './handlers/late.ts'
+import type { InboxRow, SessionRef } from '../brain/messages-types.ts'
 import { hasDeliverableBody, type Session } from './state.ts'
 import type { Router } from './core.ts'
 import type { AcquireResult } from './backends.ts'
@@ -137,24 +139,35 @@ export async function spawnFor(
     await sayStatus(router, `${project} is still starting; your message will be delivered when it connects.`, m.messageId, inboundTarget(router, m))
     return null
   }
+  // Mode "keep": a start that is refused keeps the message, with the folder and the rights it was meant for (Retry / Drop).
+  const profileName = start.profile ?? autoStartProfile(router)
+  const profile = router.profiles.profiles.get(profileName)
+  const wanted: SessionRef = {
+    agent: profile?.engine ?? 'claude', name: project, cwd: real, backendSessionId: null, spawnToken: null, key: null,
+    start: { profile: profileName, readOnly: start.readOnly === true || profile?.readOnly === true },
+  }
+  const kept = (why: string): Promise<boolean> =>
+    keepFailed(router, m, WAIT_START_FAILED, `${project} did not start: ${why}.`, { session: project, target: wanted, content })
   if (!router.agent.isTrusted(real)) {
+    if (await kept('the folder has not been trusted yet (open it once at the desk to trust it)')) return null
     settle(router, m, 'refused', { reason: 'not trusted' })
     await say(router, `${project} hasn't been trusted yet — open it once at the desk to trust it`, m.messageId, inboundTarget(router, m))
     return null
   }
   if (runningSpawns(router) >= router.maxSpawnedSessions) {
+    if (await kept(`${router.maxSpawnedSessions} router-started sessions are already running`)) return null
     settle(router, m, 'refused', { reason: 'session cap' })
     await say(router, `Not starting ${project}: ${router.maxSpawnedSessions} router-started sessions are already running.`, m.messageId, inboundTarget(router, m))
     return null
   }
-  const profileName = start.profile ?? autoStartProfile(router)
-  const profile = router.profiles.profiles.get(profileName)
   if (!profile) {
+    if (await kept(`there is no profile named ${profileName}`)) return null
     settle(router, m, 'refused', { reason: 'no profile' })
     await say(router, `No profile named ${profileName}.`, m.messageId, inboundTarget(router, m))
     return null
   }
   if (!router.hasAgent(profile.engine)) {
+    if (await kept(`the ${profile.engine} engine is not available yet`)) return null
     settle(router, m, 'refused', { reason: 'engine' })
     await say(router, `The ${profile.engine} engine is not available yet.`, m.messageId, inboundTarget(router, m))
     return null
@@ -209,13 +222,37 @@ async function admitBackend(router: Router, backend: string, q: SpawnQueue, repl
   if (result.ok) return true
   if (router.spawns.get(q.real) === q) router.spawns.delete(q.real)
   logStart(router, q.project, q.startedAt, result.reason)
-  for (const it of q.items) settle(router, it.m, 'failed', { session: q.project, reason: 'start refused' })
-  const extra = Math.max(0, q.items.length - 1)
-  const lost = extra === 0 ? '' : extra === 1 ? ' A queued message wasn\'t delivered.' : ` ${extra} queued messages weren't delivered.`
   const def = router.profiles.defaultName
   const hint = def === q.profile ? '' : `\nSend /new @${def} to use ${def} instead.`
-  await say(router, `${result.reason}${lost}${hint}`, replyTo, to)
+  const lost = await keepItems(router, q, 'start refused', `${q.project} did not start: ${result.reason.replace(/\.$/, '')}.${hint}`)
+  if (lost.length === 0) return false
+  return refusedText(router, result.reason, lost.length, hint, replyTo, to)
+}
+
+// The line of a refused start, for the messages that were not kept.
+async function refusedText(router: Router, reason: string, items: number, hint: string, replyTo: MessageId | undefined, to: SendTarget): Promise<false> {
+  const extra = Math.max(0, items - 1)
+  const lost = extra === 0 ? '' : extra === 1 ? ' A queued message wasn\'t delivered.' : ` ${extra} queued messages weren't delivered.`
+  await say(router, `${reason}${lost}${hint}`, replyTo, to)
   return false
+}
+
+// The messages of a start that did not happen. Mode "keep": each one waits as start-failed with the start's folder and
+// rights, and the owner is asked under it (`text`; `first` is added to the first one only). Returns the messages that were
+// not kept: they end as failed, as without the mode.
+async function keepItems(router: Router, q: SpawnQueue, reason: string, text: string, first = ''): Promise<SpawnQueue['items']> {
+  const lost: SpawnQueue['items'] = []
+  const kept: Array<{ row: InboxRow; m: Inbound }> = []
+  for (const it of q.items) {
+    const row = keepRow(router, it.m, WAIT_START_FAILED, { session: q.project, target: startingRef(q) })
+    if (row) kept.push({ row, m: it.m })
+    else {
+      settle(router, it.m, 'failed', { session: q.project, reason })
+      lost.push(it)
+    }
+  }
+  for (const [i, k] of kept.entries()) await askOwner(router, k.row, k.m, i === 0 ? `${text}${first}` : text)
+  return lost
 }
 
 // Gives back the backend slot a queued start holds. Idempotent (Backends.release).
@@ -258,7 +295,6 @@ async function failSpawn(
   if (router.spawns.get(real) !== q) return
   router.spawns.delete(real)
   logStart(router, label, q.startedAt, reason)
-  for (const it of q.items) settle(router, it.m, 'failed', { session: q.project, reason: 'start failed' })
   releaseQueueBackend(router, q)
   if (q.timer !== null) router.clock.clearTimer(q.timer)
   if (q.resumeOf !== undefined) router.resumingIds.delete(q.resumeOf)
@@ -274,9 +310,13 @@ async function failSpawn(
   warnOrLog(router.logger, `${label} didn't start: ${reason}${forensicsPath ? `. Forensics: ${forensicsPath}` : ''}`, 'spawn')
   if (pane.length === 0) router.logger.log('  pane: no output')
   for (const line of pane) router.logger.log(`  pane | ${line}`)
-  const n = q.items.length
+  // Mode "keep": the queued messages wait with Retry / Drop, and nothing is said to be lost that is not.
+  const all = q.items.length
+  const left = await keepItems(router, q, 'start failed', `${label} did not start: ${reason}.${note}`, where)
+  if (left.length === 0 && all > 0) return
+  const n = left.length
   const lost = n === 0 ? '' : n === 1 ? " The message wasn't delivered." : ` ${n} messages weren't delivered.`
-  const first = q.items[0]?.m
+  const first = (left[0] ?? q.items[0])?.m
   await say(router, `${label} didn't start: ${reason}.${lost}${note}${where}`, first?.messageId, first ? inboundTarget(router, first) : {})
 }
 

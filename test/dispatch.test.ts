@@ -371,7 +371,7 @@ test('a message dropped by its button while it waits is not handed over', async 
   assert.equal(row(s, 10)?.state, 'dropped')
 })
 
-test('Send now while a session with other rights is connected: nothing is sent there, the message waits again with its buttons', async () => {
+test('Send now while a session with other rights is connected: nothing is sent there by itself, and the owner gets the route buttons', async () => {
   const s = newStore()
   const h = await run(s)
   const ses = await connect(h)
@@ -387,12 +387,12 @@ test('Send now while a session with other rights is connected: nothing is sent t
   await pass(h, 2 * SWEEP_MS)
   assert.deepEqual(got(h), [])
   assert.equal(row(s, 10)?.state, 'waiting')
-  assert.equal(row(s, 10)?.reason, 'not-connected')
+  assert.equal(row(s, 10)?.reason, 'needs-choice')
   assert.equal(said(h, 'Send it again'), 0, 'it is not refused')
-  assert.equal(said(h, 'other rights'), 1)
-  assert.equal(buttons(h, 'other rights').length, 2, 'its buttons are there again')
-  // Dropped by the new button: it ends there.
-  await h.chat.callback({ pressId: 'p2', data: buttons(h, 'other rights')[1] ?? '', message: 0, from: h.router.ownerId })
+  const rows = buttons(h, 'Which one?')
+  assert.ok(rows.some(d => d.startsWith('rt:s:')), 'the session can be picked')
+  // Dropped by the button under them: it ends there.
+  await h.chat.callback({ pressId: 'p2', data: rows.find(d => d.startsWith('lt:')) ?? '', message: 0, from: h.router.ownerId })
   assert.equal(row(s, 10)?.state, 'dropped')
 })
 

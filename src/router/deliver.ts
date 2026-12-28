@@ -1,5 +1,5 @@
 // Router inbound-to-session delivery: media download and transcription, the send to a live session, the startable folders.
-import { lstatSync, readdirSync, renameSync, rmSync, rmdirSync, unlinkSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, renameSync, rmSync, rmdirSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { chatLogRoot, currentTgConfig } from '../config.ts'
@@ -14,7 +14,9 @@ import { emit, errMsg } from './log.ts'
 import type { StoredFile } from '../brain/messages-types.ts'
 import { crashPoint } from './crashpoint.ts'
 import { canReceiveNow, mustWaitInOrder } from './dispatch.ts'
-import { WAIT_HELD, WAIT_NOT_CONNECTED } from './intake.ts'
+import { WAIT_DOWNLOAD, WAIT_HELD, WAIT_NOT_CONNECTED, WAIT_TRANSCRIPTION } from './intake.ts'
+import { keepFailed } from './keep.ts'
+import { askOwner } from './handlers/late.ts'
 import { flowOf, noteProblem, sessionRef, settle, settleNotDelivered } from './outcome.ts'
 import { SESSION_BACKEND, say, traceInbound } from './send.ts'
 import { inboundTarget, sendTarget } from './topics.ts'
@@ -83,7 +85,8 @@ export const INBOX_PRUNE_EVERY_MS = 6 * 60 * 60_000
 
 // Deletes the files under `dir` whose mtime is older than maxAgeMs, then the directories left empty that are older
 // than that too. `dir` itself stays. Returns how many files and directories were removed. Symlinks are removed as links.
-export function pruneInbox(dir: string, nowMs: number, maxAgeMs: number): number {
+// `keep` holds the paths that stay whatever their age: the files an open message still needs (mode "keep").
+export function pruneInbox(dir: string, nowMs: number, maxAgeMs: number, keep: ReadonlySet<string> = new Set()): number {
   const cutoff = nowMs - maxAgeMs
   let removed = 0
   let entries: string[]
@@ -97,17 +100,33 @@ export function pruneInbox(dir: string, nowMs: number, maxAgeMs: number): number
     const st = lstatSync(p)
     const old = st.mtimeMs < cutoff
     if (st.isDirectory()) {
-      removed += pruneInbox(p, nowMs, maxAgeMs)
+      removed += pruneInbox(p, nowMs, maxAgeMs, keep)
       if (old && readdirSync(p).length === 0) {
         rmdirSync(p)
         removed++
       }
-    } else if (old) {
+    } else if (old && !keep.has(p)) {
       unlinkSync(p)
       removed++
     }
   }
   return removed
+}
+
+// The files the open messages name (mode "keep": the audio of a failed transcription waits for Retry).
+function neededFiles(router: Router): Set<string> {
+  const intake = router.intake
+  if (!intake?.keeps) return new Set()
+  return new Set(intake.messages.open().flatMap((r) => r.files.map((f) => f.path)))
+}
+
+// Mode "keep": the audio of this voice note is on disk from an earlier try, and its row names it.
+function audioKept(router: Router, m: Inbound, dest: string): boolean {
+  const intake = router.intake
+  if (!intake?.keeps) return false
+  const id = intake.rowOf(m.intakeKeys ?? [])
+  const row = id === null ? null : intake.messages.get(id)
+  return row !== null && row.files.some((f) => f.path === dest) && existsSync(dest)
 }
 
 const inboxPruneStarted = new WeakSet<Router>()
@@ -120,7 +139,7 @@ export function startInboxPrune(router: Router): void {
   const root = router.store.inboxPath('')
   const run = (): void => {
     try {
-      pruneInbox(root, router.clock.now(), INBOX_KEEP_MS)
+      pruneInbox(root, router.clock.now(), INBOX_KEEP_MS, neededFiles(router))
     } catch (e) {
       router.logger.log(`inbox prune failed: ${errMsg(e)}`)
     }
@@ -156,6 +175,8 @@ async function failedDownload(router: Router, m: Inbound, e: unknown): Promise<v
 async function albumBody(router: Router, m: Inbound, routed: string, meta: Record<string, string>): Promise<string | null> {
   const paths: string[] = []
   const files: StoredFile[] = []
+  const keeps = router.intake?.keeps === true
+  const errors: unknown[] = []
   for (const item of m.album ?? []) {
     if (item.fileSize !== undefined && item.fileSize > MAX_INBOUND_BYTES) {
       await say(router, 'A file of the album is over the 20 MB Bot API limit; it was not delivered.', m.messageId, inboundTarget(router, m))
@@ -169,9 +190,13 @@ async function albumBody(router: Router, m: Inbound, routed: string, meta: Recor
       paths.push(f.dest)
       files.push({ path: f.dest, rel: f.rel, name, kind: item.kind })
     } catch (e) {
-      await failedDownload(router, m, e)
+      // Mode "keep": what is said waits for the end, since an album with no file through is kept, not failed.
+      if (keeps) errors.push(e)
+      else await failedDownload(router, m, e)
     }
   }
+  if (paths.length === 0 && errors.length > 0 && (await keepFailed(router, m, WAIT_DOWNLOAD, `Could not download: ${errMsg(errors[0])}.`))) return null
+  for (const e of errors) await failedDownload(router, m, e)
   if (paths.length === 0) return null
   router.intake?.noteFiles(m.intakeKeys ?? [], files)
   if (m.album?.[0]?.kind === 'photo') meta.image_path = paths[0]
@@ -192,9 +217,11 @@ export async function mediaBody(router: Router, m: Inbound, routed: string, meta
   try {
     if (m.kind === 'voice') {
       const dest = voiceInboxPath(router, m)
-      await download(router, m.fileRef, dest)
+      // A Retry uses the audio that was kept; else it is downloaded (again).
+      if (!audioKept(router, m, dest)) await download(router, m.fileRef, dest)
       router.intake?.noteFiles(m.intakeKeys ?? [], [{ path: dest, rel: null, name, kind: 'voice' }])
       let echo: VoiceEcho | null
+      let kept = false
       try {
         crashPoint('prepare:transcribe-mid')
         echo = await transcribeVoice(router, m, dest)
@@ -202,12 +229,15 @@ export async function mediaBody(router: Router, m: Inbound, routed: string, meta
         router.intake?.noteFiles(m.intakeKeys ?? [], [], echo?.raw ?? null)
       } catch (e) {
         emit('warn', 'voice', `transcription failed: ${errMsg(e)}`)
+        // Mode "keep": the message waits with its audio, and the owner gets Retry / Drop.
+        kept = await keepFailed(router, m, WAIT_TRANSCRIPTION, `Could not transcribe: ${errMsg(e)}.`)
+        if (kept) return null
         noteProblem(m, 'transcription failed')
         await say(router, `transcription failed: ${errMsg(e)}`, m.messageId, inboundTarget(router, m))
         return null
       } finally {
         // The transcript is all that goes on; the note path downloads the file again if it needs it.
-        rmSync(dest, { force: true })
+        if (!kept) rmSync(dest, { force: true })
       }
       if (!echo) {
         await say(router, 'no speech detected; not delivered.', m.messageId, inboundTarget(router, m))
@@ -234,6 +264,7 @@ export async function mediaBody(router: Router, m: Inbound, routed: string, meta
     meta.file_name = name
     return routed || `(${m.kind}: ${name})`
   } catch (e) {
+    if (await keepFailed(router, m, WAIT_DOWNLOAD, `Could not download: ${errMsg(e)}.`)) return null
     await failedDownload(router, m, e)
     return null
   }
@@ -355,7 +386,9 @@ async function keep(router: Router, s: Session, m: Inbound, p: Prepared, woken: 
   }
   // The reaction is not followed for the session: the hand-over sets the next one.
   router.chat.react(m.messageId, 'held').catch(() => {})
-  await say(router, keptLine(s), m.messageId, inboundTarget(router, m))
+  // A message the owner sent on has no age limit any more, so no question comes by itself: its line has a Drop button.
+  if (row.lateOk) await askOwner(router, row, m, `${keptLine(s)} It goes however late that is.`, { dropOnly: true })
+  else await say(router, keptLine(s), m.messageId, inboundTarget(router, m))
   return false
 }
 

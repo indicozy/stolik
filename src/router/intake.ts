@@ -67,9 +67,20 @@ export const WAIT_CHOICE = 'waiting for a session choice'
 export const WAIT_HELD = 'held by gate'
 // Mode "keep": the session cannot take the message now, and it goes on when the session is back (dispatch.ts).
 export const WAIT_NOT_CONNECTED = 'kept: not connected'
+// Mode "keep": a failure the owner ends with Retry / Drop (spawn.ts, deliver.ts).
+export const WAIT_START_FAILED = 'kept: start failed'
+export const WAIT_TRANSCRIPTION = 'kept: transcription failed'
+export const WAIT_DOWNLOAD = 'kept: download failed'
 const WAITS: Record<string, WaitReason> = {
   [WAIT_STARTING]: 'starting', [WAIT_CHOICE]: 'needs-choice', [WAIT_HELD]: 'held', [WAIT_NOT_CONNECTED]: 'not-connected',
+  [WAIT_START_FAILED]: 'start-failed', [WAIT_TRANSCRIPTION]: 'transcription-failed', [WAIT_DOWNLOAD]: 'download-failed',
 }
+// The wait a `queued` outcome with this reason stands for, as the store names it.
+export function waitOf(reason: string): WaitReason | undefined {
+  return WAITS[reason]
+}
+// Waits that begin where the row is: nothing was routed, so the row is not moved on first.
+const FAILURES: ReadonlySet<WaitReason> = new Set<WaitReason>(['start-failed', 'transcription-failed', 'download-failed'])
 
 // The outcome of a row that was open when the router stopped.
 const CUT_OFF = 'restart'
@@ -283,6 +294,10 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
         if (moveTo(id, 'routed', target)?.state === 'routed') store.apply(id, { event: { t: 'handed', repeat: f.repeat === true } }, deps.now())
       } else if (outcome === 'queued') {
         if (wait === undefined) throw new Error(`no wait reason for "${f.reason}"`)
+        if (FAILURES.has(wait)) {
+          failed(id, wait, f)
+          return
+        }
         moveTo(id, wait === 'needs-choice' ? 'prepared' : 'routed', target)
         if (wait === 'starting') {
           const m = store.get(id)?.payload
@@ -308,6 +323,25 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
       const state = store.get(id)?.state
       if (state !== undefined && SETTLED.has(state) && keys[0] !== undefined) rows.delete(keys[0])
     })
+  }
+
+  // A failure the owner ends with a tap. A start that failed keeps the folder and the rights it was meant for, and the text
+  // the session was to get, so Retry starts the same thing.
+  function failed(id: number, wait: WaitReason, f: OutcomeNote): void {
+    const now = deps.now()
+    if (wait === 'start-failed') {
+      if (store.get(id)?.state === 'received') store.apply(id, { event: { t: 'prepared' } }, now)
+      const row = store.get(id)
+      if (row?.state === 'waiting' && row.reason === 'needs-choice' && f.target) store.apply(id, { event: { t: 'routed', target: f.target } }, now)
+      const m = store.get(id)?.payload
+      store.patch(id, {
+        ...(f.target ? { target: f.target } : {}),
+        ...(f.content !== undefined && m && !('pressId' in m) ? { payload: { ...m, text: f.content } } : {}),
+      }, now)
+    }
+    // A routed row fails its start by way of the start it was to get: the state rules know no other way there.
+    if (wait === 'start-failed' && store.get(id)?.state === 'routed') store.wait(id, 'starting', f.target?.name ?? null, now)
+    store.wait(id, wait, f.target?.name ?? null, now)
   }
 
   // The router is done with an update: a row that waits stays open with its reason, and any other row ends here.

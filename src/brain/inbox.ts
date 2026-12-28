@@ -12,8 +12,11 @@ const SETTLED: ReadonlySet<InboxState> = new Set(['handed', 'refused', 'expired'
 
 // Reasons a wait event may set, per state it can start from.
 const WAIT_FROM_RECEIVED: ReadonlySet<WaitReason> = new Set(['download-failed', 'transcription-failed', 'locked', 'rate-limit'])
-const WAIT_FROM_PREPARED: ReadonlySet<WaitReason> = new Set(['locked', 'rate-limit', 'needs-choice'])
-const WAIT_FROM_ROUTED: ReadonlySet<WaitReason> = new Set(['starting', 'not-connected', 'backend-down', 'quota', 'held', 'needs-choice'])
+// A start may be refused before it begins, and a file may fail after the text was prepared (mode "keep").
+const WAIT_FROM_PREPARED: ReadonlySet<WaitReason> = new Set(['locked', 'rate-limit', 'needs-choice', 'start-failed', 'download-failed', 'transcription-failed'])
+const WAIT_FROM_ROUTED: ReadonlySet<WaitReason> = new Set([
+  'starting', 'not-connected', 'backend-down', 'quota', 'held', 'needs-choice', 'download-failed', 'transcription-failed',
+])
 // A wait on a waiting row may replace its reason by one of these.
 const WAIT_REPLACE: ReadonlySet<WaitReason> = new Set([
   'locked', 'rate-limit', 'needs-choice', 'held', 'not-connected', 'backend-down', 'quota', 'download-failed', 'transcription-failed',

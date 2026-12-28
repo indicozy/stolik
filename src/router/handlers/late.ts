@@ -1,6 +1,7 @@
 // The buttons under a message that a restart left to the owner (replay.ts): Send now, Run again or Retry, and Drop. A tap
 // is taken once: the claim and the change of the message are one write, so a restart cannot take the tap twice.
 import { randomBytes } from 'node:crypto'
+import { rmSync } from 'node:fs'
 import type { ButtonPress, Inbound, MessageId } from '../../brain/chat-types.ts'
 import { ASK_EXPIRE_MS } from '../../brain/inbox.ts'
 import type { ButtonRow, InboxRow } from '../../brain/messages-types.ts'
@@ -9,6 +10,9 @@ import { errMsg } from '../log.ts'
 import { goOnLate, inboundOf } from '../replay.ts'
 import { logOutgoing, say } from '../send.ts'
 import type { Rows } from '../state.ts'
+import type { Prepared } from '../shared.ts'
+import { deliverable } from '../deliver.ts'
+import { askWhichWith } from './route.ts'
 import { inboundTarget } from '../topics.ts'
 
 // Callback data: lt:<12 hex digits of the button's ref>:<s or d>. Telegram allows 64 bytes; this is 18.
@@ -23,7 +27,7 @@ export function parseLateCallback(data: string): LateTap | null {
 // The label of the go-on button, by why the message waits for the owner.
 export function goLabel(row: InboxRow): string {
   if (row.reason === 'interrupted') return 'Run again'
-  if (row.reason === 'start-failed') return 'Retry'
+  if (row.reason === 'start-failed' || row.reason === 'transcription-failed' || row.reason === 'download-failed') return 'Retry'
   return 'Send now'
 }
 
@@ -37,14 +41,15 @@ const CUT_OFF_TEXT = 'A restart cut off your answer to a question. It may or may
 // Tells the owner about a message that does not go on by itself, with its buttons. The button is recorded only after the
 // notice went out: a notice that failed is asked again at the next start.
 // A cut-off answer is not offered again: the owner is told, with no buttons, and the row ends as dropped.
-export async function askOwner(router: Router, row: InboxRow, m: Inbound, text: string): Promise<void> {
+export async function askOwner(router: Router, row: InboxRow, m: Inbound, text: string, opts: { dropOnly?: boolean } = {}): Promise<void> {
   const messages = router.intake?.messages
   if (!messages) return
   const cut = row.step !== null && ANSWER_STEPS.has(row.step)
   const ref = randomBytes(6).toString('hex')
   const label = goLabel(messages.get(row.id) ?? row)
   const to = inboundTarget(router, m)
-  const rows: Rows = [[{ text: label, data: `lt:${ref}:s` }, { text: 'Drop', data: `lt:${ref}:d` }]]
+  // `dropOnly`: the message goes on by itself, so there is nothing to send now.
+  const rows: Rows = [[...(opts.dropOnly ? [] : [{ text: label, data: `lt:${ref}:s` }]), { text: 'Drop', data: `lt:${ref}:d` }]]
   const shown = cut ? CUT_OFF_TEXT : text
   let messageId: MessageId
   try {
@@ -82,7 +87,7 @@ export async function onLateCallback(router: Router, cb: ButtonPress, tap: LateT
   const id = b.inboxId
   const row = messages.get(id)
   if (!row) return answer('Already handled.')
-  const payload = b.payload as { rowId: number; text: string }
+  const payload = b.payload as { rowId: number; text: string; routeId?: string }
   const now = router.clock.now()
   let taken = false
   try {
@@ -107,7 +112,33 @@ export async function onLateCallback(router: Router, cb: ButtonPress, tap: LateT
   messages.finishButton(b.id, tap.action === 'drop' ? 'dropped' : 'sent', now)
   answer(tap.action === 'drop' ? 'Dropped' : undefined)
   if (b.messageId !== null) await router.chat.editRows(b.messageId, `${payload.text}\n\n${mark}`, []).catch(() => {})
+  if (tap.action === 'drop') {
+    // The audio that was kept for a Retry goes with the message, and so do the route buttons shown for it.
+    dropFiles(row)
+    if (payload.routeId !== undefined) router.routePending.delete(payload.routeId)
+  }
   if (tap.action === 'send') goOnLate(router, row)
+}
+
+// The kept audio of a message that ended without a transcript.
+function dropFiles(row: InboxRow): void {
+  for (const f of row.files) if (f.kind === 'voice') rmSync(f.path, { force: true })
+}
+
+// The route buttons for a message the owner sent on and that has no session it may go to by itself (replay.ts), with a
+// Drop button in the same keyboard. The owner's pick names the session: the router guesses nothing.
+export async function offerRoute(router: Router, row: InboxRow, m: Inbound, prepared: Prepared): Promise<void> {
+  const messages = router.intake?.messages
+  if (!messages) return
+  const ref = randomBytes(6).toString('hex')
+  const asked = await askWhichWith(router, deliverable(router), m, prepared, [[{ text: 'Drop', data: `lt:${ref}:d` }]])
+  if (!asked) return
+  const now = router.clock.now()
+  messages.button({
+    kind: 'late', ref, messageId: asked.messageId, dm: inboundTarget(router, m).dm === true, inboxId: row.id, outboxId: null,
+    payload: { rowId: row.id, text: asked.text, routeId: asked.id }, expiresAt: now + ASK_EXPIRE_MS,
+  }, now)
+  router.intake?.noteAsked(row.id)
 }
 
 const EXPIRED_TEXT = 'Not sent: nobody chose within 24 hours.'
@@ -129,6 +160,7 @@ export function expireLate(router: Router, now: number): void {
     if (row.state !== 'waiting' || row.askedAt === null || now - row.askedAt < ASK_EXPIRE_MS) continue
     try {
       messages.apply(row.id, { event: { t: 'expire' } }, now)
+      dropFiles(row)
       const b = live.find((x) => x.inboxId === row.id)
       if (b) messages.voidButton(b.id, now)
       if (b && b.messageId !== null) void router.chat.editKeyboard?.(b.messageId, [], { dm: b.dm }).catch(() => {})

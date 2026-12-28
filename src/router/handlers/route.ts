@@ -301,23 +301,30 @@ export async function forwardPlain(router: Router, s: Session, m: Inbound, prepa
 
 // The buttons for a plain message: the open sessions (most recently active first), New…, quick, read, web. With no live
 // session: New… and the modes only.
-export async function askWhich(router: Router, sessions: Session[], m: Inbound, prepared: Prepared): Promise<void> {
+// `more` are rows added under the buttons (the Drop of a kept message, handlers/late.ts). Returns the pending id and the
+// message with the buttons, or null when it could not be sent.
+export async function askWhichWith(router: Router, sessions: Session[], m: Inbound, prepared: Prepared, more: Rows = []): Promise<{ id: string; messageId: MessageId; text: string } | null> {
   const ordered = askOrder(sessions)
   // The message waits for the owner's tap: an open session, or New… when there is none.
   settle(router, m, 'queued', { reason: WAIT_CHOICE })
   const id = newRouteId()
   const text = ordered.length > 0 ? ASK_TEXT : NO_SESSION_TEXT
-  const rows = ordered.length > 0 ? routeRows(id, ordered) : idleRows(id)
+  const rows = [...(ordered.length > 0 ? routeRows(id, ordered) : idleRows(id)), ...more]
   const messageId = await router.chat
     .sendText(text, { replyTo: m.messageId, ...inboundTarget(router, m), rows })
     .catch((e) => {
       router.logger.log(`ask reply failed: ${errMsg(e)}`)
       return null
     })
-  if (messageId === null) return
+  if (messageId === null) return null
   putRoutePending(router, id, {
     m, prepared, mode: 'ask', messageId, text, candidates: ordered, folders: [], folder: null, createdAt: router.clock.now(),
   })
+  return { id, messageId, text }
+}
+
+export async function askWhich(router: Router, sessions: Session[], m: Inbound, prepared: Prepared): Promise<void> {
+  await askWhichWith(router, sessions, m, prepared)
 }
 
 // `new <project>:` (or `new:` alone). A named project goes straight to [Read-only] [Full]; no name opens the folder picker.
