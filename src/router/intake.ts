@@ -12,7 +12,8 @@ import type { Inbound, IntakeFn } from '../brain/chat-types.ts'
 import { crashPoint } from './crashpoint.ts'
 
 // shadow: what happens to each update is only written down. on: a start also goes on with what the last run left open.
-export type IntakeMode = 'off' | 'shadow' | 'on'
+// keep: as on, and a message that cannot be delivered now waits for its session (dispatch.ts) instead of being refused.
+export type IntakeMode = 'off' | 'shadow' | 'on' | 'keep'
 
 // An open row at start, after the restart was noted on it, and what is to be done with it.
 export type Recovered = { row: InboxRow; action: ReturnType<typeof atRestart> }
@@ -42,6 +43,8 @@ export type Intake = {
   endOldRows: () => number
   // Whether a start goes on with the rows of the last run.
   replays: boolean
+  // Whether a message that cannot be delivered now is kept and sent when it can be (dispatch.ts).
+  keeps: boolean
   // Claims the open rows of the last run (an update sent again is then known) and says what each one needs. A tap is never
   // done again: it ends here.
   // A gap (another version ran in between, see replay.ts) is passed to atRestart: an open row is then not sent by itself.
@@ -353,5 +356,5 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
     guarded([`row ${id}`], 'the notice', () => { store.patch(id, { askedAt: deps.now() }, deps.now()) })
   }
 
-  return { replays: mode === 'on', messages: store, recover, noteAlbum, noteWait, noteAsked, intake, notePrepared, noteStep, noteFiles, noteOutcome, settle, endOldRows, close: () => store.close() }
+  return { replays: mode === 'on' || mode === 'keep', keeps: mode === 'keep', messages: store, recover, noteAlbum, noteWait, noteAsked, intake, notePrepared, noteStep, noteFiles, noteOutcome, settle, endOldRows, close: () => store.close() }
 }

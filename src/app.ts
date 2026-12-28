@@ -151,7 +151,7 @@ function openMessageIntake(
     if (store === null) return undefined
     for (const n of store.notices) say(n)
     const intake = makeIntake(store, { now: () => Date.now(), log, notice: say, alert: logWarn, fatal }, mode)
-    if (mode !== 'on') intake.endOldRows()
+    if (!intake.replays) intake.endOldRows()
     return intake
   } catch (e) {
     logWarn(`message store not opened: ${errMsg(e)}`)
