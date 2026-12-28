@@ -13,7 +13,8 @@ export type Decision = { hold: false; reason: string } | { hold: true; reason: s
 
 export type DecideInput = {
   backendSessionId: string | null
-  analysis: { contextTokens: number; lastAt: number } | null
+  // armedCold: a keep-warm was switched on while the cache was cold, after the last turn (see transcript.ts).
+  analysis: { contextTokens: number; lastAt: number; armedCold?: boolean } | null
   now: number
   // When the owner last released a message of this session (epoch ms), or undefined.
   releasedAt: number | undefined
@@ -35,9 +36,11 @@ export function decide(input: DecideInput): Decision {
   if (input.analysis === null) return pass('no usable transcript')
   const { contextTokens, lastAt } = input.analysis
   // An open window passes only when the session's process started before the last turn, so the cache was warm at that
-  // turn. An unknown start gets no bypass: the normal rule below applies.
+  // turn. An unknown start gets no bypass: the normal rule below applies. A window switched on while the cache was cold
+  // (armedCold) never passes: the mod's answer said so, and the window does not warm the cache back.
   const windowOpen = input.warmUntil != null && input.now < input.warmUntil
-  if (windowOpen && input.startedAt != null && input.startedAt <= lastAt) return pass('kept warm')
+  const armedCold = input.analysis.armedCold === true
+  if (windowOpen && !armedCold && input.startedAt != null && input.startedAt <= lastAt) return pass('kept warm')
   if (contextTokens < BIG_CTX) return pass('context is small')
   const idleMs = input.now - lastAt
   if (idleMs < CACHE_TTL_MIN * MIN) return pass('cache is still warm')

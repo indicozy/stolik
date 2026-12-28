@@ -53,6 +53,13 @@ test('an open keep-warm window passes only when the process started before the l
   assert.equal(decide({ ...open, warmUntil: NOW - MIN, startedAt: NOW - 200 * MIN }).hold, true, 'an expired window holds')
 })
 
+test('an open window does not pass a switch-on that was made while the cache was cold', () => {
+  const open = { ...base, warmUntil: NOW + MIN, startedAt: NOW - 200 * MIN }
+  assert.deepEqual(decide({ ...open, analysis: { ...big(125), armedCold: false } }), { hold: false, reason: 'kept warm' }, 'a warm switch-on passes')
+  assert.equal(decide({ ...open, analysis: { ...big(125), armedCold: true } }).hold, true, 'a cold switch-on holds: the window is not kept warm')
+  assert.equal(decide({ ...open, analysis: { ...big(125) } }).hold, false, 'no armed flag read: the window passes as before')
+})
+
 test('a release of this session in the last 10 minutes lets its follow-ups through; after 10 minutes it holds again', () => {
   assert.equal(decide({ ...base, analysis: big(125), releasedAt: NOW - 9 * MIN - 59_000 }).hold, false)
   assert.equal(decide({ ...base, analysis: big(125), releasedAt: NOW - 10 * MIN }).hold, true)

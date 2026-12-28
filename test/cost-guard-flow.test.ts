@@ -4,7 +4,7 @@
 import './helpers/isolate.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { makeGuard, type GuardHost } from '../src/addons/cost-guard/guard.ts'
@@ -144,6 +144,44 @@ test('the gate passes an expired cache while the keep-warm window is open, and h
     assert.deepEqual(await ended.guard.gate(ended.gateReq('tg:71')), { hold: true })
   } finally {
     ended.cleanup()
+  }
+})
+
+// The keep-warm line the mod leaves in the transcript, appended after the session's last assistant entry.
+const keepwarmLine = (at: number, cold: boolean) => JSON.stringify({
+  type: 'system',
+  subtype: 'local_command',
+  timestamp: new Date(at).toISOString(),
+  content: `<local-command-stdout>cache-tax: keepwarm on for 8h00m. ${cold ? 'The cache is cold now, so the first ping comes 50m after the next turn.' : 'The next ping comes 50m after the last turn.'}</local-command-stdout>`,
+}) + '\n'
+
+test('a keep-warm switched on while the cache was cold holds the message; a warm switch-on passes; a turn after the cold one passes', async () => {
+  // The last turn ended 125 minutes ago; the process started 200 minutes ago and the window is open.
+  const cold = setup({ idleMin: 125, warmUntil: NOW0 + 30 * MIN, startedAt: NOW0 - 200 * MIN })
+  try {
+    appendFileSync(transcriptPath(cold.home, cold.cwd, 'sess-1') as string, keepwarmLine(NOW0 - 124 * MIN, true))
+    assert.deepEqual(await cold.guard.gate(cold.gateReq('tg:90')), { hold: true }, 'the cold switch-on is not kept warm')
+    await cold.guard.idle()
+  } finally {
+    cold.cleanup()
+  }
+  const warm = setup({ idleMin: 125, warmUntil: NOW0 + 30 * MIN, startedAt: NOW0 - 200 * MIN })
+  try {
+    appendFileSync(transcriptPath(warm.home, warm.cwd, 'sess-1') as string, keepwarmLine(NOW0 - 124 * MIN, false))
+    assert.deepEqual(await warm.guard.gate(warm.gateReq('tg:91')), { hold: false }, 'a warm switch-on passes')
+  } finally {
+    warm.cleanup()
+  }
+  const turn = setup({ idleMin: 125, warmUntil: NOW0 + 30 * MIN, startedAt: NOW0 - 200 * MIN })
+  try {
+    const path = transcriptPath(turn.home, turn.cwd, 'sess-1') as string
+    appendFileSync(path, keepwarmLine(NOW0 - 124 * MIN, true))
+    // A new turn after the cold switch-on: its context is big and its cache idle 100 minutes, so the window passes it.
+    const at = new Date(NOW0 - 100 * MIN).toISOString()
+    appendFileSync(path, JSON.stringify({ type: 'assistant', timestamp: at, message: { usage: { input_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 154_000 } } }) + '\n')
+    assert.deepEqual(await turn.guard.gate(turn.gateReq('tg:92')), { hold: false }, 'a new turn clears the cold flag')
+  } finally {
+    turn.cleanup()
   }
 })
 

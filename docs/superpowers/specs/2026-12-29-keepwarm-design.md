@@ -26,6 +26,13 @@ result. (3) Only switch the mod on: stolik's idle close would still end the sess
    The check sits after the transcript analysis, because it needs the last turn. Known gap: a PC suspend longer than an
    hour inside a window lets one cold message through, since the process start is older than the last turn while the cache
    has expired.
+   A window switched on while the cache is already cold does not pass. The mod's answer to `/keepwarm` then says "The cache
+   is cold now" (in a local command's output in the transcript). `analyze()` sets `armedCold` when such an answer comes
+   after the last main-chain assistant entry. A later answer without the sentence does not clear it; only a new turn does.
+   With `armedCold`, `decide()` gives no "kept warm" pass, and the normal rule applies. The sentence in an assistant or
+   user message is ignored.
+   Known gap: the mod's spend limit ("Ping floor") can stop pings in a long window while the window stays open. It does not
+   apply to models the mod has no price for, such as Opus 5.6 in version 2.4.2, so there the pings continue.
 4. **`/keepwarm [length|status]`** in a folder topic, or in General like `/close` (a reply). Length is `90m`, `8h`, `2h30m`, from
    1 minute to 24 hours. Bare means status. stolik types the command in the session's tmux pane and relays the mod's answer.
    - Only a claude session in tmux. Refused, with the reason, when the session is in a turn or its prompt holds unsent

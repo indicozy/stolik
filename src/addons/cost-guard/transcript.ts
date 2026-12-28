@@ -8,7 +8,11 @@ export const TAIL_BYTES = 2_000_000
 // The usage fields that make up a turn's context (what the model re-reads).
 const CTX_KEYS = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'] as const
 
-export type Analysis = { contextTokens: number; lastAt: number }
+// armedCold: a keep-warm switched on while the cache was already cold (the mod's answer says so) came after the last turn.
+export type Analysis = { contextTokens: number; lastAt: number; armedCold: boolean }
+
+// The sentence the cache-tax mod writes, in its answer to /keepwarm, when the cache is cold at the switch-on.
+const COLD_SENTENCE = 'The cache is cold now'
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 
@@ -47,10 +51,13 @@ export function readTail(path: string, bytes: number = TAIL_BYTES): string[] | n
 
 // The context and the time of the last main-chain assistant entry with usage. Null when there is none, when a compaction
 // came after it (the context is gone), or when its timestamp is missing or unreadable. Sidechain (subagent) entries are
-// ignored. A line that is not a JSON object is skipped.
+// ignored. A line that is not a JSON object is skipped. armedCold is set when a local command's answer with the cold
+// sentence came after the last main-chain assistant entry; a later answer without it does not clear it, a new turn does.
 export function analyze(lines: readonly string[]): Analysis | null {
   let last: { usage: Record<string, unknown>; timestamp: unknown; index: number } | null = null
   let compactIndex = -1
+  let lastTurnIndex = -1
+  let coldIndex = -1
   for (let i = 0; i < lines.length; i++) {
     if (lines[i].trim() === '') continue
     let obj: unknown
@@ -61,12 +68,16 @@ export function analyze(lines: readonly string[]): Analysis | null {
     }
     if (!isObj(obj)) continue
     if (obj.type === 'assistant' && obj.isSidechain !== true) {
+      lastTurnIndex = i
       const usage = isObj(obj.message) ? obj.message.usage : undefined
       if (isObj(usage)) last = { usage, timestamp: obj.timestamp, index: i }
     } else if (obj.type === 'system' && obj.subtype === 'compact_boundary') {
       compactIndex = i
+    } else if (obj.type === 'system' && obj.subtype === 'local_command' && typeof obj.content === 'string' && obj.content.includes(COLD_SENTENCE)) {
+      coldIndex = i
     }
   }
+  const armedCold = coldIndex > lastTurnIndex
   if (last === null || compactIndex > last.index) return null
   const lastAt = typeof last.timestamp === 'string' ? Date.parse(last.timestamp) : NaN
   if (!Number.isFinite(lastAt)) return null
@@ -74,7 +85,7 @@ export function analyze(lines: readonly string[]): Analysis | null {
     const v = last!.usage[k]
     return sum + (typeof v === 'number' && Number.isFinite(v) ? v : 0)
   }, 0)
-  return { contextTokens, lastAt }
+  return { contextTokens, lastAt, armedCold }
 }
 
 // The analysis of a transcript file, or null when it cannot be read or has no usable entry.
