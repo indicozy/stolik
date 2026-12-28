@@ -15,7 +15,7 @@ import type { StoredFile } from '../brain/messages-types.ts'
 import { crashPoint } from './crashpoint.ts'
 import { canReceiveNow, mustWaitInOrder } from './dispatch.ts'
 import { WAIT_HELD, WAIT_NOT_CONNECTED } from './intake.ts'
-import { noteProblem, sessionRef, settle, settleNotDelivered } from './outcome.ts'
+import { flowOf, noteProblem, sessionRef, settle, settleNotDelivered } from './outcome.ts'
 import { SESSION_BACKEND, say, traceInbound } from './send.ts'
 import { inboundTarget, sendTarget } from './topics.ts'
 import { MAX_INBOUND_BYTES, notConnected, metaSafe, type Prepared } from './shared.ts'
@@ -338,9 +338,21 @@ export function keptLine(s: Pick<Session, 'name'>): string {
 // Mode "keep": the session cannot take the message now, so its row waits with the session as its target and with what the
 // session will get. The owner is told once: a message that waits again after a wake (`woken`) was told about already.
 async function keep(router: Router, s: Session, m: Inbound, p: Prepared, woken: boolean): Promise<false> {
-  router.intake?.notePrepared(m.intakeKeys ?? [], p)
+  const intake = router.intake
+  const keys = m.intakeKeys ?? []
+  intake?.notePrepared(keys, p)
   settle(router, m, 'queued', { session: s.name, reason: WAIT_NOT_CONNECTED, target: sessionRef(s) })
+  // The dispatcher looks at the row itself, and it has told the owner before.
   if (woken) return false
+  // The owner is promised only what the store holds. A message without a row that waits now (it has no row, or the store
+  // refused the wait) is not kept: it ends as it does without this mode.
+  const id = intake?.rowOf(keys) ?? null
+  const row = id === null ? null : intake?.messages.get(id) ?? null
+  if (flowOf(m) === undefined || row?.state !== 'waiting' || row.reason !== 'not-connected') {
+    settle(router, m, 'failed', { session: s.name, reason: 'not connected' })
+    await say(router, notConnected(s), m.messageId, inboundTarget(router, m))
+    return false
+  }
   // The reaction is not followed for the session: the hand-over sets the next one.
   router.chat.react(m.messageId, 'held').catch(() => {})
   await say(router, keptLine(s), m.messageId, inboundTarget(router, m))
@@ -350,9 +362,9 @@ async function keep(router: Router, s: Session, m: Inbound, p: Prepared, woken: 
 // `woken`: the message comes from the dispatcher (dispatch.ts), which keeps the order itself.
 export async function send(router: Router, s: Session, m: Inbound, p: Prepared, opts: { bypassGate?: boolean; repeat?: boolean; woken?: boolean } = {}): Promise<boolean> {
   const keeps = router.intake?.keeps === true
-  // In mode "keep" a message does not overtake an older one that waits for this session: it waits too. A message that
-  // skips the gate (the owner released it, or a restart gives it again) was on its way before: it is not put back.
-  if (keeps && !opts.woken && !opts.bypassGate && mustWaitInOrder(router, s, m)) return keep(router, s, m, p, false)
+  // In mode "keep" a message does not overtake an older one that waits for this session: it waits too. That holds for a
+  // message the owner released from a hold as well: order comes first, and the dispatcher hands it over in its turn.
+  if (keeps && !opts.woken && mustWaitInOrder(router, s, m)) return keep(router, s, m, p, false)
   if (keeps ? !canReceiveNow(router, s) : !router.agentFor(s.key).isConnected(s.key)) {
     if (keeps) return keep(router, s, m, p, opts.woken === true)
     settle(router, m, 'failed', { session: s.name, reason: 'not connected' })

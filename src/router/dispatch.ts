@@ -103,10 +103,12 @@ export function mustWaitInOrder(router: Router, s: Session, m: Inbound): boolean
   const intake = router.intake
   if (!intake?.keeps) return false
   const st = stateOf(router)
-  if (st.running.has(s)) return true
+  // A message that cannot be kept (it has no row, or its outcome is not followed) is not made to wait: it would be lost.
   const own = intake.rowOf(m.intakeKeys ?? [])
+  if (own === null || flowOf(m) === undefined) return false
+  if (st.running.has(s)) return true
   const now = router.clock.now()
-  return intake.messages.open().some((r) => (own === null || r.id < own) && waitsAhead(router, st, r, s, now))
+  return intake.messages.open().some((r) => r.id < own && waitsAhead(router, st, r, s, now))
 }
 
 // A session registered with a start's token, and its queue is flushed in a moment: until then (and until `done` is

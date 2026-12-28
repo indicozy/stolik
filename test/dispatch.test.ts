@@ -371,6 +371,44 @@ test('a message dropped by its button while it waits is not handed over', async 
   assert.equal(row(s, 10)?.state, 'dropped')
 })
 
+test('Send now while a session with other rights is connected: nothing is sent there, the message waits again with its buttons', async () => {
+  const s = newStore()
+  const h = await run(s)
+  const ses = await connect(h)
+  ses.startedWith = { profile: 'claude', readOnly: true }
+  h.away.add(String(ses.key))
+  await to(h, 'read only please', 10)
+  await pass(h, AUTO_DELIVER_MS + SWEEP_MS)
+  const [sendNow] = buttons(h, 'still not connected')
+  // The same process is back with write rights.
+  ses.startedWith = { profile: 'claude', readOnly: false }
+  await back(h, ses)
+  await h.chat.callback({ pressId: 'p1', data: sendNow ?? '', message: 0, from: h.router.ownerId })
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h), [])
+  assert.equal(row(s, 10)?.state, 'waiting')
+  assert.equal(row(s, 10)?.reason, 'not-connected')
+  assert.equal(said(h, 'Send it again'), 0, 'it is not refused')
+  assert.equal(said(h, 'other rights'), 1)
+  assert.equal(buttons(h, 'other rights').length, 2, 'its buttons are there again')
+  // Dropped by the new button: it ends there.
+  await h.chat.callback({ pressId: 'p2', data: buttons(h, 'other rights')[1] ?? '', message: 0, from: h.router.ownerId })
+  assert.equal(row(s, 10)?.state, 'dropped')
+})
+
+test('an edit that cannot be handed over is not said to be kept: it has no row that waits', async () => {
+  const s = newStore()
+  const h = await run(s)
+  await connect(h)
+  await to(h, 'first text', 10)
+  assert.deepEqual(got(h), ['first text'])
+  h.agent.sendToSession = () => false
+  await h.chat.inbound(textFrom('final text', { kind: 'edited', messageId: tgMsg(10) }))
+  assert.equal(said(h, 'I keep your message'), 0)
+  assert.equal(said(h, OLD), 1)
+  assert.equal(s.open().filter(r => r.state === 'waiting').length, 0, 'nothing waits')
+})
+
 for (const mode of ['shadow', 'on'] as const) {
   test(`with inbox "${mode}" a message for a session that is not connected is refused with the old text and ends as failed`, async () => {
     const s = newStore()
