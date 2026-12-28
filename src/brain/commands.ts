@@ -6,6 +6,7 @@ export const BOT_COMMANDS: ReadonlyArray<{ command: string; description: string 
   { command: 'resume', description: 'Continue an ended session' },
   { command: 'oc', description: 'Attach an older opencode session' },
   { command: 'close', description: 'Close a session: in its topic, as a reply, or /close <name>' },
+  { command: 'keepwarm', description: 'Keep a session warm: /keepwarm [length|status]' },
   { command: 'usage', description: 'Mode runs, cost and quota pace' },
   { command: 'model', description: 'Model new sessions start with: /model [name|default]' },
   { command: 'addons', description: 'List, enable or disable addons' },

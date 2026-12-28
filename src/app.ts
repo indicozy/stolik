@@ -52,6 +52,7 @@ import type { DebugMl } from './brain/observe.ts'
 import { currentTrace, newTraceId, runTraced } from './brain/observe.ts'
 import type { DebugExtras } from './router/handlers/debug.ts'
 import { killTmuxSession } from './adapters/tmux.ts'
+import { sendKeepwarm } from './adapters/keepwarm.ts'
 import { PairingControl } from './router/pairing-control.ts'
 
 // The brain's clock: real timers and the wall clock. Each timer runs its callback in a trace: the flow that set it, or a
@@ -423,6 +424,8 @@ export async function buildRouter(cfg: Config, fatal: (reason: string) => void =
       }
       return killTmuxSession(name)
     },
+    // A `/keepwarm` command typed in the chat, sent to the session's terminal (adapters/keepwarm.ts).
+    sendKeepwarm: (tmux, cwd, sessionId, command) => sendKeepwarm(home, { tmux, cwd, sessionId }, command),
   })
   // Pairing (plan 0e): the adapter hands private texts from non-owners to the pairing control; a confirmed sender becomes
   // the owner here and in the adapter, with no restart.

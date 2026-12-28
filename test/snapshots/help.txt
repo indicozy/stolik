@@ -3,6 +3,7 @@ stolik commands (send them in General):
 /to <name> <text>: send to a session, or start one in a trusted folder
 /resume: continue an ended session (live ones are listed too); in a topic: that folder only
 /close: close a session (in its topic, as a swipe-reply, or /close <name>); /resume brings it back
+/keepwarm [length|status]: keep a session's cache warm for 1 minute to 24 hours (90m, 8h, 2h30m); in a folder topic, or as a swipe-reply
 /oc: pick an older opencode desk session to attach (in a folder topic, that folder's)
 /usage: mode runs and cost today and this week, with the quota pace
 /model [name|default]: the model new sessions start with (running ones keep theirs)
@@ -25,7 +26,7 @@ note: save to the notes inbox on the PC, not sent to the agent (also: note, за
 quick: a question, answered with no tools (also: quick, question, вопрос, быстро)
 read: a read-only check of the PC and projects (also: read, check, почитай, проверь)
 web: a web search answer (also: web, search, поиск, загугли)
-Inside a folder topic only /new, /silent and /close are parsed; every other message goes to a session of that folder.
+Inside a folder topic only /new, /silent, /close and /keepwarm are parsed; every other message goes to a session of that folder.
 
 Topics: one topic per folder in the group, shared by the sessions in it. Each answer, approval and question names its session.
 A plain message in a folder topic goes to the session that wrote last there. Swipe-reply to a message to pick its session.

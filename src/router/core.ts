@@ -47,6 +47,7 @@ import { Holds } from './gate.ts'
 import { ButtonTokens } from '../addons-host/tokens.ts'
 import type { IdleWarning } from './shared.ts'
 import type { Backends } from './backends.ts'
+import type { KeepwarmOutcome } from '../adapters/keepwarm.ts'
 
 // Everything the router reaches outside itself. src/app.ts builds the real adapters and passes them in.
 // What the router needs from the opencode desk. The lookups return null when the service endpoint cannot be resolved.
@@ -133,6 +134,8 @@ export type RouterDeps = {
   quotaRefusal?: (opts?: { retry?: boolean }) => Promise<string | null>
   // Stops a tmux session by its name (Stop it on an auto-started session). Absent: nothing is stopped.
   stopSession?: (name: string) => Promise<boolean>
+  // Sends a `/keepwarm` command to a session's terminal and returns the answer (see adapters/keepwarm.ts). Absent: failed.
+  sendKeepwarm?: (tmux: string, cwd: string, sessionId: string | null, command: string) => Promise<KeepwarmOutcome>
   // Minutes a session may sit idle before it is closed (config idleCloseMinutes). 0: never. Default 60.
   idleCloseMinutes?: number
   // The [📊 Status] button under each answer of a session (config statusButton). Default on.
@@ -201,6 +204,8 @@ export class Router {
   quotaRefusal: (opts?: { retry?: boolean }) => Promise<string | null> = async () => 'the quota is not known'
   // Stops a tmux session (see RouterDeps.stopSession). Public so tests can replace it.
   stopSession: (name: string) => Promise<boolean> = async () => false
+  // Sends a keep-warm command to a session's terminal (see RouterDeps.sendKeepwarm). Public so tests can replace it.
+  sendKeepwarm: (tmux: string, cwd: string, sessionId: string | null, command: string) => Promise<KeepwarmOutcome> = async () => ({ kind: 'failed', error: 'keep-warm is not wired' })
   // The idle close limit in minutes (see RouterDeps.idleCloseMinutes). 0 turns the idle sweep off.
   readonly idleCloseMinutes: number
   // Whether answers get the [📊 Status] button, and the message that carries it per session (see handlers/status-button.ts).
@@ -361,6 +366,7 @@ export class Router {
     this.backendPool = deps.backends
     if (deps.quotaRefusal) this.quotaRefusal = deps.quotaRefusal
     if (deps.stopSession) this.stopSession = deps.stopSession
+    if (deps.sendKeepwarm) this.sendKeepwarm = deps.sendKeepwarm
     this.idleCloseMinutes = deps.idleCloseMinutes ?? 60
     this.statusButton = deps.statusButton ?? true
     this.intake = deps.intake

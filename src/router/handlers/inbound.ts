@@ -10,6 +10,8 @@ import { bindGroup } from './group.ts'
 import { inboundTarget, topicForThread, topicSessionFor } from '../topics.ts'
 import { closeSession } from '../close.ts'
 import { parseCommandWord } from '../../brain/commands.ts'
+import { parseKeepwarmCommand } from '../../brain/keepwarm.ts'
+import type { KeepwarmOutcome } from '../../adapters/keepwarm.ts'
 import { openInbound, settle, settleAfter, settleDefault, settleNotDelivered, settleStep, unsettled } from '../outcome.ts'
 import { mostRecentInProject, type Session } from '../../brain/sessions.ts'
 import { words } from '../../brain/words.ts'
@@ -35,7 +37,7 @@ import { voiceRawTranscript } from '../voice.ts'
 import { LOCK_TEXT, type Prepared, type SpawnQueue } from '../shared.ts'
 import { effectiveModel, spawnFor, type SpawnOptions, type StartChoice } from '../spawn.ts'
 import { MODEL_RE, PROFILE_NAME_RE } from '../../config.ts'
-import { helpText, INBOUND_RATE_LIMIT, formatList, permissionRefusal, permissionVerdict, resolveMsgRef, resolveProject, chunkText, textLimit, routeInbound, isCommandText, isOwnerUser, liveSummary, type ReplyRef } from '../state.ts'
+import { helpText, INBOUND_RATE_LIMIT, formatList, permissionRefusal, permissionVerdict, resolveMsgRef, resolveProject, chunkText, textLimit, routeInbound, isCommandText, isOwnerUser, liveSummary, turnBusy, type ReplyRef } from '../state.ts'
 import { currentTrace, isTraceCommand } from '../../brain/observe.ts'
 import { log } from '../log.ts'
 import type { Router } from '../core.ts'
@@ -171,6 +173,8 @@ async function handleInbound(router: Router, m: Inbound, replay: boolean): Promi
       if (silentCmd !== null) return settleStep(router, m, 'command:/silent', 'command', topicCommand, () => silentInTopic(router, m, topicThread, silentCmd))
       const closeArg = parseCloseArg(m.text)
       if (closeArg !== null) return settleStep(router, m, 'command:/close', 'command', topicCommand, () => closeInTopic(router, m, topicThread, closeArg))
+      const keepwarmArg = parseKeepwarmArg(m.text)
+      if (keepwarmArg !== null) return settleStep(router, m, 'command:/keepwarm', 'command', topicCommand, () => keepwarmInTopic(router, m, topicThread, keepwarmArg))
       if (isResumeCommand(m.text)) return settleStep(router, m, 'command:/resume', 'command', topicCommand, () => resumeInTopic(router, m, topicThread))
       if (isOcCommand(m.text)) return settleStep(router, m, 'command:/oc', 'command', topicCommand, () => ocInTopic(router, m, topicThread))
     }
@@ -398,6 +402,8 @@ export async function runCommand(router: Router, cmd: string, m: Inbound, now: n
       return say(router, SILENT_IN_GENERAL_TEXT, m.messageId)
     case 'close':
       return closeInGeneral(router, m, arg)
+    case 'keepwarm':
+      return keepwarmInGeneral(router, m, arg)
   }
 }
 
@@ -425,41 +431,63 @@ async function ocInTopic(router: Router, m: Inbound, threadId: ThreadId): Promis
   return sendOcList(router, m.messageId, { cwd: rec.cwd, to: inboundTarget(router, m) })
 }
 
+// What a session command (/close, /keepwarm) acts on: `word` is the command word for the texts ("Reply /word ..."), `act`
+// the phrase in the topic text ("to close"). `byName`: the arg may name a session (/close <name>); /keepwarm takes a length.
+type CommandTarget = { word: string; act: string; byName: boolean }
+const CLOSE_TARGET: CommandTarget = { word: 'close', act: 'close', byName: true }
+const KEEPWARM_TARGET: CommandTarget = { word: 'keepwarm', act: 'keep warm', byName: false }
+type Picked = { kind: 'session'; s: Session } | { kind: 'say'; text: string }
+
 // `/close [name]` in a folder topic: the arg is the name of a live session of that folder. Null for any other text.
 function parseCloseArg(text: string): string | null {
   const c = parseCommandWord(text)
   return c && c.word.toLowerCase() === 'close' ? c.arg : null
 }
 
-// `/close` in a folder topic (no reply needed): the topic's session, or the one named. Live sessions of this folder only.
-async function closeInTopic(router: Router, m: Inbound, threadId: ThreadId, arg: string): Promise<void> {
-  const to = inboundTarget(router, m)
+// The session a command means in a folder topic: the topic's session, or the one named (name '' for none). Live sessions
+// of this folder only. A bare command (no reply) picks the session a `/new` started here, as the topic's plain messages do.
+function pickInTopic(router: Router, m: Inbound, threadId: ThreadId, name: string, target: CommandTarget): Picked {
   const rec = topicForThread(router, threadId)
-  // A bare /close (no reply) picks the session a `/new` started here, as the topic's plain messages do (topicNextTarget).
-  const next = arg === '' && m.replyToId === null ? topicNextTarget(router, threadId, m.messageId) : null
-  if (next?.kind === 'starting') return say(router, `${basename(next.real)} is still starting; try again in a moment.`, m.messageId, to)
-  if (next?.kind === 'session') return closeRequested(router, next.s, m)
+  const next = name === '' && m.replyToId === null ? topicNextTarget(router, threadId, m.messageId) : null
+  if (next?.kind === 'starting') return { kind: 'say', text: `${basename(next.real)} is still starting; try again in a moment.` }
+  if (next?.kind === 'session') return { kind: 'session', s: next.s }
   const live = rec?.cwd == null ? [] : router.registry.list().filter((s) => s.cwd === rec.cwd)
-  if (!rec || live.length === 0) return say(router, 'No live session in this topic to close.', m.messageId, to)
-  const target = arg === '' ? topicSessionFor(router, rec, m, live) : (live.find((s) => s.name === arg) ?? null)
-  if (target === null) return say(router, `No live session named "${arg}" in this topic.`, m.messageId, to)
-  return closeRequested(router, target, m)
+  if (!rec || live.length === 0) return { kind: 'say', text: `No live session in this topic to ${target.act}.` }
+  const picked = name === '' ? topicSessionFor(router, rec, m, live) : (live.find((s) => s.name === name) ?? null)
+  if (picked === null) return { kind: 'say', text: `No live session named "${name}" in this topic.` }
+  return { kind: 'session', s: picked }
 }
 
-// `/close` in General or a DM. Target order: the session of the message it replies to, then the name given, else none
-// (a bare /close closes nothing and lists the live sessions).
-async function closeInGeneral(router: Router, m: Inbound, arg: string): Promise<void> {
+// The session a command means in General or a DM. Target order: the session of the message it replies to, then the name
+// given, else none (the live sessions are listed).
+function pickInGeneral(router: Router, m: Inbound, name: string, target: CommandTarget): Picked {
   const live = router.registry.list()
-  const reply = (text: string) => say(router, text, m.messageId, inboundTarget(router, m))
   const ref = m.replyToId !== null ? resolveMsgRef(router.msgMap.get(m.replyToId), live) : null
-  if (ref?.status === 'dead') return reply(`${ref.name} is no longer running.`)
-  let target: Session | undefined = ref?.status === 'live' ? ref.session : undefined
-  if (!target && arg !== '') {
-    target = live.find((s) => s.name === arg) ?? mostRecentInProject(live, arg)
-    if (!target) return reply(`No session named "${arg}". ${liveSummary(live)}`)
+  if (ref?.status === 'dead') return { kind: 'say', text: `${ref.name} is no longer running.` }
+  let picked: Session | undefined = ref?.status === 'live' ? ref.session : undefined
+  if (!picked && name !== '') {
+    picked = live.find((s) => s.name === name) ?? mostRecentInProject(live, name)
+    if (!picked) return { kind: 'say', text: `No session named "${name}". ${liveSummary(live)}` }
   }
-  if (!target) return reply(`Which session? Reply /close to one of its messages, send it in the session's topic, or /close <name>. ${liveSummary(live)}`)
-  return closeRequested(router, target, m)
+  if (!picked) {
+    const named = target.byName ? `, or /${target.word} <name>` : ''
+    return { kind: 'say', text: `Which session? Reply /${target.word} to one of its messages, send it in the session's topic${named}. ${liveSummary(live)}` }
+  }
+  return { kind: 'session', s: picked }
+}
+
+// `/close` in a folder topic (no reply needed): the topic's session, or the one named.
+async function closeInTopic(router: Router, m: Inbound, threadId: ThreadId, arg: string): Promise<void> {
+  const picked = pickInTopic(router, m, threadId, arg, CLOSE_TARGET)
+  if (picked.kind === 'say') return say(router, picked.text, m.messageId, inboundTarget(router, m))
+  return closeRequested(router, picked.s, m)
+}
+
+// `/close` in General or a DM (see pickInGeneral). A bare /close closes nothing and lists the live sessions.
+async function closeInGeneral(router: Router, m: Inbound, arg: string): Promise<void> {
+  const picked = pickInGeneral(router, m, arg, CLOSE_TARGET)
+  if (picked.kind === 'say') return say(router, picked.text, m.messageId, inboundTarget(router, m))
+  return closeRequested(router, picked.s, m)
 }
 
 // Closes a session on request. closeSession posts the session's own notice; this answers only when nothing could be closed.
@@ -467,6 +495,55 @@ async function closeRequested(router: Router, s: Session, m: Inbound): Promise<v
   router.audit.event({ event: 'close_command', session: s.name })
   const ok = await closeSession(router, s, 'request')
   if (!ok) return say(router, `Couldn't close ${s.name}: it is already closing, or the router doesn't know its process.`, m.messageId, inboundTarget(router, m))
+}
+
+// `/keepwarm [length|status]` (also `/keepwarm@bot`). Null for any other text.
+function parseKeepwarmArg(text: string): string | null {
+  const c = parseCommandWord(text)
+  return c && c.word.toLowerCase() === 'keepwarm' ? c.arg : null
+}
+
+// `/keepwarm` in a folder topic: the topic's session (or the one a bare /new started), the length or status sent to it.
+async function keepwarmInTopic(router: Router, m: Inbound, threadId: ThreadId, arg: string): Promise<void> {
+  const picked = pickInTopic(router, m, threadId, '', KEEPWARM_TARGET)
+  if (picked.kind === 'say') return say(router, picked.text, m.messageId, inboundTarget(router, m))
+  return keepwarmRequested(router, picked.s, arg, m)
+}
+
+// `/keepwarm` in General or a DM: the session of the replied-to message. A bare one lists the live sessions.
+async function keepwarmInGeneral(router: Router, m: Inbound, arg: string): Promise<void> {
+  const picked = pickInGeneral(router, m, '', KEEPWARM_TARGET)
+  if (picked.kind === 'say') return say(router, picked.text, m.messageId, inboundTarget(router, m))
+  return keepwarmRequested(router, picked.s, arg, m)
+}
+
+// Sends the keep-warm length (or status) to the session's terminal and says what came back. Refused for a session that is
+// not claude, has no terminal the router knows, or is mid-turn.
+async function keepwarmRequested(router: Router, s: Session, arg: string, m: Inbound): Promise<void> {
+  const to = inboundTarget(router, m)
+  const cmd = parseKeepwarmCommand(arg)
+  if (cmd.kind === 'refuse') return say(router, cmd.text, m.messageId, to)
+  const tmux = router.tmuxBySession.get(s.key)
+  if (s.agent !== 'claude') return say(router, `${s.name} is not a Claude session, so keep-warm does not apply.`, m.messageId, to)
+  if (tmux === undefined) return say(router, `${s.name} is not in a terminal stolik can reach, so keep-warm cannot be set.`, m.messageId, to)
+  if (turnBusy(s, router.clock.now())) return say(router, `${s.name} is mid-turn; try again when it is idle.`, m.messageId, to)
+  const typed = cmd.kind === 'status' ? 'status' : cmd.length
+  router.audit.event({ event: 'keepwarm_command', session: s.name, command: typed })
+  const outcome = await router.sendKeepwarm(tmux, s.cwd, s.backendSessionId, `/keepwarm ${typed}`).catch((error: unknown): KeepwarmOutcome => ({ kind: 'failed', error: String(error) }))
+  return say(router, keepwarmText(s.name, outcome), m.messageId, to)
+}
+
+// The reply to a keep-warm command: the session's answer labelled with its name, or one plain sentence for the rest.
+function keepwarmText(name: string, o: KeepwarmOutcome): string {
+  switch (o.kind) {
+    case 'answered': return `[${name}] ${o.text}`
+    case 'no-answer': return `${name} did not answer.`
+    case 'refused':
+      if (o.reason === 'no-prompt') return `${name} has no prompt yet, so the command was not sent; try again in a moment.`
+      if (o.reason === 'prompt-changed') return "The session's prompt changed while I was typing, so I did not send it. The text may still be in its input box."
+      return `${name}'s terminal did not take the text, so the command was not sent.`
+    case 'failed': return `Couldn't reach ${name}'s terminal.`
+  }
 }
 
 const SILENT_IN_GENERAL_TEXT = '/silent works inside a folder topic: it mutes that folder\'s topic. Send it in the topic.'
