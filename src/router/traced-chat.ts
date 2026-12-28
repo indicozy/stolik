@@ -2,7 +2,7 @@
 // flow that sent it, and a Telegram HTTP error (4xx or 5xx) on a send or an edit is logged as a warning, which reaches
 // the Logs topic. The trace is read when the call is made, not when the queue runs it. Everything else passes through.
 import type { TraceRecord } from '../ports.ts'
-import { chatErrorOf, type Capabilities, type Priority, type ReactKind, type SendTarget, type ChatPort, type ChatId, type MessageId, type ThreadId } from '../brain/chat-types.ts'
+import { chatErrorOf, type FileSource, type Capabilities, type Priority, type ReactKind, type SendTarget, type ChatPort, type ChatId, type MessageId, type ThreadId } from '../brain/chat-types.ts'
 import type { PermKeyboard } from '../brain/chat-types.ts'
 import type { Rows } from './state.ts'
 import { currentTrace } from '../brain/observe.ts'
@@ -90,8 +90,8 @@ export class TracedChat implements ChatPort {
     )
   }
 
-  // The target goes on whole: its `verify` is for the queue or the port inside.
-  sendFile(path: string, asPhoto: boolean, target?: SendTarget & { silent?: boolean; verify?: () => void }): Promise<MessageId> {
+  // The target goes on whole: its `load` and `content` are for the queue and the port inside.
+  sendFile(path: string, asPhoto: boolean, target?: SendTarget & { silent?: boolean } & FileSource): Promise<MessageId> {
     const trace = currentTrace()
     return this.inner.sendFile(path, asPhoto, target).then(
       (id) => {

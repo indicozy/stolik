@@ -172,3 +172,43 @@ test('an album is one inbound: every file in order, and the first caption found'
   assert.equal(j.text, 'the caption')
   assert.deepEqual(j.album?.map((a) => [a.messageId, a.fileRef]), [[tgMsg(11), 'p1'], [tgMsg(12), 'p2']])
 })
+
+// The bytes of an InputFile handed to the Bot API, and its name (grammY keeps them in fileData and filename).
+const uploadOf = (c: Call): { bytes: string; name: unknown } => {
+  const f = c.args[1] as { fileData: unknown; filename: unknown }
+  return { bytes: f.fileData instanceof Uint8Array ? Buffer.from(f.fileData).toString() : `path ${String(f.fileData)}`, name: f.filename }
+}
+
+test('checked bytes (load): they go up as the photo and as the document after a refusal, also when the path is swapped in between', async () => {
+  const refused = new GrammyError('Call failed', { ok: false, error_code: 400, description: 'Bad Request: IMAGE_PROCESS_FAILED' }, 'sendPhoto', {})
+  const { tg, calls } = adapter()
+  const dir = join(ISOLATED_ROOT, 'uploads-checked')
+  mkdirSync(dir, { recursive: true })
+  const png = join(dir, 'shot.png')
+  writeFileSync(png, 'checked')
+  // Telegram refuses the photo, and before the document goes up the path gets another content.
+  const internal = tg as unknown as { uploads: { sendPhoto: (...a: unknown[]) => Promise<unknown> } }
+  const sendPhoto = internal.uploads.sendPhoto
+  internal.uploads.sendPhoto = async (...a) => {
+    await sendPhoto(...a)
+    writeFileSync(png, 'swapped')
+    throw refused
+  }
+  let loads = 0
+  await tg.sendFile(png, true, { load: () => (loads++, { data: Buffer.from('checked'), name: 'shot.png' }) })
+  assert.deepEqual(calls.map((c) => c.method), ['sendPhoto', 'sendDocument'])
+  assert.deepEqual(calls.map(uploadOf), [{ bytes: 'checked', name: 'shot.png' }, { bytes: 'checked', name: 'shot.png' }])
+  assert.equal(loads, 1, 'loaded once for the try')
+})
+
+test('checked bytes handed in (content): the path is never opened; without them the path goes up as before', async () => {
+  const { tg, calls } = adapter()
+  await tg.sendFile('/no/such/folder/report.txt', false, { content: { data: Buffer.from('bytes'), name: 'report.txt' } })
+  assert.deepEqual(calls.map(uploadOf), [{ bytes: 'bytes', name: 'report.txt' }])
+  const dir = join(ISOLATED_ROOT, 'uploads-plain')
+  mkdirSync(dir, { recursive: true })
+  const f = join(dir, 'plain.txt')
+  writeFileSync(f, 'x')
+  await tg.sendFile(f, false)
+  assert.deepEqual(uploadOf(calls[1]), { bytes: `path ${f}`, name: 'plain.txt' })
+})

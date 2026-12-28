@@ -10,11 +10,11 @@ import { ChunkSendError } from '../../src/brain/outbound-queue.ts'
 import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { ISOLATED_ROOT } from './isolate.ts'
-import { ChatError, chunkHook, type ChunkHooks, type ChatErrorKind, type ButtonPress, type Capabilities, type ChatEvent, type Inbound, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type MessageId } from '../../src/brain/chat-types.ts'
+import { ChatError, chunkHook, type ChunkHooks, type FileContent, type FileSource, type ChatErrorKind, type ButtonPress, type Capabilities, type ChatEvent, type Inbound, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type MessageId } from '../../src/brain/chat-types.ts'
 import type { StartupOutcome } from '../../src/adapters/tmux.ts'
 import type { IdleAlert, IdleState } from '../../src/brain/away.ts'
 import type { Rows, SessionKey } from '../../src/router/state.ts'
-import type { AgentBackend, Audit, Clock, LedgerRecord, Logger, MlPort, PlatformPort, ResourceMode, SocketConn, SocketHandler, StartSpec, StorePort } from '../../src/ports.ts'
+import type { AgentBackend, CheckedFacts, CheckedRead, Audit, Clock, LedgerRecord, Logger, MlPort, PlatformPort, ResourceMode, SocketConn, SocketHandler, StartSpec, StorePort } from '../../src/ports.ts'
 import { claudeArgs } from '../../src/adapters/agent/claude-code.ts'
 import type { ChatPort } from '../../src/brain/chat-types.ts'
 import { tgGroupLink, tgMsg, tgNum, tgThread } from '../../src/adapters/chat/tg-ids.ts'
@@ -96,7 +96,7 @@ export class FakeChat implements ChatPort {
   // The next platform call is refused with this failure, after `skip` calls went through (chat contract, E9 and E3).
   private platformFailure: { kind: ChatErrorKind | 'network' | 'server' | 'client'; skip: number } | null = null
   readonly sent: SentText[] = []
-  readonly files: Array<{ id: MessageId; path: string; asPhoto: boolean; target: { thread?: ThreadId; dm?: boolean } | undefined; chat: 'group' | 'dm' }> = []
+  readonly files: Array<{ id: MessageId; path: string; asPhoto: boolean; target: { thread?: ThreadId; dm?: boolean } | undefined; chat: 'group' | 'dm'; content?: FileContent }> = []
   readonly typings: Array<{ thread?: ThreadId; dm?: boolean; chat: 'group' | 'dm' }> = []
   readonly edits: Array<{ messageId: MessageId; text: string }> = []
   readonly reactions: Array<{ messageId: MessageId; emoji: string }> = []
@@ -200,14 +200,15 @@ export class FakeChat implements ChatPort {
     return ids
   }
 
-  async sendFile(path: string, asPhoto: boolean, given?: { thread?: ThreadId; dm?: boolean; silent?: boolean; verify?: () => void }): Promise<MessageId> {
-    // Like an adapter with no queue around it: the caller's check runs here. It is not part of the recorded target.
-    given?.verify?.()
-    const target = given?.verify ? (({ verify: _verify, ...rest }) => rest)(given) : given
+  async sendFile(path: string, asPhoto: boolean, given?: { thread?: ThreadId; dm?: boolean; silent?: boolean } & FileSource): Promise<MessageId> {
+    // Like an adapter: the bytes the caller checked (handed in, or loaded here when no queue is around the fake) are what
+    // goes up. They are recorded beside the target, not in it.
+    const content = given?.content ?? given?.load?.()
+    const target = content && given ? (({ load: _load, content: _content, ...rest }) => rest)(given) : given
     this.refuse()
     if (existsSync(path) && statSync(path).size > this.capabilities.files.maxUploadBytes) throw new ChatError('too-long', 'fake telegram: file is too big')
     const id = this.msgId(this.nextId++, target)
-    this.files.push({ id, path, asPhoto, target, chat: this.chatFor(target) })
+    this.files.push({ id, path, asPhoto, target, chat: this.chatFor(target), ...(content ? { content } : {}) })
     return id
   }
 
@@ -674,6 +675,22 @@ export class FakePlatform implements PlatformPort {
 
   fileInfo(path: string): { isFile: boolean; size: number } | null {
     return this.files.get(path) ?? null
+  }
+
+  // The bytes of a fake file, when a test cares what they are. Default: a text that names the file.
+  readonly contents = new Map<string, Uint8Array>()
+
+  // Like the real one over the fake files: a path that is itself a link is not followed; a link above it shows in `real`.
+  readChecked(path: string, maxBytes: number, allow: (f: CheckedFacts) => string | null): CheckedRead {
+    if (this.links.has(path)) return { ok: false, why: 'link', reason: 'the path is a link' }
+    const real = this.realpath(path)
+    const info = real === null ? undefined : this.files.get(real)
+    if (real === null || !info) return { ok: false, why: 'not-found', reason: 'file not found' }
+    const refusal = allow({ isFile: info.isFile, size: info.size, real, same: true })
+    if (refusal !== null) return { ok: false, why: 'refused', reason: refusal }
+    if (!info.isFile) return { ok: false, why: 'not-regular', reason: 'not a regular file' }
+    const data = this.contents.get(real) ?? Buffer.from(`bytes of ${real}`)
+    return data.byteLength > maxBytes ? { ok: false, why: 'grew', reason: 'the file grew over the limit' } : { ok: true, data }
   }
 
   pinCpus(_cpus: readonly number[]): void {}

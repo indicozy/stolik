@@ -10,7 +10,7 @@
 // (chat-layout.ts), and a text over the app's maxChars goes out as chunks. A reply to the owner that fails for good gets
 // one plain notice in the same chat.
 
-import { chatErrorOf, chunkHook, type ChunkHooks, type Capabilities, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type ChatPort, type ChatId, type MessageId, type ThreadId } from '../../brain/chat-types.ts'
+import { chatErrorOf, chunkHook, type ChunkHooks, type FileSource, type Capabilities, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type ChatPort, type ChatId, type MessageId, type ThreadId } from '../../brain/chat-types.ts'
 import type { Rows } from '../../router/state.ts'
 import { ChunkSendError, type OutboundQueue, type OutboundQueues } from '../../brain/outbound-queue.ts'
 import { TEXT_MARGIN, cutToFit, layoutButtonRows, measureOf, splitToFit, type Fit } from '../../brain/chat-layout.ts'
@@ -218,15 +218,13 @@ export class QueuedChat implements ChatPort {
     return sentIds
   }
 
-  sendFile(path: string, asPhoto: boolean, target?: SendTarget & { silent?: boolean; verify?: () => void }): Promise<MessageId> {
-    if (target?.verify === undefined) return this.run(target ?? {}, () => this.inner.sendFile(path, asPhoto, target), { lane: 'files', session: target?.session })
-    // The caller's check runs here, inside what the queue runs: after the wait in the queue and again on each of its
-    // retries. It is not passed on, so it runs once per try. Its throw is no ChatError, and the queue retries only those.
-    const { verify, ...rest } = target
-    return this.run(rest, async () => {
-      verify()
-      return this.inner.sendFile(path, asPhoto, rest)
-    }, { lane: 'files', session: rest.session })
+  sendFile(path: string, asPhoto: boolean, target?: SendTarget & { silent?: boolean } & FileSource): Promise<MessageId> {
+    if (target?.load === undefined) return this.run(target ?? {}, () => this.inner.sendFile(path, asPhoto, target), { lane: 'files', session: target?.session })
+    // The bytes are loaded here, inside what the queue runs: after the wait in the queue and anew on each of its retries.
+    // They are handed to the port for that one try and kept nowhere. A throw of `load` is no ChatError, and the queue
+    // retries only those.
+    const { load, ...rest } = target
+    return this.run(rest, async () => this.inner.sendFile(path, asPhoto, { ...rest, content: load() }), { lane: 'files', session: rest.session })
   }
 
   setHome(groupId: ChatId | null): void {

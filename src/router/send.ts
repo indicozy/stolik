@@ -1,6 +1,6 @@
 // Router outbound: sends to Telegram through each session's outbound ledger, file rules, the message map and its save.
 import { labelOf } from '../brain/sessions.ts'
-import { isAbsolute } from 'node:path'
+import { basename, isAbsolute } from 'node:path'
 import { tmpdir } from 'node:os'
 import { legacyEnvFile, notifyEnvFile, secretsFilePaths } from '../config.ts'
 import type { Kind } from '../adapters/channel/protocol.ts'
@@ -91,34 +91,65 @@ export function resolveOutboundFiles(router: Router, files: string[], s: Session
 function outboundFileRefusal(router: Router, s: Session | null, written: string, real: string): string | null {
   const st = router.platform.fileInfo(real)
   if (!st) return 'refused: file not found'
-  if (!st.isFile) return 'refused: not a regular file'
-  const cap = router.chat.capabilities.files.maxUploadBytes
-  if (st.size > cap) {
-    // Telegram's wording is unchanged; another app's notice names its own limit.
-    const mb = Math.round(cap / (1024 * 1024))
-    const app = router.chat.capabilities.displayName
-    return `refused: larger than ${mb} MB${app === 'Telegram' ? '' : ` (the ${app} upload limit)`}`
-  }
-  const verdict = fileVerdict(router, s, written, real)
-  if (!verdict.ok) {
-    router.audit.event({ event: 'refused_file', reason: verdict.reason })
-    return verdict.reason
-  }
-  return null
+  return factsRefusal(router, st) ?? rulesRefusal(router, s, written, real)
 }
 
-// The same checks for a file an outbox row names, made again right before it is sent: the row can be much older than its
-// send, and its path may lead somewhere else by now. The stored path is a realpath, so it must still be its own realpath
-// (a file swapped for a link is refused), and the file must pass today's rules. Null when it may be sent.
+// A regular file under the chat's upload limit, or the reason it is not.
+function factsRefusal(router: Router, st: { isFile: boolean; size: number }): string | null {
+  if (!st.isFile) return 'refused: not a regular file'
+  return st.size > router.chat.capabilities.files.maxUploadBytes ? tooLarge(router) : null
+}
+
+function tooLarge(router: Router): string {
+  // Telegram's wording is unchanged; another app's notice names its own limit.
+  const mb = Math.round(router.chat.capabilities.files.maxUploadBytes / (1024 * 1024))
+  const app = router.chat.capabilities.displayName
+  return `refused: larger than ${mb} MB${app === 'Telegram' ? '' : ` (the ${app} upload limit)`}`
+}
+
+// The file rules, with the audit line of a refusal.
+function rulesRefusal(router: Router, s: Session | null, written: string, real: string): string | null {
+  const verdict = fileVerdict(router, s, written, real)
+  if (verdict.ok) return null
+  router.audit.event({ event: 'refused_file', reason: verdict.reason })
+  return verdict.reason
+}
+
+// A file that failed its checks at the moment of its send. It was not sent, and another try would be refused the same
+// way: the part fails for good.
+export class FileRefused extends Error {
+  constructor(reason: string) {
+    super(reason)
+    this.name = 'FileRefused'
+  }
+}
+
 export const FILE_CHANGED = 'refused: the file is not the one the answer named'
-export function storedFileRefusal(router: Router, s: Session | null, stored: string): string | null {
-  const real = router.platform.realpath(stored)
-  if (!real) return 'refused: file not found'
-  if (real !== stored) {
+
+// The bytes of a file an outbox row names, read at the moment of the send: the row can be much older than its send (a
+// retry, a restart), and its path may lead somewhere else by now. The file is opened once and read through that
+// descriptor (PlatformPort.readChecked), so what is checked is what goes out, whatever happens to the path afterwards.
+// The checks are those of resolveOutboundFiles, on the opened file: a regular file under the limit; the stored path, a
+// realpath when it was stored, is still its own realpath and still names the opened file; today's file rules allow it.
+// Throws FileRefused. `s` null: the row's session is not registered, so no session folder widens the rules.
+export function readCheckedFile(router: Router, s: Session | null, stored: string): { data: Uint8Array; name: string } {
+  const changed = (): string => {
     router.audit.event({ event: 'refused_file', reason: FILE_CHANGED })
     return FILE_CHANGED
   }
-  return outboundFileRefusal(router, s, stored, real)
+  const res = router.platform.readChecked(stored, router.chat.capabilities.files.maxUploadBytes, (f) => {
+    const facts = factsRefusal(router, f)
+    if (facts !== null) return facts
+    if (f.real !== stored || !f.same) return changed()
+    return rulesRefusal(router, s, stored, f.real)
+  })
+  if (res.ok) return { data: res.data, name: basename(stored) }
+  if (res.why === 'refused') throw new FileRefused(res.reason)
+  if (res.why === 'not-found') throw new FileRefused('refused: file not found')
+  if (res.why === 'link') throw new FileRefused(changed())
+  if (res.why === 'not-regular') throw new FileRefused('refused: not a regular file')
+  if (res.why === 'grew') throw new FileRefused(tooLarge(router))
+  throw new FileRefused(`refused: the file could not be read (${res.reason})`)
 }
 
 // The backend every session-bound chat line names (design §4.11).

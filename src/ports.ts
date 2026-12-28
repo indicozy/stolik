@@ -266,6 +266,9 @@ export interface PlatformPort {
   isDirectory(path: string): boolean
   // File facts, or null when the path does not exist.
   fileInfo(path: string): { isFile: boolean; size: number } | null
+  // Reads a file for sending through one descriptor (adapters/platform/read-checked.ts). `allow` gets the facts of the
+  // opened file before a byte is read and returns a reason to refuse it, or null. At most `maxBytes` are read.
+  readChecked(path: string, maxBytes: number, allow: (f: CheckedFacts) => string | null): CheckedRead
   // Pins the router to these CPUs (plan machine rules). No caller in the router yet.
   pinCpus(cpus: readonly number[]): void
 }
@@ -473,3 +476,12 @@ export interface AddonsPort {
   // Whether `name` is an installed addon (the gate skips an addon's own prompts, which are sent under its name). No I/O.
   isAddon?(name: string): boolean
 }
+
+// The facts of a file opened for sending: of the descriptor (`isFile`, `size`), the realpath of the path it was opened
+// by (null when the path leads nowhere now), and `same`: that realpath is the very file the descriptor holds.
+export type CheckedFacts = { isFile: boolean; size: number; real: string | null; same: boolean }
+// The bytes, or why there are none: the path does not exist, its last part is a link, it is no regular file, it grew
+// over the limit while it was read, the caller's rules refused it (`reason` is theirs), or the read failed.
+export type CheckedRead =
+  | { ok: true; data: Uint8Array }
+  | { ok: false; why: 'not-found' | 'link' | 'not-regular' | 'grew' | 'refused' | 'error'; reason: string }

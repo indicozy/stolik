@@ -20,7 +20,7 @@ import {
   type GatewayGuildDeleteDispatchData,
   type GatewayMessageCreateDispatchData,
 } from 'discord-api-types/v10'
-import { ChatError, chunkHook, type ChunkHooks, type Capabilities, type ChatEvent, type ChatId, type ButtonPress, type ChatPort, type ChatRef, type Inbound, type IntakeFn, type MessageId, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type ThreadId } from '../../brain/chat-types.ts'
+import { ChatError, chunkHook, type ChunkHooks, type FileSource, type Capabilities, type ChatEvent, type ChatId, type ButtonPress, type ChatPort, type ChatRef, type Inbound, type IntakeFn, type MessageId, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type ThreadId } from '../../brain/chat-types.ts'
 import type { IntakeItem } from '../../brain/messages-types.ts'
 import type { Check } from '../../brain/observe.ts'
 import { ChunkSendError } from '../../brain/outbound-queue.ts'
@@ -627,19 +627,20 @@ export class Discord implements ChatPort {
   }
 
   // One upload kind on Discord: a photo is an image attachment, rendered inline. Files over the cap are refused here.
-  async sendFile(path: string, _asPhoto: boolean, target: SendTarget & { silent?: boolean; verify?: () => void } = {}): Promise<MessageId> {
-    // With no queue around this port the caller's check runs here (the queue calls it itself and does not pass it on).
-    target.verify?.()
-    const size = (await stat(path)).size
+  async sendFile(path: string, _asPhoto: boolean, target: SendTarget & { silent?: boolean } & FileSource = {}): Promise<MessageId> {
+    // Bytes the caller checked (from the queue, or loaded here when no queue is around this port): they are what goes
+    // up, and the path is not opened. Without them: the path.
+    const content = target.content ?? target.load?.()
+    const size = content ? content.data.byteLength : (await stat(path)).size
     if (size > this.capabilities.files.maxUploadBytes) {
       throw new ChatError('too-long', `file is ${size} bytes; Discord allows ${this.capabilities.files.maxUploadBytes}`)
     }
     const channel = await this.targetChannel(target)
     if (target.thread !== undefined) await this.requireFolder(channel)
-    const data = await readFile(path)
+    const data = content ? Buffer.from(content.data.buffer, content.data.byteOffset, content.data.byteLength) : await readFile(path)
     const body = { allowed_mentions: { parse: [] }, ...(target.silent ? { flags: MessageFlags.SuppressNotifications } : {}) }
     const msg = await boundary<APIMessage>(
-      this.client.rest.post(`/channels/${channel}/messages`, { body, files: [{ name: basename(path), data }] }),
+      this.client.rest.post(`/channels/${channel}/messages`, { body, files: [{ name: content ? content.name : basename(path), data }] }),
       target.thread !== undefined,
     )
     const id = dcMsg(channel, msg.id)
