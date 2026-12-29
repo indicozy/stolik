@@ -6,7 +6,7 @@ import { openMessages } from '../src/adapters/messages-sqlite.ts'
 import type { ChatId, MessageId } from '../src/brain/chat-types.ts'
 import { next } from '../src/brain/inbox.ts'
 import { isQuiet } from '../src/router/core.ts'
-import { statusFields } from '../src/router/handlers/socket.ts'
+import { onCtl, statusFields } from '../src/router/handlers/socket.ts'
 import { makeIntake } from '../src/router/intake.ts'
 import { IN_TURN_IDLE_MS } from '../src/router/state.ts'
 import { FakeConn, HOME, OWNER, flush, harness, textFrom } from './helpers/fakes.ts'
@@ -89,4 +89,61 @@ test('inbox "shadow" (the live config): a message that was handled leaves nothin
   await h.chat.inbound(textFrom('hello'))
   await flush()
   assert.deepEqual(isQuiet(h.router), { quiet: true, why: '' })
+})
+
+// ---------- the session that asks ----------
+
+function ctlConn() {
+  const sent: Array<Record<string, unknown>> = []
+  return { sent, c: { send: (m: object) => sent.push(m as Record<string, unknown>), end: () => {}, destroyed: false } }
+}
+
+test('the turn of the session that asks is left out, and nothing else of it; another session still counts', async () => {
+  const { h, store } = withStore('durable')
+  const s = await withSession(h)
+  s.inTurn = true
+  s.lastActive = h.clock.now()
+  s.pendingTg = { messageId: '5' as MessageId, thread: null, replied: false }
+  assert.equal(s.pid, 4242)
+  assert.equal(isQuiet(h.router).quiet, false)
+  assert.deepEqual(isQuiet(h.router, { askerPid: 4242 }), { quiet: true, why: '' })
+  assert.equal(isQuiet(h.router, { askerPid: 999 }).quiet, false, 'a pid no session has changes nothing')
+  assert.equal(isQuiet(h.router, { askerPid: null }).quiet, false)
+
+  // An answer of the asking session that is on its way still holds the restart.
+  const { id } = store.enqueue({
+    idemKey: 'k', bodyKey: 'b', source: 'reply', klass: 'answer', turn: 0, inboxId: null, target: {}, replyTo: null, format: null, level: 'default',
+    session: null, writer: 'durable', parts: [{ kind: 'text', body: 'one' }],
+  }, h.clock.now())
+  store.partStart(id, 0, h.clock.now())
+  assert.deepEqual(isQuiet(h.router, { askerPid: 4242 }), { quiet: false, why: 'an answer is being sent' })
+  store.partDone(id, 0, '9' as MessageId, h.clock.now())
+
+  // A second session in a phone turn is not the one that asks.
+  h.platform.dirs.add(`${HOME}/other`)
+  h.agent.receive(new FakeConn(), { t: 'register', claudePid: 5151, cwd: `${HOME}/other` })
+  await flush()
+  const other = h.router.registry.list().find((x) => x.pid === 5151)
+  assert.ok(other)
+  other.inTurn = true
+  other.lastActive = h.clock.now()
+  other.pendingTg = { messageId: '6' as MessageId, thread: null, replied: false }
+  assert.deepEqual(isQuiet(h.router, { askerPid: 4242 }), { quiet: false, why: 'other is working on a message from the phone' })
+})
+
+test('status: a request with the claude pid of the caller leaves that session\'s turn out; without it, or with a pid that is no number, as before', async () => {
+  const h = harness()
+  const s = await withSession(h)
+  s.inTurn = true
+  s.lastActive = h.clock.now()
+  s.pendingTg = { messageId: '5' as MessageId, thread: null, replied: false }
+  const ask = (msg: Record<string, unknown>): Record<string, unknown> => {
+    const { sent, c } = ctlConn()
+    onCtl(h.router, c as never, { cmd: 'status', ...msg })
+    return sent[0]
+  }
+  assert.deepEqual([ask({}).quiet, ask({}).busyWhy], [false, 'proj is working on a message from the phone'])
+  assert.deepEqual([ask({ claudePid: 4242 }).quiet, ask({ claudePid: 4242 }).busyWhy], [true, ''])
+  assert.equal(ask({ claudePid: 77 }).quiet, false)
+  assert.equal(ask({ claudePid: '4242' }).quiet, false)
 })

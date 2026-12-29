@@ -849,7 +849,7 @@ function answerRow(router: Router, s: Session, text: string, kind: Kind, paths: 
     klass: 'answer',
     kind,
     session: sessionRef(s),
-    turn: s.outbound.turnNumber(),
+    turn: s.outbound.turnNumber(router.clock.now()),
     inboxId: null,
     target,
     replyTo: quotedMessage(s, kind, source, target) ?? null,
