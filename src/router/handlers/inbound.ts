@@ -118,7 +118,10 @@ function wakeAfterRate(router: Router): void {
 async function handleInbound(router: Router, m: Inbound, replay: boolean): Promise<void> {
   if (router.locked) {
     // Mode "keep": the owner's message waits for the unlock (the sender was checked before this). Else it is refused.
-    const kept = keepRow(router, m, WAIT_LOCKED) !== null
+    // It is never sent on by itself: after the unlock the owner is asked about it (askLocked in dispatch.ts). An approval
+    // typed during the lock is not kept at all: a verdict is never replayed.
+    const verdict = m.kind === 'text' && !m.forwarded && permissionVerdict(m.text) !== null
+    const kept = !verdict && keepRow(router, m, WAIT_LOCKED) !== null
     // A replay always says it under the message it is for; a new message says it once.
     if (replay || !router.lockNotified) {
       if (!replay) router.lockNotified = true
@@ -692,7 +695,9 @@ function sentOnAsNew(router: Router, m: Inbound): boolean {
   if (!intake?.keeps) return false
   const id = intake.rowOf(m.intakeKeys ?? [])
   const row = id === null ? null : intake.messages.get(id)
-  return row !== null && row.kind === 'edit' && row.lateOk
+  // Only an edit that was asked about as one whose session has ended. An edit that waited for another reason (it came in
+  // while locked) and was sent on is still an edit.
+  return row !== null && row.kind === 'edit' && row.lateOk && intake.messages.waits(row.id).some((w) => w.reason === 'needs-choice')
 }
 
 // What the session is to get after an edit, from what it was to get before. The body is the old text, or the old text

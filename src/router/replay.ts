@@ -144,7 +144,8 @@ export function replayAtStart(router: Router): void {
     if (told.length > 0) void say(router, GAP_SUMMARY)
   }
   // A message that waits for its start is handled by its own job, when the chat's queue reaches it. Its wait ends at the start's timeout.
-  for (const row of told) void tellOwner(router, row, whyOf(row, gap))
+  // Mode "keep": nothing is asked while the router is locked. The sweeps ask once it is unlocked (askAgain).
+  if (!(intake.keeps && router.locked)) for (const row of told) void tellOwner(router, row, whyOf(row, gap))
   const awaited = queue.filter((q) => q.job.how === 'awaited').length
   if (queue.length + told.length > 0) {
     router.logger.log(`after the restart: ${queue.length} message(s) handled again, ${awaited} waiting for a start, ${told.length} left to the owner`)
@@ -433,6 +434,8 @@ export function askAgain(router: Router): void {
   const state = states.get(router)
   const intake = router.intake
   if (!state || !intake?.replays) return
+  // Mode "keep": no buttons while the router is locked.
+  if (intake.keeps && router.locked) return
   let live: ButtonRow[]
   try {
     live = intake.messages.liveButtons('late')

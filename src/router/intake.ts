@@ -56,6 +56,9 @@ export type Intake = {
   noteWait: (id: number, reason: WaitReason) => void
   // The id of the row of an update that is being handled, or null.
   rowOf: (keys: readonly string[]) => number | null
+  // Whether the update of this row is still being handled (its `settle` has not come). A row that waits is not put back
+  // into the queue before that: the end of its first handling would take it for a message without an outcome.
+  busy: (id: number) => boolean
   // The owner has been told about the row.
   noteAsked: (id: number) => void
   close: () => void
@@ -144,6 +147,8 @@ function minimalOf(item: IntakeItem): IntakeItem {
 export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeMode = 'shadow'): Intake {
   // Intake key to row id, for the items that were handled and are not settled yet.
   const rows = new Map<string, number>()
+  // The rows whose update is being handled: from intake to settle.
+  const flowing = new Set<number>()
   // Set at the first disk problem: from then on nothing is handled.
   let broken = false
 
@@ -198,6 +203,7 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
       return 'drop'
     }
     rows.set(key, v.id)
+    flowing.add(v.id)
     return 'handle'
   }
 
@@ -353,6 +359,10 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
 
   // The router is done with an update: a row that waits stays open with its reason, and any other row ends here.
   function settle(keys: string[]): void {
+    for (const key of keys) {
+      const id = rows.get(key)
+      if (id !== undefined) flowing.delete(id)
+    }
     guarded(keys, 'the end', () => {
       const id = leadRow(keys)
       const row = id === null ? null : store.get(id)
@@ -410,5 +420,5 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
   }
 
   const rowOf = (keys: readonly string[]): number | null => (keys[0] === undefined ? null : rows.get(keys[0]) ?? null)
-  return { replays: mode === 'on' || mode === 'keep', keeps: mode === 'keep', rowOf, messages: store, recover, noteAlbum, noteWait, noteAsked, intake, notePrepared, noteStep, noteFiles, noteOutcome, settle, endOldRows, close: () => store.close() }
+  return { replays: mode === 'on' || mode === 'keep', keeps: mode === 'keep', rowOf, busy: (id: number) => flowing.has(id), messages: store, recover, noteAlbum, noteWait, noteAsked, intake, notePrepared, noteStep, noteFiles, noteOutcome, settle, endOldRows, close: () => store.close() }
 }

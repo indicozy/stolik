@@ -26,7 +26,8 @@ const WAKES: ReadonlySet<WaitReason> = new Set<WaitReason>(['not-connected', 'ba
 const ENDS_BY_ITSELF: ReadonlySet<WaitReason> = new Set<WaitReason>(['starting', 'not-connected', 'backend-down'])
 // The reasons the sweep asks the owner about after 10 minutes. The others have their own question (a choice, a hold, a
 // failure, a restart) or their own timeout (a start).
-const SWEEP_ASKS: ReadonlySet<WaitReason> = new Set<WaitReason>(['not-connected', 'backend-down', 'locked', 'rate-limit', 'quota'])
+// A message that came in while locked is not among them: it is asked about after the unlock, whatever its age (askLocked).
+const SWEEP_ASKS: ReadonlySet<WaitReason> = new Set<WaitReason>(['not-connected', 'backend-down', 'rate-limit', 'quota'])
 
 // running: the sessions a wake run is handing rows to. expecting: the start token of a session that registered and whose
 // start queue is not flushed yet. asking: the rows whose 10-minute question is being sent, so one row never gets two.
@@ -173,8 +174,9 @@ export async function wake(router: Router, why: { session?: Session; spawnToken?
   if (!intake?.keeps) return
   const st = stateOf(router)
   const all = why.session === undefined && why.reason === undefined
-  if (all || why.reason === 'locked') wakeReason(router, intake.messages, 'locked')
-  if (all || why.reason === 'rate-limit') wakeReason(router, intake.messages, 'rate-limit')
+  // The lock was opened: what came in during it is never sent on by itself. The owner is asked about each one.
+  if (all || why.reason === 'locked') await askLocked(router).catch((e: unknown) => router.logger.log(`locked messages not asked about: ${errMsg(e)}`))
+  if (all || why.reason === 'rate-limit') wakeRate(router, intake.messages)
   if (all || why.reason === 'quota') await wakeQuota(router, st, intake.messages).catch((e: unknown) => router.logger.log(`quota not asked again: ${errMsg(e)}`))
   if (why.reason !== undefined) return
   const sessions = why.session ? [why.session] : router.registry.list().filter((s) => canReceiveNow(router, s))
@@ -183,20 +185,48 @@ export async function wake(router: Router, why: { session?: Session; spawnToken?
     wakeSession(router, st, intake.messages, s).catch((e: unknown) => router.logger.log(`kept messages of ${s.name} not handed over: ${errMsg(e)}`))))
 }
 
-// The messages that were kept before they were routed (the router was locked, or the owner sent too fast) go on from the
-// start, oldest first, through the queue of their conversation: they are routed as new messages are, and the limiter does
-// not count them again. A lock is never passed: while it holds, nothing goes on.
-function wakeReason(router: Router, messages: MessagesStore, reason: 'locked' | 'rate-limit'): void {
+// The messages that were kept because the owner sent too fast go on from the start, oldest first, through the queue of
+// their conversation: they are routed as new messages are, and the limiter does not count them again. A lock is never
+// passed: while it holds, nothing goes on.
+function wakeRate(router: Router, messages: MessagesStore): void {
   if (router.locked) return
   const now = router.clock.now()
-  if (reason === 'rate-limit' && !router.limiter.hasRoom(now)) return
+  if (!router.limiter.hasRoom(now)) return
   for (const row of messages.open()) {
-    if (row.state !== 'waiting' || row.reason !== reason || row.kind === 'press' || !mayAutoDeliver(row, now)) continue
+    if (row.state !== 'waiting' || row.reason !== 'rate-limit' || row.kind === 'press' || !mayAutoDeliver(row, now)) continue
+    // Still in its first handling: the next look takes it, and the ones behind it wait with it.
+    if (router.intake?.busy(row.id)) return
     try {
       endButtons(router, messages, row.id, now)
       goOnAgain(router, messages.apply(row.id, { event: { t: 'resume' } }, now))
     } catch (e) {
       router.logger.log(`kept message not taken: ${errMsg(e)}`)
+    }
+  }
+}
+
+const CAME_LOCKED = 'This came in while the bot was locked, so it was not handled. Use a button below to send it now, or drop it.'
+
+// /lock means: ignore every message until the router is unlocked at the desk. Whoever wrote during the lock may not be the
+// owner, so a message that came in then is never sent on by itself, however young it is. Once the router is unlocked the
+// owner is asked about each one, once, oldest first (Send now / Drop). Nothing is shown while the lock holds. Called at
+// the unlock and at every sweep, which also covers a start after a restart.
+export async function askLocked(router: Router): Promise<void> {
+  const intake = router.intake
+  if (!intake?.keeps || router.locked) return
+  const st = stateOf(router)
+  const messages = intake.messages
+  const live = messages.liveButtons('late')
+  for (const row of messages.open()) {
+    if (row.state !== 'waiting' || row.reason !== 'locked' || row.askedAt !== null || row.kind === 'press') continue
+    if (st.asking.has(row.id) || live.some((b) => b.inboxId === row.id)) continue
+    // Locked again while the earlier ones were asked: the rest waits for the next unlock.
+    if (router.locked) return
+    st.asking.add(row.id)
+    try {
+      await askOwner(router, row, inboundOf(row), CAME_LOCKED)
+    } finally {
+      st.asking.delete(row.id)
     }
   }
 }
@@ -223,7 +253,7 @@ async function wakeQuota(router: Router, st: State, messages: MessagesStore): Pr
     if (answers.get(profile) !== null) continue
     const at = router.clock.now()
     const fresh = messages.get(row.id)
-    if (!fresh || fresh.state !== 'waiting' || fresh.reason !== 'quota' || !mayAutoDeliver(fresh, at)) continue
+    if (!fresh || fresh.state !== 'waiting' || fresh.reason !== 'quota' || !mayAutoDeliver(fresh, at) || router.intake?.busy(row.id)) continue
     try {
       messages.apply(row.id, { event: { t: 'resume' } }, at)
       endButtons(router, messages, row.id, at)
@@ -298,7 +328,6 @@ export function endButtons(router: Router, messages: MessagesStore, id: number, 
 // What the owner is asked about a message that has waited for 10 minutes.
 function stillWaits(row: InboxRow): string {
   const tail = 'and this is more than 10 minutes old. Use a button below to send it'
-  if (row.reason === 'locked') return `The bot is still locked, ${tail} once it is unlocked, or drop it.`
   if (row.reason === 'rate-limit') return `This is still kept for the rate limit, ${tail}, or drop it.`
   const who = row.target?.name || 'The session'
   return `${who} is still not connected, ${tail} when ${row.target?.name ? 'it' : 'the session'} is back, or drop it.`

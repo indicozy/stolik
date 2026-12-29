@@ -293,7 +293,7 @@ test('Retry of a failed transcription while locked: the tap is refused, nothing 
 })
 
 // The lock comes between the tap and the work: the tap was taken, the router is locked before the message goes on.
-test('a Retry that was tapped just before the lock: nothing is transcribed while locked, the message waits as locked and goes on after the unlock', async () => {
+test('a Retry that was tapped just before the lock: nothing is transcribed while locked or by the unlock; the message waits as locked and is asked about after it', async () => {
   const s = newStore()
   const h = await run(s)
   await connect(h)
@@ -311,6 +311,10 @@ test('a Retry that was tapped just before the lock: nothing is transcribed while
   assert.equal(row(s, 10)?.state, 'waiting', 'and the message is not lost to it')
   assert.equal(row(s, 10)?.reason, 'locked')
   setLocked(h.router, false, 'test')
+  await pass(h, 2 * SWEEP_MS)
+  assert.equal(h.transcribedCount(), 1, 'the unlock sends nothing on by itself')
+  assert.deepEqual(got(h), [])
+  await tap(h, buttons(h, 'came in while the bot was locked')[0]?.[1] ?? '')
   await pass(h, 1000)
   assert.equal(h.transcribedCount(), 2)
   assert.equal(got(h).length, 1)

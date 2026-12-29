@@ -23,7 +23,7 @@ import { makeIntake, type IntakeMode } from '../src/router/intake.ts'
 import { SESSIONS_BACK_MS } from '../src/router/replay.ts'
 import { LOCK_TEXT, SWEEP_MS } from '../src/router/shared.ts'
 import { INBOUND_RATE_LIMIT, INBOUND_RATE_WINDOW_MS, SPAWN_FLUSH_DELAY_MS } from '../src/router/state.ts'
-import { DISCORD_GUILD, DISCORD_OWNER, FakeConn, flush, harness, textFrom } from './helpers/fakes.ts'
+import { DISCORD_GUILD, DISCORD_OWNER, FakeConn, FakeStore, flush, harness, textFrom } from './helpers/fakes.ts'
 
 const PROJ = `${process.env.HOME ?? '/home'}/proj-keep`
 const NAME = 'proj-keep'
@@ -138,64 +138,97 @@ function bridgeFor(h: H): AddonBridge {
 
 // ---------- the lock ----------
 
-test('messages sent while locked wait, the lock text is said once, and they go on in order after an unlock 5 minutes later', async () => {
+const LOCKED_ASK = 'came in while the bot was locked'
+const lateButtons = (h: H): number => h.chat.sent.filter(m => (m.opts?.rows ?? []).some(r => r.some(b => (b.data ?? '').startsWith('lt:')))).length
+
+// /lock means: ignore all messages until it is unlocked at the desk. Whoever wrote meanwhile may not be the owner, so
+// nothing that came in during the lock is ever sent on by itself.
+for (const minutes of [5, 11]) {
+  test(`messages sent while locked wait with no buttons; after an unlock ${minutes} minutes later each is asked once, oldest first, and nothing goes by itself`, async () => {
+    const s = newStore()
+    const h = await run(s)
+    await connect(h)
+    setLocked(h.router, true, 'test')
+    await text(h, 'one', 10)
+    await text(h, 'two', 11)
+    assert.equal(row(s, 10)?.state, 'waiting')
+    assert.equal(row(s, 10)?.reason, 'locked')
+    assert.equal(row(s, 11)?.reason, 'locked')
+    assert.equal(said(h, LOCK_TEXT), 1)
+    await pass(h, minutes * MIN)
+    assert.deepEqual(got(h), [], 'a lock is never passed')
+    assert.equal(lateButtons(h), 0, 'no buttons while locked')
+    setLocked(h.router, false, 'test')
+    await pass(h, 3 * SWEEP_MS)
+    assert.deepEqual(got(h), [], 'nothing is sent on by itself after the unlock')
+    const asked = h.chat.sent.filter(m => m.text.includes(LOCKED_ASK))
+    assert.equal(asked.length, 2, JSON.stringify(h.chat.texts()))
+    assert.deepEqual(asked.map(m => m.opts?.replyTo), [tgMsg(10), tgMsg(11)], 'oldest first')
+    assert.deepEqual((asked[0]?.opts?.rows ?? []).flat().map(b => b.text), ['Send now', 'Drop'])
+    assert.equal(row(s, 10)?.reason, 'locked')
+    await tap(h, (asked[0]?.opts?.rows ?? [])[0]?.[0]?.data ?? '')
+    await pass(h, 1000)
+    assert.deepEqual(got(h), ['one'], 'Send now sends that one')
+    await tap(h, (asked[1]?.opts?.rows ?? [])[0]?.[1]?.data ?? '')
+    assert.equal(row(s, 11)?.state, 'dropped')
+    await pass(h, 3 * SWEEP_MS)
+    assert.deepEqual(got(h), ['one'])
+    assert.equal(h.chat.sent.filter(m => m.text.includes(LOCKED_ASK)).length, 2, 'asked once each')
+  })
+}
+
+test('a message sent on after the unlock and caught by a new lock waits again, and is asked again after the next unlock', async () => {
   const s = newStore()
   const h = await run(s)
   await connect(h)
   setLocked(h.router, true, 'test')
   await text(h, 'one', 10)
-  await text(h, 'two', 11)
-  assert.equal(row(s, 10)?.state, 'waiting')
-  assert.equal(row(s, 10)?.reason, 'locked')
-  assert.equal(row(s, 11)?.reason, 'locked')
-  assert.equal(said(h, LOCK_TEXT), 1)
-  await pass(h, 5 * MIN)
-  assert.deepEqual(got(h), [], 'a lock is never passed')
   setLocked(h.router, false, 'test')
   await pass(h, 1000)
-  assert.deepEqual(got(h), ['one', 'two'])
-  assert.equal(row(s, 10)?.state, 'handed')
-  assert.equal(h.chat.sent.filter(m => (m.opts?.rows ?? []).some(r => r.some(b => (b.data ?? '').startsWith('lt:')))).length, 0, 'no question was asked')
-})
-
-test('an unlock after 11 minutes sends nothing by itself: the message has Send now / Drop, once, and Send now delivers it', async () => {
-  const s = newStore()
-  const h = await run(s)
-  await connect(h)
-  setLocked(h.router, true, 'test')
-  await text(h, 'one', 10)
-  await pass(h, 11 * MIN)
-  assert.equal(said(h, 'still locked'), 1, JSON.stringify(h.chat.texts()))
-  assert.deepEqual(buttons(h, 'still locked').map(b => b[0]), ['Send now', 'Drop'])
+  const sendNow = buttons(h, LOCKED_ASK)[0]?.[1] ?? ''
+  // The router is locked again before the queue reaches the message.
+  const requeue = h.chat.requeue.bind(h.chat)
+  h.chat.requeue = m => { setLocked(h.router, true, 'test'); requeue(m) }
+  await tap(h, sendNow)
+  h.chat.requeue = requeue
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h), [])
+  assert.equal(row(s, 10)?.reason, 'locked')
   setLocked(h.router, false, 'test')
   await pass(h, 2 * SWEEP_MS)
-  assert.deepEqual(got(h), [], 'not by itself')
-  assert.equal(said(h, 'still locked'), 1)
-  await tap(h, buttons(h, 'still locked')[0]?.[1] ?? '')
-  await pass(h, 1000)
-  assert.deepEqual(got(h), ['one'])
+  assert.deepEqual(got(h), [], 'not by itself, though it was sent on once')
+  assert.equal(h.chat.sent.filter(m => m.text.includes(LOCKED_ASK)).length, 2)
 })
 
-test('Send now while still locked does nothing (a tap is refused while locked); after the unlock it delivers', async () => {
+test('an edit received while locked changes nothing and reaches no session without a tap', async () => {
+  const s = newStore()
+  const h = await run(s)
+  const ses = await connect(h)
+  await text(h, `to ${NAME}: delivered text`, 9)
+  h.away.add(String(ses.key))
+  await text(h, `to ${NAME}: first text`, 10)
+  setLocked(h.router, true, 'test')
+  await edit(h, `to ${NAME}: evil text`, 10)
+  await edit(h, `to ${NAME}: evil correction`, 9)
+  assert.equal(row(s, 10)?.prepared?.body, 'first text', 'the waiting original is as it was')
+  setLocked(h.router, false, 'test')
+  h.away.delete(String(ses.key))
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h), ['delivered text', 'first text'], 'the original goes by its own rule, unchanged, and no correction is sent')
+  assert.equal(h.chat.sent.filter(m => m.text.includes(LOCKED_ASK)).length, 2, 'each edit is asked about')
+})
+
+test('a permission verdict typed while locked is refused as today and never replayed', async () => {
   const s = newStore()
   const h = await run(s)
   await connect(h)
   setLocked(h.router, true, 'test')
-  await text(h, 'one', 10)
-  await pass(h, 11 * MIN)
-  const sendNow = buttons(h, 'still locked')[0]?.[1] ?? ''
-  const before = h.chat.answers.length
-  await tap(h, sendNow)
-  await pass(h, 1000)
-  assert.equal(h.chat.answers[before]?.text, 'locked')
-  assert.deepEqual(got(h), [], 'the lock is not passed')
-  assert.equal(row(s, 10)?.reason, 'locked')
+  await text(h, 'yes abcde', 10)
+  assert.notEqual(row(s, 10)?.state, 'waiting')
   setLocked(h.router, false, 'test')
   await pass(h, 2 * SWEEP_MS)
-  assert.deepEqual(got(h), [], 'over 10 minutes: not by itself')
-  await tap(h, sendNow)
-  await pass(h, 1000)
-  assert.deepEqual(got(h), ['one'])
+  assert.equal(lateButtons(h), 0)
+  assert.deepEqual(got(h), [])
 })
 
 test('a message of somebody else is never kept, locked or not', async () => {
@@ -210,7 +243,30 @@ test('a message of somebody else is never kept, locked or not', async () => {
   assert.deepEqual(got(h), [])
 })
 
-test('messages kept by the lock survive a restart: no buttons at the start, and they go on once the router is unlocked', async () => {
+test('messages kept by the lock survive a restart: no buttons while the next start is still locked, and after the unlock they are asked, not sent', async () => {
+  const s = newStore()
+  const first = await run(s)
+  await connect(first)
+  setLocked(first.router, true, 'test')
+  await text(first, 'one', 10)
+  const store = new FakeStore()
+  store.setLocked(true)
+  const h = await run(s, { harness: { store } })
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS + 12 * MIN)
+  assert.equal(lateButtons(h), 0, `no buttons while locked: ${JSON.stringify(h.chat.texts())}`)
+  assert.deepEqual(got(h), [])
+  setLocked(h.router, false, 'test')
+  await pass(h, 3 * SWEEP_MS)
+  assert.deepEqual(got(h), [], 'nothing by itself')
+  assert.equal(lateButtons(h), 1, 'asked once')
+  const sendNow = [...h.chat.sent].reverse().find(m => (m.opts?.rows ?? []).length > 0)?.opts?.rows?.[0]?.[0]?.data ?? ''
+  await tap(h, sendNow)
+  await pass(h, 1000)
+  assert.deepEqual(got(h), ['one'])
+})
+
+test('messages kept by the lock and a start that is not locked: they are asked at the sweep, not sent', async () => {
   const s = newStore()
   const first = await run(s)
   await connect(first)
@@ -219,8 +275,8 @@ test('messages kept by the lock survive a restart: no buttons at the start, and 
   const h = await run(s)
   await connect(h)
   await pass(h, SESSIONS_BACK_MS + 2 * SWEEP_MS)
-  assert.equal(h.chat.sent.filter(m => (m.opts?.rows ?? []).some(r => r.some(b => (b.data ?? '').startsWith('lt:')))).length, 0, JSON.stringify(h.chat.texts()))
-  assert.deepEqual(got(h), ['one'], 'this start is not locked, so it goes on')
+  assert.deepEqual(got(h), [])
+  assert.equal(h.chat.sent.filter(m => m.text.includes(LOCKED_ASK)).length, 1, JSON.stringify(h.chat.texts()))
 })
 
 // ---------- the rate limit ----------
@@ -337,6 +393,31 @@ test('a held message survives a restart: its addon releases it once, and another
   const twice = (await bridge.request('cost-guard', 'release', { messageId: 'tg:10' })) as { ok: boolean }
   assert.equal(twice.ok, false)
   assert.deepEqual(got(h), ['hello'])
+})
+
+test('after a restart the key of a held message belongs to a session with other rights: release is refused, the hold stays, and drop does not touch that session', async () => {
+  const s = newStore()
+  const addons = new GateAddons()
+  addons.hold = true
+  const first = await run(s, { harness: { addons } })
+  const ses = await connect(first)
+  ses.startedWith = { profile: 'claude', readOnly: true }
+  await text(first, `to ${NAME}: hello`, 10)
+  assert.equal(row(s, 10)?.reason, 'held')
+
+  const h = await run(s, { harness: { addons: new GateAddons() } })
+  // The same key, and write rights now: it is not the session the message was meant for.
+  const other = await connect(h)
+  other.startedWith = { profile: 'claude', readOnly: false }
+  const bridge = bridgeFor(h)
+  const res = (await bridge.request('cost-guard', 'release', { messageId: 'tg:10' })) as { ok: boolean; error?: string }
+  assert.equal(res.ok, false)
+  assert.match(res.error ?? '', /gone or not connected/)
+  assert.deepEqual(got(h), [])
+  assert.equal(h.router.holds.size, 1, 'the hold stays')
+  assert.equal(row(s, 10)?.reason, 'held')
+  assert.deepEqual(await bridge.request('cost-guard', 'drop', { messageId: 'tg:10' }), { ok: true })
+  assert.equal(other.reacted.length, 0, 'the other session follows no reaction of this message')
 })
 
 test('a hold dropped by its addon after a restart ends the message', async () => {

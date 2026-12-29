@@ -20,6 +20,7 @@ import type { DbStorePort } from '../ports.ts'
 import type { Router } from './core.ts'
 import { send, startableDirs } from './deliver.ts'
 import { findSession, rightsFit } from './dispatch.ts'
+import type { Session } from '../brain/sessions.ts'
 import type { Hold } from './gate.ts'
 import { textLimit, chunkText, type Rows } from './state.ts'
 import { layoutButtonRows } from '../brain/chat-layout.ts'
@@ -334,17 +335,24 @@ export class AddonBridge implements UsagePort {
     return { id, hold }
   }
 
+  // The connected session a hold is for, or null. A hold that names its session as its row does (mode "keep") is matched
+  // only that way, with the rights the message was meant for: its key may belong to another process by now, above all
+  // after a restart. A hold without that is matched by its key, as before.
+  private holdSession(hold: Hold): Session | null {
+    if (hold.ref) {
+      const found = findSession(this.r, hold.ref)
+      return found && rightsFit(found, hold.ref) ? found : null
+    }
+    const s = this.r.registry.get(hold.sessionKey)
+    return s && this.r.agentFor(hold.sessionKey).isConnected(hold.sessionKey) ? s : null
+  }
+
   // Delivers a held message to its session now, once (the gate is skipped). When the session is gone or not connected the
   // hold stays, so the addon can drop it. A failed delivery puts the hold back.
   private async release(addon: string, payload: Record<string, unknown>): Promise<{ ok: boolean; error?: string }> {
     const own = this.ownHold(addon, payload)
     if ('error' in own) return { ok: false, error: own.error }
-    // A hold read back after a restart names its session as its row does: the session has registered again since.
-    const ref = own.hold.ref
-    const byKey = this.r.registry.get(own.hold.sessionKey)
-    const live = byKey && this.r.agentFor(byKey.key).isConnected(byKey.key) ? byKey : null
-    const found = live ?? (ref && this.r.intake?.keeps ? findSession(this.r, ref) : null)
-    const s = found && (found === live || (ref !== undefined && rightsFit(found, ref))) ? found : null
+    const s = this.holdSession(own.hold)
     if (!s) return { ok: false, error: 'the session is gone or not connected' }
     this.r.holds.take(own.id)
     if (await send(this.r, s, own.hold.m, own.hold.p, { bypassGate: true })) return { ok: true }
@@ -364,7 +372,8 @@ export class AddonBridge implements UsagePort {
     if ('error' in own) return { ok: false, error: own.error }
     this.r.holds.take(own.id)
     settle(this.r, own.hold.m, 'addon', { reason: `not sent on by ${addon}` })
-    const s = this.r.registry.get(own.hold.sessionKey)
+    // The reaction is followed on the session the hold is for, never on one that only has its key.
+    const s = own.hold.ref ? this.holdSession(own.hold) : this.r.registry.get(own.hold.sessionKey)
     if (s) track(this.r, s, own.id, 'done')
     else this.r.chat.react(own.id, 'done').catch(() => {})
     return { ok: true }
