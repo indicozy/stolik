@@ -5,6 +5,7 @@
 //  - It was being given to a session: that session gets it again, marked as a possible repeat.
 //  - Its session was starting: it is given to that session when it registers.
 //  - Something had begun that must not run twice, or it is over 10 minutes old: the owner is told, nothing is sent.
+import { wasCutOffTap } from './buttons.ts'
 import type { AlbumItem, Inbound } from '../brain/chat-types.ts'
 import type { InboxRow, SessionRef } from '../brain/messages-types.ts'
 import type { Session } from '../brain/sessions.ts'
@@ -416,6 +417,8 @@ async function tellOwner(router: Router, row: InboxRow, text: string): Promise<v
   state?.telling.add(row.id)
   try {
     if ('pressId' in row.payload) {
+      // A tap that claimed a durable button gets its own line, with Do it again (buttons.ts).
+      if (wasCutOffTap(router, row.payload.pressId)) return
       await say(router, 'A restart cut off a button you tapped. Tap it again if nothing happened.')
       return
     }

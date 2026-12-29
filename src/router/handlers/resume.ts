@@ -129,7 +129,16 @@ export function notifyCrash(router: Router, s: Session): void {
   const id = newRouteId()
   putResume(router, id, [item], now, to)
   keepResume(router, id, [{ label: 'Resume', data: `rt:u:${id}` }])
-  void say(router, `pi run in ${crash.project} was interrupted.`, undefined, to, [[{ text: 'Resume', data: `rt:u:${id}` }]])
+  const notice = `pi run in ${crash.project} was interrupted.`
+  const button = [[{ text: 'Resume', data: `rt:u:${id}` }]]
+  // Config `buttons` "durable": the notice is sent here, so the row of its button gets the message that carries it.
+  if (router.buttonRows) {
+    void router.chat.sendText(notice, { ...to, rows: button })
+      .then((msgId) => placeShown(router, 'resume', id, msgId, to.dm === true))
+      .catch((e: unknown) => router.logger.log(`send failed: ${errMsg(e)}`))
+    return
+  }
+  void say(router, notice, undefined, to, button)
 }
 
 // The [Resume] button of a crash notice (`rt:u:<id>`): the same resume as a /resume tap.

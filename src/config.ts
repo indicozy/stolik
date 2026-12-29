@@ -191,7 +191,7 @@ export const REPO_DIR = join(dirname(fileURLToPath(import.meta.url)), '..')
 //   buttons        "memory"|"durable"  where the entries behind route, resume, opencode, addon and voice echo buttons are
 //                                  kept. "memory" (default, also when the key is absent): in the process, so a restart ends
 //                                  them. "durable": in the message store, so they work after a restart. Needs the message
-//                                  store (inbox not "off"); without it this counts as "memory".
+//                                  store with inbox "on" or "keep"; without it this counts as "memory".
 //   startWhenNoSession boolean     with no live session at all, a plain General message that is not a reply starts a session
 //                                  by itself (a folder named or picked by the route addon, quota permitting), and a message in
 //                                  a folder topic with no live session in that folder starts one there (default true).

@@ -6,7 +6,7 @@
 //  - a final tap claims the row: one tap wins, a second one is "Already handled";
 //  - a claim that was never finished (the router was killed) is told at the next start, with Do it again.
 import type { ButtonPress, MessageId, SendTarget } from '../brain/chat-types.ts'
-import type { ButtonKind, MessagesStore } from '../brain/messages-types.ts'
+import type { ButtonKind, ButtonRow, MessagesStore } from '../brain/messages-types.ts'
 import type { Router } from './core.ts'
 import { durablePending, type PendingStore } from './pending-store.ts'
 import { errMsg } from './log.ts'
@@ -93,16 +93,30 @@ const CLAIMED_KINDS: ReadonlySet<ButtonKind> = new Set<ButtonKind>(['route', 're
 // At start: a tap that was taken and never finished (the router was killed between the claim and the end of what the tap
 // does). Nothing runs again by itself. The entry is live again as it was shown, and the owner gets one line with the button
 // that was tapped, as Do it again: its callback data is the same, so the same handler takes it.
-export async function tellInterruptedTaps(router: Router): Promise<void> {
+const cutPresses = new WeakMap<Router, Set<string>>()
+
+// Read at start, before anything else looks at the taps of the last run: the claimed buttons of these kinds, and the press
+// each was claimed by. The replay says nothing about such a press (wasCutOffTap): it gets the one line below.
+export function cutOffTaps(router: Router): ButtonRow[] {
   const messages = router.buttonRows
-  if (!messages) return
-  let cut
+  if (!messages) return []
   try {
-    cut = messages.claimedButtons().filter((b) => CLAIMED_KINDS.has(b.kind))
+    const cut = messages.claimedButtons().filter((b) => CLAIMED_KINDS.has(b.kind))
+    cutPresses.set(router, new Set(cut.flatMap((b) => (b.pressKey === null ? [] : [b.pressKey]))))
+    return cut
   } catch (e) {
     router.logger.log(`interrupted taps not read: ${errMsg(e)}`)
-    return
+    return []
   }
+}
+
+export function wasCutOffTap(router: Router, pressId: string): boolean {
+  return cutPresses.get(router)?.has(pressId) === true
+}
+
+export async function tellInterruptedTaps(router: Router, cut: ButtonRow[]): Promise<void> {
+  const messages = router.buttonRows
+  if (!messages) return
   for (const b of cut) {
     const now = router.clock.now()
     const k = isKept(b.payload)

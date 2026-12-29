@@ -38,7 +38,7 @@ import {
 } from '../state.ts'
 import type { Router } from '../core.ts'
 import { onCrashResume } from './resume.ts'
-import { sessionRef, settle, settleNotDelivered } from '../outcome.ts'
+import { openInbound, sessionRef, settle, settleNotDelivered } from '../outcome.ts'
 
 export const OC_UNAVAILABLE_TEXT = 'opencode is not available here.'
 export const OC_USAGE = 'Usage: oc <name>: <text>. <name> is a trusted folder.'
@@ -419,16 +419,18 @@ export function putRoutePending(router: Router, id: string, p: RoutePending): vo
   if (!router.buttonRows) return
   const to = inboundTarget(router, p.m)
   const inboxId = router.intake?.rowOf(p.m.intakeKeys ?? []) ?? null
+  p.rowId = inboxId
   const stored = storedRoute(id, p, inboxId)
   keepShown(router, 'route', id, stored.v, stored.shown, ROUTE_PENDING_TTL_MS, ROUTE_PENDING_CAP, { to, messageId: p.messageId, dm: to.dm === true, inboxId })
 }
 
 // A route entry as it is kept: plain data. `inboxId` is the row of its message, when it has one.
-type StoredRoute = Omit<RoutePending, 'candidates' | 'from' | 'pick'> & { candidates: SessionRef[]; from?: SessionRef; pick?: SessionRef; inboxId: number | null }
+type StoredRoute = Omit<RoutePending, 'candidates' | 'from' | 'pick' | 'rowId' | 'fromRow'> & { candidates: SessionRef[]; from?: SessionRef; pick?: SessionRef; inboxId: number | null }
 
 // The entry as plain data, and its session buttons as shown (the label a cut-off tap is named by).
-function storedRoute(id: string, p: RoutePending, inboxId: number | null = null): { v: StoredRoute; shown: ShownButton[] } {
-  const { candidates, from, pick, m, ...rest } = p
+function storedRoute(id: string, p: RoutePending, row: number | null = null): { v: StoredRoute; shown: ShownButton[] } {
+  const { candidates, from, pick, m, rowId, fromRow: _fromRow, ...rest } = p
+  const inboxId = row ?? rowId ?? null
   const { intakeKeys: _keys, ...message } = m
   const v: StoredRoute = {
     ...rest, m: message, candidates: candidates.map(sessionRef), ...(from ? { from: sessionRef(from) } : {}), ...(pick ? { pick: sessionRef(pick) } : {}), inboxId,
@@ -467,12 +469,17 @@ function liveRoute(router: Router, v: StoredRoute): { p: RoutePending; gone: Ses
     if (!s) gone.push(ref)
     return s
   }
-  const { candidates, from, pick, inboxId: _row, ...rest } = v
+  const { candidates, from, pick, inboxId, ...rest } = v
   const live = candidates.map(find).filter((x): x is Session => x !== null)
   const before = gone.length
   const f = from ? find(from) : null
   const k = pick ? find(pick) : null
-  return { p: { ...rest, candidates: live, ...(f ? { from: f } : {}), ...(k ? { pick: k } : {}) }, gone, pickGone: gone.length > before }
+  // The message belongs to its row again while that row is open: what a tap does with it (a hand-over, a start, a mode) is
+  // then noted on the row as it is for a tap of the same run, and the row cannot be left behind for a second delivery.
+  const row = inboxId !== null ? router.buttonRows?.get(inboxId) ?? null : null
+  const m: Inbound = { ...rest.m, ...(row && row.settledAt === null ? { intakeKeys: [row.intakeKey] } : {}) }
+  if (m.intakeKeys) openInbound(m)
+  return { p: { ...rest, m, candidates: live, ...(f ? { from: f } : {}), ...(k ? { pick: k } : {}), rowId: inboxId, fromRow: true }, gone, pickGone: gone.length > before }
 }
 
 // Ends a pending route. A delivered or started message just loses its button; a moved one keeps its target; the rest say so.
@@ -503,8 +510,7 @@ export async function onRouteCallback(router: Router, cb: ButtonPress, r: RouteC
   // An entry of this run is the object the handlers change; its row follows it after every tap. An entry of an earlier run
   // is read from its row, once: the tap acts on what the keyboard showed.
   const messages = router.buttonRows
-  const fromRow = router.routePending.get(id) === undefined
-  if (fromRow) {
+  if (router.routePending.get(id) === undefined) {
     const { p, gone, pickGone } = liveRoute(router, at.v)
     if (gone.length > 0) return routeGone(router, id, p, gone, pickGone, at.v.inboxId, answer)
     router.routePending.put(id, p)
@@ -512,26 +518,26 @@ export async function onRouteCallback(router: Router, cb: ButtonPress, r: RouteC
   const p = router.routePending.get(id)
   if (!p || !messages) return answer('expired, resend')
   const final = FINAL_TAPS.has(r.kind)
-  // The row of the message, for an entry of an earlier run: it waits for this choice, and the router may have asked about
-  // it again since (Send now / Drop). The tap and that question must not both act on it.
-  const row = fromRow && at.v.inboxId !== null ? messages.get(at.v.inboxId) : null
-  if (row && final && !(row.state === 'waiting' && row.reason === 'needs-choice')) {
+  // An entry of an earlier run whose message has not gone anywhere yet: its row waits for this choice, and the router may
+  // have asked about it again since the restart (Send now / Drop). A tap here and that question must not both act on it:
+  // the tap counts only while the row still waits for the choice, and it ends that question.
+  const sends = final && p.fromRow === true && (p.mode === 'ask' || p.mode === 'confirm' || p.mode === 'folder' || p.mode === 'launch')
+  const row = sends && p.rowId !== null && p.rowId !== undefined ? messages.get(p.rowId) : null
+  if (row && !(row.state === 'waiting' && row.reason === 'needs-choice')) {
     router.routePending.delete(id)
     dropShown(router, 'route', id)
     void router.chat.editRows(p.messageId, p.text, []).catch(() => {})
     return answer(HANDLED_TEXT)
   }
-  if (row && r.kind === 's') return pickFromRow(router, cb, id, p, r.idx, row, answer)
+  if (row && r.kind === 's' && p.mode === 'ask') return pickFromRow(router, cb, id, p, r.idx, row, answer)
   let won = false
   try {
-    // A start, a stop or a mode for a message that still waits ends that wait in the write of the claim: the question
-    // the router asked about the message cannot send it a second time.
-    won = !final || takeTap(router, 'route', id, cb, row ? (tx) => { tx.apply(row.id, { event: { t: 'drop' }, set: { outcome: 'handled by a button after a restart' } }, router.clock.now()) } : undefined)
+    won = !final || takeTap(router, 'route', id, cb)
   } catch (e) {
     router.logger.log(`route tap not taken: ${errMsg(e)}`)
   }
   if (!won) return answer(HANDLED_TEXT)
-  if (row && final) endLateButtons(router, row.id)
+  if (row) endLateButtons(router, row.id)
   try {
     await routeTap(router, r, answer)
   } finally {

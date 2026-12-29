@@ -27,7 +27,7 @@ import { logSocketDrop } from './outcome.ts'
 import type { Intake } from './intake.ts'
 import { resumeAtStart, startOutbox, stopOutbox, type OutboxMode } from './outbox.ts'
 import { handleOrReplay, replayAtStart } from './replay.ts'
-import { tellInterruptedTaps } from './buttons.ts'
+import { cutOffTaps, tellInterruptedTaps } from './buttons.ts'
 import { onChatEvent } from './handlers/group.ts'
 import { announceBoot, stripStaleKeyboards, sweep } from './handlers/timers.ts'
 import { onAccessLost } from './handlers/group.ts'
@@ -413,8 +413,10 @@ export class Router {
     this.statusButton = deps.statusButton ?? true
     this.intake = deps.intake
     this.outbox = deps.intake ? (deps.outbox ?? 'memory') : 'memory'
-    this.buttonRows = deps.buttons === 'durable' && deps.intake ? deps.intake.messages : null
-    if (deps.buttons === 'durable' && !deps.intake) this.logger.log('buttons "durable" needs the message store (config inbox): buttons stay in memory')
+    // Only with a store whose rows live on over a restart (inbox "on" or "keep"): in "shadow" the rows of the last run are
+    // ended at start, so a button could not tell whether its message still waits.
+    this.buttonRows = deps.buttons === 'durable' && deps.intake?.replays ? deps.intake.messages : null
+    if (deps.buttons === 'durable' && !this.buttonRows) this.logger.log('buttons "durable" needs the message store (config inbox "on" or "keep"): buttons stay in memory')
     if (this.outbox !== (deps.outbox ?? 'memory')) this.logger.log(`outbox "${deps.outbox}" needs the message store (inbox); answers go out as with "memory"`)
     this.maxSpawnedSessions = deps.maxSpawnedSessions ?? 12
   }
@@ -495,9 +497,11 @@ export class Router {
     }
     for (const backend of this.allAgents()) await backend.start(socket, () => this.routerPids())
     await this.addons?.start()
+    // Config `buttons` "durable": the taps the last stop cut off are told, with Do it again (buttons.ts). They are read
+    // before the replay, which then says nothing more about those taps.
+    const cut = cutOffTaps(this)
     replayAtStart(this)
-    // Config `buttons` "durable": the taps the last stop cut off are told, with Do it again (buttons.ts).
-    void tellInterruptedTaps(this)
+    void tellInterruptedTaps(this, cut)
     this.chat.start()
     // Folder topics an older build left closed are reopened once (group mode only; see reopenClosedTopics).
     void reopenClosedTopics(this)

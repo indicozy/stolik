@@ -2,7 +2,7 @@
 // to the home chat, the startable folders, starting a full session, recording a run's cost, and the quota gate. Buttons
 // it sends are laid out for the chat app (buttons capability), their data kept in the host's token table (tokens.ts),
 // and come back as `ax:<token>`, routed to the addon. The request handler is wired in app.ts.
-import { atTap, keepShown } from './buttons.ts'
+import { atTap, keepShown, placeShown } from './buttons.ts'
 import { TOKEN_CAP, TOKEN_TTL_MS } from '../addons-host/tokens.ts'
 import { randomUUID } from 'node:crypto'
 import { openInbound, settle } from './outcome.ts'
@@ -168,6 +168,9 @@ export class AddonBridge implements UsagePort {
     // One group: the chunks go out in order, the buttons (if any) on the last one, the reply on the first.
     const ids = await this.r.chat.sendChunks(parts, { replyTo, ...(rows ? { rows } : {}) })
     this.rememberSent(addon, ids)
+    // Config `buttons` "durable": the rows of the buttons get the message that carries them, so its keyboard is kept at start.
+    const last = ids.at(-1)
+    if (rows && last !== undefined && last !== null) for (const b of rows.flat()) placeShown(this.r, 'addon', b.data.slice('ax:'.length), last, false)
     parts.forEach((part, i) => {
       // Every message the bot sends is logged (design §4.11), addon answers included, with an outbound audit event.
       logOutgoing(this.r, { kind: 'addon', text: part, tg_message_id: ids[i] })

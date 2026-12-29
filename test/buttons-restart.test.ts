@@ -164,6 +164,7 @@ test('resume list: a tap the router was killed on is told at the next start, wit
   assert.ok(notice, JSON.stringify(h.chat.texts()))
   assert.deepEqual((notice.opts?.rows ?? []).flat().map(b => b.text), ['Do it again'])
   assert.equal(resumed(h), 0, 'nothing runs by itself')
+  assert.ok(!h.chat.texts().some(t => t.includes('A restart cut off a button')), 'one notice for the tap, not two')
   assert.equal(await tap(h, firstData(notice)), undefined)
   assert.equal(resumed(h), 1)
   assert.equal(await tap(h, firstData(notice)), HANDLED)
@@ -423,6 +424,111 @@ test('session choice: a pick the router was killed on right after its claim: the
   assert.equal(await tap(h, dataOf(ask, /proj-btn/), ask.id), HANDLED)
   await pass(h, 2 * SWEEP_MS)
   assert.deepEqual(got(h), ['hello there'])
+})
+
+// A tap that is not the first one on the keyboard: New… and then a folder. The message's row goes the way it goes without a
+// restart, so the question the router asked about it at the start cannot send it a second time.
+async function newThenFolder(h: H, ask: Sent): Promise<string | undefined> {
+  await tap(h, dataOf(ask, /New/), ask.id)
+  const picker = h.chat.rowEdits.filter(e => e.messageId === ask.id).at(-1)
+  assert.ok(picker, `the folder picker is drawn: ${JSON.stringify(h.chat.texts())}`)
+  const folder = picker.rows.flat().find(b => /^rt:[fr]:/.test(b.data ?? ''))?.data ?? ''
+  assert.ok(folder !== '', JSON.stringify(picker.rows))
+  return tap(h, folder, ask.id)
+}
+
+test('session choice: New… and then a folder after a restart starts one session with the message, and the row is not left for a second delivery', async () => {
+  const s = newStore()
+  const { ask } = await routeAsk(s)
+  const h = await again(s)
+  await pass(h, 2 * SWEEP_MS)
+  const late = [...h.chat.sent].reverse().find(m => (m.opts?.rows ?? []).flat().some(b => /^lt:/.test(b.data ?? '')))
+  await newThenFolder(h, ask)
+  await pass(h, 1000)
+  const starts = h.agent.startedSessions.length
+  assert.equal(starts, 1, `one start: ${JSON.stringify([h.chat.texts().slice(-3), h.chat.answers.slice(-2)])}`)
+  const r = row(s, 10)
+  assert.ok(!(r?.state === 'waiting' && r.reason === 'needs-choice') || starts === 0, `the row went on with the tap: ${JSON.stringify([r?.state, r?.reason])}`)
+  if (late && starts === 1) {
+    const answer = await tap(h, dataOf(late, /Send now/))
+    assert.notEqual(answer, undefined, 'the old question does not send the message again')
+    await pass(h, 2 * SWEEP_MS)
+    assert.equal(h.agent.startedSessions.length, 1)
+    assert.deepEqual(got(h), [])
+  }
+})
+
+test('session choice: a start from the keyboard that the router was killed on: Do it again at the next start, and one start in all, the message not lost', async () => {
+  const s = newStore()
+  const { ask } = await routeAsk(s)
+  const mid = await again(s)
+  await tap(mid, dataOf(ask, /New/), ask.id)
+  const picker = mid.chat.rowEdits.filter(e => e.messageId === ask.id).at(-1)
+  const folder = picker?.rows.flat().find(b => /^rt:[fr]:/.test(b.data ?? ''))?.data ?? ''
+  assert.ok(folder !== '')
+  dieAtTheTap(mid)
+  void mid.chat.callback({ pressId: 'dead3', data: folder, message: ask.id, from: mid.router.ownerId })
+  await flush()
+
+  const h = await again(s)
+  await pass(h, 2 * SWEEP_MS)
+  const notice = h.chat.sent.find(m => INTERRUPTED.test(m.text))
+  assert.ok(notice, JSON.stringify(h.chat.texts()))
+  await tap(h, dataOf(notice, /Do it again/), ask.id)
+  await pass(h, 1000)
+  assert.equal(mid.agent.startedSessions.length + h.agent.startedSessions.length, 1, 'one start in all')
+  const r = row(s, 10)
+  assert.ok(r && !['dropped', 'expired', 'refused'].includes(r.state), `the message is not lost: ${JSON.stringify([r?.state, r?.reason])}`)
+  await tap(h, dataOf(notice, /Do it again/), ask.id)
+  await pass(h, 1000)
+  assert.equal(mid.agent.startedSessions.length + h.agent.startedSessions.length, 1)
+})
+
+test('session choice with inbox "on": a pick after a restart delivers once; with inbox "shadow" the buttons stay in memory', async () => {
+  const s = newStore()
+  const first = await run(s, { mode: 'on' })
+  await connect(first, 4242, PROJ)
+  await connect(first, 4243, PROJ2)
+  await text(first, 'hello there', 10)
+  const ask = [...first.chat.sent].reverse().find(m => (m.opts?.rows ?? []).flat().some(b => /^rt:s:/.test(b.data ?? '')))
+  assert.ok(ask)
+  const h = await run(s, { mode: 'on' })
+  await connect(h, 4242, PROJ)
+  await connect(h, 4243, PROJ2)
+  await pass(h, SESSIONS_BACK_MS + 1000)
+  await tap(h, dataOf(ask, /proj-two/), ask.id)
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h), ['hello there'])
+  assert.equal(await tap(h, dataOf(ask, /proj-two/), ask.id), HANDLED)
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h), ['hello there'])
+
+  const s2 = newStore()
+  const sh = await run(s2, { mode: 'shadow' })
+  await connect(sh, 4242, PROJ)
+  await connect(sh, 4243, PROJ2)
+  await text(sh, 'hello there', 10)
+  const ask2 = [...sh.chat.sent].reverse().find(m => (m.opts?.rows ?? []).flat().some(b => /^rt:s:/.test(b.data ?? '')))
+  assert.ok(ask2)
+  assert.equal(s2.liveButtons('route').length, 0, 'nothing is written in shadow')
+  const sh2 = await run(s2, { mode: 'shadow' })
+  await connect(sh2, 4243, PROJ2)
+  assert.equal(await tap(sh2, dataOf(ask2, /proj-two/), ask2.id), 'expired, resend')
+  assert.deepEqual(got(sh2), [])
+})
+
+test('the keyboard of an addon button is not stripped at start', async () => {
+  const s = newStore()
+  const first = await run(s, { harness: { addons: new Addons() } })
+  await bridgeFor(first).request('modes', 'send', { text: 'answer', rows: [[{ text: 'Continue', data: 'c:abcd0123' }]] })
+  const sent = withRows(first, 'answer')
+  assert.ok(sent)
+  const h = await run(s, { harness: { addons: new Addons() } })
+  h.store.readLiveButtons = () => JSON.stringify([{ messageId: sent.id, dm: true }, { messageId: tgMsg(999), dm: true }])
+  h.chat.clearedKeyboards.length = 0
+  stripStaleKeyboards(h.router)
+  await pass(h, 5000)
+  assert.deepEqual(h.chat.clearedKeyboards.map(c => String(c.messageId)), [String(tgMsg(999))])
 })
 
 // ---------- keyboards at start ----------
