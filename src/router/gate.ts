@@ -4,6 +4,7 @@ import type { SessionKey } from '../brain/sessions.ts'
 import type { Inbound } from '../brain/chat-types.ts'
 import type { MessageId } from '../brain/chat-types.ts'
 import type { Prepared } from './shared.ts'
+import type { SessionRef } from '../brain/messages-types.ts'
 
 // Holds kept at once. Past this, the oldest hold is dropped (its message is simply not delivered any more).
 export const HOLD_CAP = 50
@@ -15,6 +16,8 @@ export type Hold = {
   // The addon that held it. Only that addon may release, drop or read it.
   addon: string
   heldAt: number
+  // Mode "keep": the session as the message's row names it, for a hold that was read back after a restart.
+  ref?: SessionRef
 }
 
 export class Holds {
@@ -26,10 +29,12 @@ export class Holds {
     this.cap = cap
   }
 
-  // Stores a hold. A hold past the cap pushes out the oldest one (insertion order).
-  put(h: Hold): void {
+  // Stores a hold. A hold past the cap pushes out the oldest one (insertion order). `kept`: the hold is also a row of the
+  // message store (mode "keep"), which must not lose its hold: the cap does not apply.
+  put(h: Hold, kept = false): void {
     this.byId.delete(h.m.messageId)
     this.byId.set(h.m.messageId, h)
+    if (kept) return
     while (this.byId.size > this.cap) {
       const oldest = this.byId.keys().next().value as MessageId
       this.byId.delete(oldest)

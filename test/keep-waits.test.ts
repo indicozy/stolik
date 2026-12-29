@@ -1,0 +1,580 @@
+// Mode "keep", the waits that end by themselves or by the owner (step 6c): the lock, the rate limit, the quota, a hold of
+// an addon, an edit of a message that still waits or was handed over, and /pending.
+import './helpers/isolate.ts'
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { openMessages } from '../src/adapters/messages-sqlite.ts'
+import { tgMsg } from '../src/adapters/chat/tg-ids.ts'
+import { KeyedSerial } from '../src/adapters/chat/telegram.ts'
+import type { ChatId, MessageId, ThreadId } from '../src/brain/chat-types.ts'
+import { AUTO_DELIVER_MS, next } from '../src/brain/inbox.ts'
+import type { InboxRow, MessagesStore } from '../src/brain/messages-types.ts'
+import type { Session } from '../src/brain/sessions.ts'
+import * as chatCli from '../src/cli/chat.ts'
+const pendingText = (chatCli as unknown as { pendingText: (rows: InboxRow[], now: number) => string }).pendingText
+import type { AddonInfo, AddonsPort } from '../src/ports.ts'
+import { AddonBridge } from '../src/router/addon-bridge.ts'
+import { HOLD_CAP } from '../src/router/gate.ts'
+import { setLocked } from '../src/router/handlers/socket.ts'
+import { makeIntake, type IntakeMode } from '../src/router/intake.ts'
+import { SESSIONS_BACK_MS } from '../src/router/replay.ts'
+import { LOCK_TEXT, SWEEP_MS } from '../src/router/shared.ts'
+import { INBOUND_RATE_LIMIT, INBOUND_RATE_WINDOW_MS, SPAWN_FLUSH_DELAY_MS } from '../src/router/state.ts'
+import { DISCORD_GUILD, DISCORD_OWNER, FakeConn, flush, harness, textFrom } from './helpers/fakes.ts'
+
+const PROJ = `${process.env.HOME ?? '/home'}/proj-keep`
+const NAME = 'proj-keep'
+const MIN = 60_000
+
+type HarnessOpts = NonNullable<Parameters<typeof harness>[0]>
+// A change the message store refused, or a message that ended without an outcome, fails the test process: a test must not
+// pass over a row that was silently left as it was.
+function storeLog(line: string): void {
+  if (!/not kept|ended without an outcome/.test(line)) return
+  process.stderr.write(`message store: ${line}\n`)
+  process.exitCode = 1
+}
+
+type H = Awaited<ReturnType<typeof run>>
+
+function newStore(): MessagesStore {
+  return openMessages(':memory:', { next })
+}
+
+// An addons port whose gate holds every message while `hold` is set, in the name of `addon`.
+class GateAddons implements AddonsPort {
+  hold = false
+  addon = 'cost-guard'
+  gateCalls = 0
+  infos: AddonInfo[] = [{ name: 'cost-guard', version: '1.0.0', enabled: true, running: true, status: 'running', provides: ['gate'] }]
+  async start(): Promise<void> {}
+  async stop(): Promise<void> {}
+  list(): AddonInfo[] { return this.infos }
+  async setEnabled(): Promise<string | null> { return null }
+  async general(): Promise<string | null> { return null }
+  async media(): Promise<null> { return null }
+  async cleanText(text: string): Promise<{ text: string; unpolished: boolean }> { return { text, unpolished: false } }
+  isAddon(name: string): boolean { return this.infos.some(i => i.name === name) }
+  async gate(): Promise<{ addon: string } | null> {
+    this.gateCalls++
+    return this.hold ? { addon: this.addon } : null
+  }
+}
+
+async function run(s: MessagesStore, opts: { mode?: IntakeMode; harness?: Partial<HarnessOpts>; transcript?: () => Promise<string> } = {}) {
+  let now = (): number => 0
+  const intake = makeIntake(s, { now: () => now(), log: storeLog, notice: () => {}, alert: () => {}, fatal: () => {} }, opts.mode ?? 'keep')
+  const ml = { transcribe: opts.transcript ?? (async () => ''), close: () => {} }
+  const h = harness({ intake, ml, ...opts.harness })
+  now = () => h.clock.now()
+  h.platform.dirs.add(PROJ)
+  h.agent.trusted.add(PROJ)
+  // Each update has its own key, as in the real chat: two edits of one message are two updates.
+  h.chat.uniqueKeys = true
+  const serial = new KeyedSerial()
+  const onInbound = h.chat.onInbound.bind(h.chat)
+  h.chat.onInbound = fn => onInbound(m => serial.run(`${m.chat.id}|${m.chat.thread ?? ''}`, () => fn(m)))
+  const away = new Set<string>()
+  const connected = h.agent.isConnected.bind(h.agent)
+  const sendTo = h.agent.sendToSession.bind(h.agent)
+  h.agent.isConnected = key => !away.has(String(key)) && connected(key)
+  h.agent.sendToSession = (key, content, meta) => !away.has(String(key)) && sendTo(key, content, meta)
+  const root = mkdtempSync(join(tmpdir(), 'keepw-'))
+  h.store.inboxPath = (name: string) => join(root, name)
+  ;(h.chat as unknown as { download: (ref: string, dest: string) => Promise<void> }).download = async (_ref, dest) => {
+    mkdirSync(dirname(dest), { recursive: true })
+    writeFileSync(dest, 'bytes')
+  }
+  await h.router.start()
+  await flush()
+  return { ...h, intake, away }
+}
+
+async function connect(h: H, pid = 4242, extra: Record<string, unknown> = {}): Promise<Session> {
+  h.agent.receive(new FakeConn(), { t: 'register', claudePid: pid, cwd: PROJ, ...extra })
+  await flush()
+  const s = h.router.registry.list().find(x => x.pid === pid)
+  assert.ok(s, `the session of pid ${pid} is registered`)
+  return s
+}
+
+async function back(h: H, s: Session): Promise<void> {
+  h.away.delete(String(s.key))
+  await connect(h, s.pid ?? 0)
+  await pass(h, SPAWN_FLUSH_DELAY_MS)
+}
+
+async function pass(h: H, ms: number): Promise<void> {
+  for (let left = ms; left > 0; left -= 500) {
+    h.clock.advance(Math.min(500, left))
+    await flush()
+  }
+}
+
+const row = (s: MessagesStore, n: number): InboxRow | null => s.byMessage('' as ChatId, tgMsg(n))
+const got = (h: H): string[] => h.agent.sent.map(x => x.content)
+const said = (h: H, t: string): number => h.chat.texts().filter(x => x.includes(t)).length
+const text = (h: H, t: string, n: number, over: Record<string, unknown> = {}) => h.chat.inbound(textFrom(t, { messageId: tgMsg(n), ...over }))
+const edit = (h: H, t: string, n: number) => h.chat.inbound(textFrom(t, { kind: 'edited', messageId: tgMsg(n) }))
+
+function buttons(h: H, words: string): Array<[string, string]> {
+  const m = [...h.chat.sent].reverse().find(x => x.text.includes(words))
+  return (m?.opts?.rows ?? []).flat().map(b => [b.text, b.data ?? ''])
+}
+let presses = 0
+const tap = (h: H, data: string) => h.chat.callback({ pressId: `w${++presses}`, data, message: 0, from: h.router.ownerId })
+
+function bridgeFor(h: H): AddonBridge {
+  const db = { getAddonSetting: () => null, setAddonSetting: () => {}, addUsage: () => {}, listUsage: () => [], pruneUsage: () => {} }
+  const bridge = new AddonBridge({
+    db: db as unknown as ConstructorParameters<typeof AddonBridge>[0]['db'], weeklyLimitPct: 99, quota: async () => null, now: () => 0,
+  })
+  bridge.attach(h.router)
+  return bridge
+}
+
+// ---------- the lock ----------
+
+test('messages sent while locked wait, the lock text is said once, and they go on in order after an unlock 5 minutes later', async () => {
+  const s = newStore()
+  const h = await run(s)
+  await connect(h)
+  setLocked(h.router, true, 'test')
+  await text(h, 'one', 10)
+  await text(h, 'two', 11)
+  assert.equal(row(s, 10)?.state, 'waiting')
+  assert.equal(row(s, 10)?.reason, 'locked')
+  assert.equal(row(s, 11)?.reason, 'locked')
+  assert.equal(said(h, LOCK_TEXT), 1)
+  await pass(h, 5 * MIN)
+  assert.deepEqual(got(h), [], 'a lock is never passed')
+  setLocked(h.router, false, 'test')
+  await pass(h, 1000)
+  assert.deepEqual(got(h), ['one', 'two'])
+  assert.equal(row(s, 10)?.state, 'handed')
+  assert.equal(h.chat.sent.filter(m => (m.opts?.rows ?? []).some(r => r.some(b => (b.data ?? '').startsWith('lt:')))).length, 0, 'no question was asked')
+})
+
+test('an unlock after 11 minutes sends nothing by itself: the message has Send now / Drop, once, and Send now delivers it', async () => {
+  const s = newStore()
+  const h = await run(s)
+  await connect(h)
+  setLocked(h.router, true, 'test')
+  await text(h, 'one', 10)
+  await pass(h, 11 * MIN)
+  assert.equal(said(h, 'still locked'), 1, JSON.stringify(h.chat.texts()))
+  assert.deepEqual(buttons(h, 'still locked').map(b => b[0]), ['Send now', 'Drop'])
+  setLocked(h.router, false, 'test')
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h), [], 'not by itself')
+  assert.equal(said(h, 'still locked'), 1)
+  await tap(h, buttons(h, 'still locked')[0]?.[1] ?? '')
+  await pass(h, 1000)
+  assert.deepEqual(got(h), ['one'])
+})
+
+test('Send now while still locked does nothing (a tap is refused while locked); after the unlock it delivers', async () => {
+  const s = newStore()
+  const h = await run(s)
+  await connect(h)
+  setLocked(h.router, true, 'test')
+  await text(h, 'one', 10)
+  await pass(h, 11 * MIN)
+  const sendNow = buttons(h, 'still locked')[0]?.[1] ?? ''
+  const before = h.chat.answers.length
+  await tap(h, sendNow)
+  await pass(h, 1000)
+  assert.equal(h.chat.answers[before]?.text, 'locked')
+  assert.deepEqual(got(h), [], 'the lock is not passed')
+  assert.equal(row(s, 10)?.reason, 'locked')
+  setLocked(h.router, false, 'test')
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h), [], 'over 10 minutes: not by itself')
+  await tap(h, sendNow)
+  await pass(h, 1000)
+  assert.deepEqual(got(h), ['one'])
+})
+
+test('a message of somebody else is never kept, locked or not', async () => {
+  const s = newStore()
+  const h = await run(s)
+  await connect(h)
+  setLocked(h.router, true, 'test')
+  await text(h, 'let me in', 10, { fromId: 'tg:999999' })
+  assert.notEqual(row(s, 10)?.state, 'waiting')
+  setLocked(h.router, false, 'test')
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h), [])
+})
+
+test('messages kept by the lock survive a restart: no buttons at the start, and they go on once the router is unlocked', async () => {
+  const s = newStore()
+  const first = await run(s)
+  await connect(first)
+  setLocked(first.router, true, 'test')
+  await text(first, 'one', 10)
+  const h = await run(s)
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS + 2 * SWEEP_MS)
+  assert.equal(h.chat.sent.filter(m => (m.opts?.rows ?? []).some(r => r.some(b => (b.data ?? '').startsWith('lt:')))).length, 0, JSON.stringify(h.chat.texts()))
+  assert.deepEqual(got(h), ['one'], 'this start is not locked, so it goes on')
+})
+
+// ---------- the rate limit ----------
+
+test('twenty messages over the rate limit are kept with one notice and arrive in order when the limit frees', async () => {
+  const s = newStore()
+  const h = await run(s)
+  await connect(h)
+  const total = INBOUND_RATE_LIMIT + 20
+  for (let i = 0; i < total; i++) await text(h, `m${i}`, 100 + i)
+  assert.equal(got(h).length, INBOUND_RATE_LIMIT)
+  assert.equal(row(s, 100 + INBOUND_RATE_LIMIT)?.reason, 'rate-limit')
+  assert.equal(said(h, 'I keep the rest and go on in a moment'), 1, JSON.stringify(h.chat.texts().slice(-3)))
+  assert.equal(said(h, 'Dropping extras'), 0)
+  await pass(h, INBOUND_RATE_WINDOW_MS + SWEEP_MS)
+  assert.deepEqual(got(h), Array.from({ length: total }, (_, i) => `m${i}`))
+  assert.equal(said(h, 'dropped by the rate limit'), 0)
+  assert.equal(said(h, 'I keep the rest and go on in a moment'), 1)
+})
+
+test('a message that comes while others wait for the rate limit waits behind them', async () => {
+  const s = newStore()
+  const h = await run(s)
+  await connect(h)
+  for (let i = 0; i <= INBOUND_RATE_LIMIT; i++) await text(h, `m${i}`, 100 + i)
+  // The window has moved on for the limiter, and the kept one has not gone on yet.
+  h.clock.advance(INBOUND_RATE_WINDOW_MS - 1)
+  h.clock.advance(1)
+  const before = got(h).length
+  await text(h, 'late', 500)
+  await pass(h, SWEEP_MS)
+  const tail = got(h).slice(before - 0)
+  assert.deepEqual(got(h).slice(-2), [`m${INBOUND_RATE_LIMIT}`, 'late'], JSON.stringify(tail))
+})
+
+// ---------- the quota ----------
+
+const topicChat = (topic: ThreadId) => ({ kind: 'home' as const, id: DISCORD_GUILD as ChatId, thread: topic })
+const dcMsg = (channel: string, n: number): MessageId => `dc:${channel}:${1_000_000_000_000_000_500n + BigInt(n)}` as MessageId
+
+// A group-mode router with the topic of PROJ and no live session, and a quota the test sets.
+async function quotaSetup(s: MessagesStore) {
+  const quota = { refusal: 'weekly quota at 99%' as string | null, asked: 0 }
+  const h = await run(s, { harness: { discord: true, groupId: DISCORD_GUILD as ChatId, ownerUserId: DISCORD_OWNER, quotaRefusal: async () => { quota.asked++; return quota.refusal } } })
+  await connect(h)
+  const topic = h.chat.topicOps.find(o => o.op === 'create')?.threadId
+  assert.ok(topic, 'the topic of the folder exists')
+  for (const x of h.router.registry.list()) h.router.registry.remove(x.key)
+  const channel = topic.slice('dc:'.length)
+  const send = (t: string, n: number) => h.chat.inbound(textFrom(t, { messageId: dcMsg(channel, n), fromId: DISCORD_OWNER, chat: topicChat(topic) }))
+  const rowOf = (n: number) => s.byMessage(DISCORD_GUILD as ChatId, dcMsg(channel, n))
+  const tapIn = (data: string) => h.chat.callback({ pressId: `q${++presses}`, data, message: 0, from: h.router.ownerId, chat: topicChat(topic) })
+  return { h, quota, send, rowOf, tapIn }
+}
+
+test('a message not started for the quota waits with Start anyway / Drop, and is started by itself when the quota is back', async () => {
+  const s = newStore()
+  const { h, quota, send, rowOf } = await quotaSetup(s)
+  await send('do it', 4)
+  assert.equal(rowOf(4)?.state, 'waiting', JSON.stringify(h.chat.texts()))
+  assert.equal(rowOf(4)?.reason, 'quota')
+  assert.equal(said(h, 'Not started by itself: weekly quota at 99%.'), 1)
+  assert.deepEqual(buttons(h, 'Not started by itself').map(b => b[0]), ['Start anyway', 'Drop'])
+  assert.equal(h.agent.startedSessions.length, 0)
+  const asked = quota.asked
+  await pass(h, 2 * MIN)
+  assert.equal(quota.asked, asked, 'the quota is not asked again within 5 minutes')
+  quota.refusal = null
+  await pass(h, 4 * MIN)
+  assert.equal(h.agent.startedSessions.length, 1, 'started within the 10 minutes')
+  await connect(h, 5151, { spawnToken: h.agent.spawnTokens[0] })
+  await pass(h, SPAWN_FLUSH_DELAY_MS)
+  assert.deepEqual(got(h), ['do it'])
+})
+
+test('Start anyway starts the kept message at once, and a quota that stays away never starts it by itself', async () => {
+  const s = newStore()
+  const { h, send, rowOf, tapIn } = await quotaSetup(s)
+  await send('do it', 4)
+  await pass(h, 12 * MIN)
+  assert.equal(h.agent.startedSessions.length, 0)
+  assert.equal(rowOf(4)?.reason, 'quota')
+  assert.equal(said(h, 'Not started by itself'), 1, 'asked once')
+  await tapIn(buttons(h, 'Not started by itself')[0]?.[1] ?? '')
+  await pass(h, 1000)
+  assert.equal(h.agent.startedSessions.length, 1, JSON.stringify(h.chat.texts().slice(-3)))
+})
+
+// ---------- holds ----------
+
+test('a held message survives a restart: its addon releases it once, and another addon is refused', async () => {
+  const s = newStore()
+  const addons = new GateAddons()
+  addons.hold = true
+  const first = await run(s, { harness: { addons } })
+  await connect(first)
+  await text(first, `to ${NAME}: hello`, 10)
+  assert.equal(row(s, 10)?.reason, 'held')
+
+  const again = new GateAddons()
+  again.hold = true
+  const h = await run(s, { harness: { addons: again } })
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS)
+  assert.equal(h.chat.sent.filter(m => (m.opts?.rows ?? []).length > 0).length, 0, 'the router asks nothing: the hold is the addon\'s')
+  const bridge = bridgeFor(h)
+  const other = (await bridge.request('route', 'release', { messageId: 'tg:10' })) as { ok: boolean; error?: string }
+  assert.equal(other.ok, false)
+  assert.match(other.error ?? '', /no message of yours/)
+  assert.deepEqual(await bridge.request('cost-guard', 'release', { messageId: 'tg:10' }), { ok: true })
+  assert.deepEqual(got(h), ['hello'])
+  assert.equal(row(s, 10)?.state, 'handed')
+  assert.equal(again.gateCalls, 0, 'a release is not gated again')
+  const twice = (await bridge.request('cost-guard', 'release', { messageId: 'tg:10' })) as { ok: boolean }
+  assert.equal(twice.ok, false)
+  assert.deepEqual(got(h), ['hello'])
+})
+
+test('a hold dropped by its addon after a restart ends the message', async () => {
+  const s = newStore()
+  const addons = new GateAddons()
+  addons.hold = true
+  const first = await run(s, { harness: { addons } })
+  await connect(first)
+  await text(first, `to ${NAME}: hello`, 10)
+  const h = await run(s, { harness: { addons: new GateAddons() } })
+  await connect(h)
+  const bridge = bridgeFor(h)
+  assert.deepEqual(await bridge.request('cost-guard', 'drop', { messageId: 'tg:10' }), { ok: true })
+  assert.notEqual(row(s, 10)?.state, 'waiting')
+  await pass(h, SESSIONS_BACK_MS + SWEEP_MS)
+  assert.deepEqual(got(h), [])
+})
+
+// Review of WP7, point 1.
+test('a released hold that has to wait for its session is not asked about again, also after a restart', async () => {
+  const s = newStore()
+  const addons = new GateAddons()
+  addons.hold = true
+  const first = await run(s, { harness: { addons } })
+  const ses = await connect(first)
+  await text(first, `to ${NAME}: hello`, 10)
+  assert.equal(addons.gateCalls, 1)
+  // The owner releases it, and the session does not take it at that moment.
+  const sendTo = first.agent.sendToSession
+  first.agent.sendToSession = () => false
+  const res = (await bridgeFor(first).request('cost-guard', 'release', { messageId: 'tg:10' })) as { ok: boolean }
+  assert.equal(res.ok, true, 'the release is taken: the message is kept for the session')
+  assert.equal(row(s, 10)?.reason, 'not-connected')
+  assert.equal(first.router.holds.size, 0, 'it is no hold any more')
+  first.agent.sendToSession = sendTo
+  void ses
+
+  const again = new GateAddons()
+  again.hold = true
+  const h = await run(s, { harness: { addons: again } })
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS + SWEEP_MS)
+  assert.deepEqual(got(h), ['hello'])
+  assert.equal(again.gateCalls, 0, 'the owner is not asked twice about one message')
+  assert.equal(row(s, 10)?.state, 'handed')
+})
+
+test('more holds than the cap: none of the kept rows is lost, the oldest can still be released', async () => {
+  const s = newStore()
+  const addons = new GateAddons()
+  addons.hold = true
+  const h = await run(s, { harness: { addons } })
+  await connect(h)
+  const total = HOLD_CAP + 2
+  for (let i = 0; i < total; i++) {
+    await text(h, `to ${NAME}: m${i}`, 1000 + i)
+    h.clock.advance(INBOUND_RATE_WINDOW_MS)
+  }
+  assert.equal(row(s, 1000)?.reason, 'held')
+  assert.deepEqual(await bridgeFor(h).request('cost-guard', 'release', { messageId: 'tg:1000' }), { ok: true })
+  assert.deepEqual(got(h), ['m0'])
+})
+
+// ---------- edits ----------
+
+test('an edit of a message that still waits replaces its text in place: the session gets the new text once', async () => {
+  const s = newStore()
+  const h = await run(s)
+  const ses = await connect(h)
+  h.away.add(String(ses.key))
+  await text(h, `to ${NAME}: first text`, 10)
+  await edit(h, `to ${NAME}: final text`, 10)
+  assert.equal(row(s, 10)?.prepared?.body, 'final text')
+  const edits = s.open().filter(r => r.kind === 'edit')
+  assert.equal(edits.length, 0, 'the edit row is done')
+  await back(h, ses)
+  assert.deepEqual(got(h), ['final text'])
+})
+
+test('an edit during the transcription of a voice note changes only its caption: the transcript stays', async () => {
+  const s = newStore()
+  let done: (t: string) => void = () => {}
+  const h = await run(s, { transcript: () => new Promise<string>(r => { done = r }) })
+  const ses = await connect(h)
+  h.away.add(String(ses.key))
+  const sent = h.chat.inbound({ ...textFrom(`to ${NAME}: look at this`, { messageId: tgMsg(10) }), kind: 'voice', fileRef: 'v10' })
+  await flush()
+  const edited = edit(h, `to ${NAME}: look at that`, 10)
+  await flush()
+  done('spoken words')
+  await sent
+  await edited
+  await flush()
+  assert.equal(row(s, 10)?.reason, 'not-connected', JSON.stringify(h.chat.texts()))
+  assert.match(row(s, 10)?.prepared?.body ?? '', /look at that/)
+  assert.match(row(s, 10)?.prepared?.body ?? '', /spoken words/)
+  await back(h, ses)
+  assert.equal(got(h).length, 1)
+  assert.match(got(h)[0] ?? '', /look at that\nspoken words/)
+})
+
+test('an edit after a restart reaches the session that got the original, as a correction', async () => {
+  const s = newStore()
+  const first = await run(s)
+  await connect(first)
+  await text(first, `to ${NAME}: first text`, 10)
+  assert.deepEqual(got(first), ['first text'])
+
+  const h = await run(s)
+  await connect(h)
+  await edit(h, `to ${NAME}: final text`, 10)
+  assert.equal(got(h).length, 1, JSON.stringify(h.chat.texts()))
+  assert.match(got(h)[0] ?? '', /^\[correction: the owner edited message #10; new text below, it replaces the old one\]\n/)
+  assert.match(got(h)[0] ?? '', /final text/)
+  assert.equal(h.agent.sent[0]?.meta.edit_of, '10')
+  assert.equal(s.open().filter(r => r.kind === 'edit').length, 0)
+  const editRow = s.byMessage('' as ChatId, tgMsg(10))
+  assert.equal(editRow?.kind, 'message')
+})
+
+test('an edit whose session has ended asks once: Send as a new message / Drop; sent as new, it is routed as a new message', async () => {
+  const s = newStore()
+  const first = await run(s)
+  await connect(first)
+  await text(first, `to ${NAME}: first text`, 10)
+
+  const h = await run(s)
+  // The session that got it is gone; another one runs in the folder.
+  await connect(h, 6161)
+  await edit(h, `to ${NAME}: final text`, 10)
+  assert.equal(said(h, 'The session that got this message has ended.'), 1, JSON.stringify(h.chat.texts()))
+  assert.deepEqual(buttons(h, 'has ended').map(b => b[0]), ['Send as a new message', 'Drop'])
+  assert.deepEqual(got(h), [])
+  const waiting = s.open().filter(r => r.kind === 'edit')
+  assert.equal(waiting.length, 1)
+  assert.equal(waiting[0]?.editOf, row(s, 10)?.id, 'the edit row names its original')
+  await tap(h, buttons(h, 'has ended')[0]?.[1] ?? '')
+  await pass(h, 1000)
+  assert.deepEqual(got(h), ['final text'])
+  assert.equal(s.open().length, 0)
+})
+
+test('an edit of a message whose start failed is not put into it (its routing prefix is not known any more): the owner is asked', async () => {
+  const s = newStore()
+  const h = await run(s)
+  const cap = h.router as unknown as { maxSpawnedSessions: number }
+  const max = cap.maxSpawnedSessions
+  cap.maxSpawnedSessions = 0
+  await text(h, `new ${NAME} @claude: one`, 10)
+  assert.equal(row(s, 10)?.reason, 'start-failed')
+  await edit(h, `new ${NAME} @claude: uno`, 10)
+  assert.equal(said(h, 'the edit was not put into it'), 1, JSON.stringify(h.chat.texts()))
+  assert.deepEqual(buttons(h, 'the edit was not put into it').map(b => b[0]), ['Send as a new message', 'Drop'])
+  cap.maxSpawnedSessions = max
+  await tap(h, buttons(h, 'did not start:')[0]?.[1] ?? '')
+  await pass(h, 1000)
+  await connect(h, 777, { spawnToken: h.agent.spawnTokens[0] })
+  await pass(h, SPAWN_FLUSH_DELAY_MS)
+  assert.deepEqual(got(h), ['one'], 'the session never gets a routing prefix')
+})
+
+test('an edit of a message that waits for its start is not put into it either', async () => {
+  const s = newStore()
+  const h = await run(s)
+  await text(h, `new ${NAME} @claude: one`, 10)
+  assert.equal(row(s, 10)?.reason, 'starting')
+  await edit(h, `new ${NAME} @claude: uno`, 10)
+  assert.equal(said(h, 'the edit was not put into it'), 1)
+  await connect(h, 777, { spawnToken: h.agent.spawnTokens[0] })
+  await pass(h, SPAWN_FLUSH_DELAY_MS)
+  assert.deepEqual(got(h), ['one'])
+})
+
+test('an edit of a handed message whose session cannot take it now asks, and never says Send it again', async () => {
+  const s = newStore()
+  const h = await run(s)
+  const ses = await connect(h)
+  await text(h, `to ${NAME}: first text`, 10)
+  h.away.add(String(ses.key))
+  await edit(h, `to ${NAME}: final text`, 10)
+  assert.equal(said(h, 'Send it again'), 0, JSON.stringify(h.chat.texts()))
+  assert.equal(said(h, 'The session that got this message has ended.'), 1)
+  assert.deepEqual(got(h), ['first text'])
+})
+
+// ---------- /pending ----------
+
+test('pendingText: one line per open message with its age, reason, the first 60 characters and the project, at most 20', () => {
+  const base = { payload: { text: 'x'.repeat(100) }, receivedAt: 0, state: 'waiting', reason: 'not-connected', target: { name: 'vault' }, kind: 'message' } as unknown as InboxRow
+  const one = pendingText([base], 5 * MIN)
+  assert.match(one, /5 min/)
+  assert.match(one, /not-connected/)
+  assert.match(one, /vault/)
+  assert.ok(one.includes('x'.repeat(60)) && !one.includes('x'.repeat(61)))
+  const many = pendingText(Array.from({ length: 25 }, () => base), MIN)
+  assert.equal(many.split('\n').filter(l => l.includes('not-connected')).length, 20)
+  assert.match(many, /5 more/)
+  assert.equal(pendingText([], 0), 'No open messages.')
+})
+
+test('/pending lists the open messages to the owner, and says so when the message store is off', async () => {
+  const s = newStore()
+  const h = await run(s)
+  const ses = await connect(h)
+  h.away.add(String(ses.key))
+  await text(h, `to ${NAME}: hello there`, 10)
+  await text(h, '/pending', 11)
+  const line = h.chat.texts().find(t => t.includes('hello there') && t.includes('not-connected'))
+  assert.ok(line, JSON.stringify(h.chat.texts()))
+  assert.match(line, new RegExp(NAME))
+
+  // With nothing waiting it says so: the command's own row is not listed.
+  const calm = await run(newStore())
+  await text(calm, '/pending', 20)
+  assert.deepEqual(calm.chat.texts().slice(-1), ['No open messages.'])
+  assert.ok(!h.chat.texts().some(t => t.includes('/pending')), 'the command does not list itself')
+
+  const off = harness({})
+  await off.router.start()
+  await off.chat.inbound(textFrom('/pending', { messageId: tgMsg(12) }))
+  if (process.env.STOLIK_TEST_INBOX !== 'shadow') assert.ok(off.chat.texts().some(t => t.includes('The message store is off')), JSON.stringify(off.chat.texts()))
+})
+
+for (const mode of ['shadow', 'on'] as const) {
+  test(`with inbox "${mode}" the lock and the rate limit refuse as today`, async () => {
+    const s = newStore()
+    const h = await run(s, { mode })
+    await connect(h)
+    setLocked(h.router, true, 'test')
+    await text(h, 'one', 10)
+    assert.notEqual(row(s, 10)?.state, 'waiting')
+    setLocked(h.router, false, 'test')
+    await pass(h, 2 * SWEEP_MS)
+    assert.deepEqual(got(h), [])
+    for (let i = 0; i <= INBOUND_RATE_LIMIT; i++) await text(h, `m${i}`, 100 + i)
+    assert.equal(said(h, 'Dropping extras'), 1)
+    assert.equal(said(h, 'I keep the rest'), 0)
+    await pass(h, AUTO_DELIVER_MS)
+    assert.equal(got(h).length, INBOUND_RATE_LIMIT)
+  })
+}

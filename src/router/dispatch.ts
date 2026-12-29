@@ -14,6 +14,8 @@ import type { Session } from '../brain/sessions.ts'
 import type { Router } from './core.ts'
 import { send } from './deliver.ts'
 import { askOwner } from './handlers/late.ts'
+import { quotaBlock } from './handlers/route.ts'
+import { goOnAgain, goOnLate } from './replay.ts'
 import { errMsg } from './log.ts'
 import { flowOf, openInbound } from './outcome.ts'
 
@@ -28,13 +30,14 @@ const SWEEP_ASKS: ReadonlySet<WaitReason> = new Set<WaitReason>(['not-connected'
 
 // running: the sessions a wake run is handing rows to. expecting: the start token of a session that registered and whose
 // start queue is not flushed yet. asking: the rows whose 10-minute question is being sent, so one row never gets two.
-type State = { running: Set<Session>; expecting: WeakMap<Session, string>; asking: Set<number> }
+// quotaAskedAt: when the quota was last asked for the messages that wait for it.
+type State = { running: Set<Session>; expecting: WeakMap<Session, string>; asking: Set<number>; quotaAskedAt: number }
 const states = new WeakMap<Router, State>()
 
 function stateOf(router: Router): State {
   let st = states.get(router)
   if (!st) {
-    st = { running: new Set(), expecting: new WeakMap(), asking: new Set() }
+    st = { running: new Set(), expecting: new WeakMap(), asking: new Set(), quotaAskedAt: 0 }
     states.set(router, st)
   }
   return st
@@ -161,16 +164,74 @@ async function wakeSession(router: Router, st: State, messages: MessagesStore, s
   }
 }
 
-// Looks for kept messages that can go on now. With a session: the rows of that session. Without: the rows of every
-// connected session (the sweep's look, which catches what no register announced).
+// Looks for kept messages that can go on now.
+//  - With a session: the rows of that session.
+//  - With a reason: the rows that wait for it (the lock was opened, the rate limit has room).
+//  - With neither (the sweep's look): everything that can go on, which catches what nothing announced.
 export async function wake(router: Router, why: { session?: Session; spawnToken?: string; reason?: WaitReason }): Promise<void> {
   const intake = router.intake
   if (!intake?.keeps) return
   const st = stateOf(router)
+  const all = why.session === undefined && why.reason === undefined
+  if (all || why.reason === 'locked') wakeReason(router, intake.messages, 'locked')
+  if (all || why.reason === 'rate-limit') wakeReason(router, intake.messages, 'rate-limit')
+  if (all || why.reason === 'quota') await wakeQuota(router, st, intake.messages).catch((e: unknown) => router.logger.log(`quota not asked again: ${errMsg(e)}`))
+  if (why.reason !== undefined) return
   const sessions = why.session ? [why.session] : router.registry.list().filter((s) => canReceiveNow(router, s))
   // The sessions do not wait for each other; the rows of one session go one after the other.
   await Promise.all(sessions.map((s) =>
     wakeSession(router, st, intake.messages, s).catch((e: unknown) => router.logger.log(`kept messages of ${s.name} not handed over: ${errMsg(e)}`))))
+}
+
+// The messages that were kept before they were routed (the router was locked, or the owner sent too fast) go on from the
+// start, oldest first, through the queue of their conversation: they are routed as new messages are, and the limiter does
+// not count them again. A lock is never passed: while it holds, nothing goes on.
+function wakeReason(router: Router, messages: MessagesStore, reason: 'locked' | 'rate-limit'): void {
+  if (router.locked) return
+  const now = router.clock.now()
+  if (reason === 'rate-limit' && !router.limiter.hasRoom(now)) return
+  for (const row of messages.open()) {
+    if (row.state !== 'waiting' || row.reason !== reason || row.kind === 'press' || !mayAutoDeliver(row, now)) continue
+    try {
+      endButtons(router, messages, row.id, now)
+      goOnAgain(router, messages.apply(row.id, { event: { t: 'resume' } }, now))
+    } catch (e) {
+      router.logger.log(`kept message not taken: ${errMsg(e)}`)
+    }
+  }
+}
+
+// How often the quota is asked again for the messages that wait for it.
+export const QUOTA_ASK_EVERY_MS = 5 * 60_000
+
+// The quota was asked just now (a message was not started for it): the next asking is QUOTA_ASK_EVERY_MS later.
+export function noteQuotaAsked(router: Router): void {
+  stateOf(router).quotaAskedAt = router.clock.now()
+}
+
+// The messages that were not started for the quota: when it is back, they are started with the rights of their rows.
+async function wakeQuota(router: Router, st: State, messages: MessagesStore): Promise<void> {
+  const now = router.clock.now()
+  const waiting = messages.open().filter((r) => r.state === 'waiting' && r.reason === 'quota' && mayAutoDeliver(r, now))
+  if (waiting.length === 0 || router.locked || now - st.quotaAskedAt < QUOTA_ASK_EVERY_MS) return
+  st.quotaAskedAt = now
+  const answers = new Map<string, string | null>()
+  for (const row of waiting) {
+    const profile = row.target?.start?.profile
+    if (profile === undefined) continue
+    if (!answers.has(profile)) answers.set(profile, await quotaBlock(router, profile))
+    if (answers.get(profile) !== null) continue
+    const at = router.clock.now()
+    const fresh = messages.get(row.id)
+    if (!fresh || fresh.state !== 'waiting' || fresh.reason !== 'quota' || !mayAutoDeliver(fresh, at)) continue
+    try {
+      messages.apply(row.id, { event: { t: 'resume' } }, at)
+      endButtons(router, messages, row.id, at)
+      goOnLate(router, fresh)
+    } catch (e) {
+      router.logger.log(`kept message not started: ${errMsg(e)}`)
+    }
+  }
 }
 
 // Hands one waiting row to its session. The row is taken out of its wait before anything is awaited, so a second run or a
@@ -197,7 +258,9 @@ export async function handOver(router: Router, row: InboxRow, s: Session): Promi
   const flow = flowOf(m)
   // A hand-over that a failure cut off after it had begun may have arrived: the next one says so.
   const repeat = fresh.isRepeat || fresh.step === 'deliver'
-  const work = () => send(router, s, m, fresh.prepared ?? { body: '', meta: {} }, { woken: true, repeat })
+  // A message an addon held and that left its hold was released by the owner: the gate is not asked about it again.
+  const released = messages.waits(row.id).some((w) => w.reason === 'held')
+  const work = () => send(router, s, m, fresh.prepared ?? { body: '', meta: {} }, { woken: true, repeat, bypassGate: released })
   try {
     if (flow) await runTraced(flow.trace, work, flow.messageId)
     else await work()
@@ -218,7 +281,7 @@ export async function handOver(router: Router, row: InboxRow, s: Session): Promi
 }
 
 // The buttons under a row that goes on by itself are over: a tap on them would find nothing to do.
-function endButtons(router: Router, messages: MessagesStore, id: number, now: number): void {
+export function endButtons(router: Router, messages: MessagesStore, id: number, now: number): void {
   let live: ButtonRow[]
   try {
     live = messages.liveButtons('late')
@@ -234,8 +297,11 @@ function endButtons(router: Router, messages: MessagesStore, id: number, now: nu
 
 // What the owner is asked about a message that has waited for 10 minutes.
 function stillWaits(row: InboxRow): string {
+  const tail = 'and this is more than 10 minutes old. Use a button below to send it'
+  if (row.reason === 'locked') return `The bot is still locked, ${tail} once it is unlocked, or drop it.`
+  if (row.reason === 'rate-limit') return `This is still kept for the rate limit, ${tail}, or drop it.`
   const who = row.target?.name || 'The session'
-  return `${who} is still not connected, and this is more than 10 minutes old. Use a button below to send it when ${row.target?.name ? 'it' : 'the session'} is back, or drop it.`
+  return `${who} is still not connected, ${tail} when ${row.target?.name ? 'it' : 'the session'} is back, or drop it.`
 }
 
 // Called at every sweep. A row that has waited for 10 minutes no longer goes by itself: the owner gets Send now / Drop,
@@ -256,7 +322,13 @@ export async function sweepWaiting(router: Router, now: number): Promise<void> {
   const asked: Array<Promise<void>> = []
   for (const row of due) {
     if (row.reason === null || !SWEEP_ASKS.has(row.reason) || row.kind === 'press') continue
-    if (st.asking.has(row.id) || live.some((b) => b.inboxId === row.id)) continue
+    if (st.asking.has(row.id)) continue
+    // Its buttons are there already (a message not started for the quota shows them at once): from now on it waits for
+    // the tap, and nothing goes by itself.
+    if (live.some((b) => b.inboxId === row.id)) {
+      intake.noteAsked(row.id)
+      continue
+    }
     st.asking.add(row.id)
     asked.push(
       askOwner(router, row, inboundOf(row), stillWaits(row))

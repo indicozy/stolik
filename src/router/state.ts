@@ -592,6 +592,7 @@ export function helpText(w: Words): string {
     `${s}keepwarm [length|status]: keep a session's cache warm for 1 minute to 24 hours (90m, 8h, 2h30m); in a folder ${w.thread}, or as a swipe-reply`,
     `${s}oc: pick an older opencode desk session to attach (in a folder ${w.thread}, that folder's)`,
     `${s}usage: mode runs and cost today and this week, with the quota pace`,
+    `${s}pending: the messages that wait (age, reason, project)`,
     `${s}model [name|default]: the model new sessions start with (running ones keep theirs)`,
     `${s}profiles: the profiles a start can use (name, engine, model, backend, aliases)`,
     `${s}backends: the local model servers: up or down, sessions, stop one with ${s}backends stop <name>`,
@@ -828,6 +829,11 @@ export class RateLimiter {
       return 'drop-notify'
     }
     return 'drop'
+  }
+
+  // Whether a message would get through now. Nothing is counted.
+  hasRoom(now: number): boolean {
+    return this.hits.filter((t) => now - t < this.windowMs).length < this.limit
   }
 
   // How many messages were dropped since the last call. A message that gets through reports them, so nothing is lost

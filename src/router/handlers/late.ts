@@ -28,6 +28,7 @@ export function parseLateCallback(data: string): LateTap | null {
 export function goLabel(row: InboxRow): string {
   if (row.reason === 'interrupted') return 'Run again'
   if (row.reason === 'start-failed' || row.reason === 'transcription-failed' || row.reason === 'download-failed') return 'Retry'
+  if (row.reason === 'quota') return 'Start anyway'
   return 'Send now'
 }
 
@@ -41,12 +42,12 @@ const CUT_OFF_TEXT = 'A restart cut off your answer to a question. It may or may
 // Tells the owner about a message that does not go on by itself, with its buttons. The button is recorded only after the
 // notice went out: a notice that failed is asked again at the next start.
 // A cut-off answer is not offered again: the owner is told, with no buttons, and the row ends as dropped.
-export async function askOwner(router: Router, row: InboxRow, m: Inbound, text: string, opts: { dropOnly?: boolean } = {}): Promise<void> {
+export async function askOwner(router: Router, row: InboxRow, m: Inbound, text: string, opts: { dropOnly?: boolean; label?: string; early?: boolean } = {}): Promise<void> {
   const messages = router.intake?.messages
   if (!messages) return
   const cut = row.step !== null && ANSWER_STEPS.has(row.step)
   const ref = randomBytes(6).toString('hex')
-  const label = goLabel(messages.get(row.id) ?? row)
+  const label = opts.label ?? goLabel(messages.get(row.id) ?? row)
   const to = inboundTarget(router, m)
   // `dropOnly`: the message goes on by itself, so there is nothing to send now.
   const rows: Rows = [[...(opts.dropOnly ? [] : [{ text: label, data: `lt:${ref}:s` }]), { text: 'Drop', data: `lt:${ref}:d` }]]
@@ -74,7 +75,9 @@ export async function askOwner(router: Router, row: InboxRow, m: Inbound, text: 
     payload: { rowId: row.id, text },
     expiresAt: now + ASK_EXPIRE_MS,
   }, now)
-  router.intake?.noteAsked(row.id)
+  // `early`: the buttons are shown while the message may still go on by itself (the quota may come back). The 10 minutes
+  // of the owner's question start when the sweep finds it still waiting.
+  if (!opts.early) router.intake?.noteAsked(row.id)
 }
 
 // A tap on one of the buttons. A tap that is not live (taken, dropped, or ended) changes nothing.

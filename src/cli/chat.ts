@@ -279,6 +279,33 @@ export function pendingLines(rows: readonly InboxRow[]): string[] {
   })
 }
 
+// At most this many open messages are listed by /pending.
+export const PENDING_MAX = 20
+
+// How long ago, in the largest unit that fits: "40 s", "5 min", "3 h".
+function ageText(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  if (s < 60) return `${s} s`
+  if (s < 3600) return `${Math.floor(s / 60)} min`
+  return `${Math.floor(s / 3600)} h`
+}
+
+// The open messages for the owner (the /pending command), oldest first: one line each with its age, why it waits, the
+// project and the first 60 characters. At most PENDING_MAX lines; the rest is counted.
+export function pendingText(rows: readonly InboxRow[], now: number): string {
+  const open = rows.filter((r) => r.kind !== 'press')
+  if (open.length === 0) return 'No open messages.'
+  const lines = open.slice(0, PENDING_MAX).map((r) => {
+    const flat = 'text' in r.payload ? r.payload.text.replace(/\s+/g, ' ').trim() : ''
+    const chars = Array.from(flat)
+    const text = chars.length > 60 ? `${chars.slice(0, 60).join('')}…` : flat || `(${'kind' in r.payload ? r.payload.kind : 'message'})`
+    const project = r.target?.name ? `, ${r.target.name}` : ''
+    return `${ageText(now - r.receivedAt)}, ${r.reason ?? r.state}${project}: ${text}`
+  })
+  if (open.length > PENDING_MAX) lines.push(`… and ${open.length - PENDING_MAX} more`)
+  return lines.join('\n')
+}
+
 // ---------- command ----------
 
 export function runChatCommand(args: string[], out: (s: string) => void, err: (s: string) => void): number {

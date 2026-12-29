@@ -19,6 +19,7 @@ import { errMsg, warn } from './log.ts'
 import type { DbStorePort } from '../ports.ts'
 import type { Router } from './core.ts'
 import { send, startableDirs } from './deliver.ts'
+import { findSession, rightsFit } from './dispatch.ts'
 import type { Hold } from './gate.ts'
 import { textLimit, chunkText, type Rows } from './state.ts'
 import { layoutButtonRows } from '../brain/chat-layout.ts'
@@ -338,11 +339,22 @@ export class AddonBridge implements UsagePort {
   private async release(addon: string, payload: Record<string, unknown>): Promise<{ ok: boolean; error?: string }> {
     const own = this.ownHold(addon, payload)
     if ('error' in own) return { ok: false, error: own.error }
-    const s = this.r.registry.get(own.hold.sessionKey)
-    if (!s || !this.r.agentFor(own.hold.sessionKey).isConnected(own.hold.sessionKey)) return { ok: false, error: 'the session is gone or not connected' }
+    // A hold read back after a restart names its session as its row does: the session has registered again since.
+    const ref = own.hold.ref
+    const byKey = this.r.registry.get(own.hold.sessionKey)
+    const live = byKey && this.r.agentFor(byKey.key).isConnected(byKey.key) ? byKey : null
+    const found = live ?? (ref && this.r.intake?.keeps ? findSession(this.r, ref) : null)
+    const s = found && (found === live || (ref !== undefined && rightsFit(found, ref))) ? found : null
+    if (!s) return { ok: false, error: 'the session is gone or not connected' }
     this.r.holds.take(own.id)
     if (await send(this.r, s, own.hold.m, own.hold.p, { bypassGate: true })) return { ok: true }
-    this.r.holds.put(own.hold)
+    // Mode "keep": the session did not take it at this moment, and the message now waits for it as any kept message does.
+    // The release stands (the row remembers its hold), so it is no hold any more and nobody is asked again.
+    const intake = this.r.intake
+    const id = intake?.keeps ? intake.rowOf(own.hold.m.intakeKeys ?? []) : null
+    const row = id === null || id === undefined ? null : intake?.messages.get(id) ?? null
+    if (row?.state === 'waiting' && row.reason === 'not-connected') return { ok: true }
+    this.r.holds.put(own.hold, this.r.intake?.keeps === true)
     return { ok: false, error: 'the message was not delivered' }
   }
 

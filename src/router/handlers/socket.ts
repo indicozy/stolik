@@ -576,5 +576,7 @@ export function setLocked(router: Router, on: boolean, source: string): void {
     router.logger.log(`lock state not persisted: ${errMsg(e)}`)
   }
   router.logger.log(on ? 'router LOCKED' : 'router unlocked')
+  // Mode "keep": the messages that were sent while locked go on, oldest first.
+  if (!on) void wake(router, { reason: 'locked' }).then(() => wake(router, {})).catch((e: unknown) => router.logger.log(`kept messages not woken: ${errMsg(e)}`))
   router.audit.event({ event: on ? 'lock' : 'unlock', source })
 }

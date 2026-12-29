@@ -15,8 +15,9 @@ import { newTraceId, runTraced } from '../brain/observe.ts'
 import { basename } from 'node:path'
 import type { Router } from './core.ts'
 import { keptLine, prepare, send } from './deliver.ts'
-import { findSession, inboundOf, rightsFit } from './dispatch.ts'
-import { WAIT_NOT_CONNECTED } from './intake.ts'
+import { findSession, inboundOf, rightsFit, wake } from './dispatch.ts'
+import { WAIT_LOCKED, WAIT_NOT_CONNECTED } from './intake.ts'
+import { keepRow } from './keep.ts'
 import { errMsg } from './log.ts'
 import { onInbound } from './handlers/inbound.ts'
 import { askOwner, offerRoute } from './handlers/late.ts'
@@ -36,7 +37,8 @@ export const SAME_SESSION_MS = 60_000
 const LOOK_EVERY_MS = 500
 
 // 'late': the owner pressed a button of the notice (handlers/late.ts), so the message goes on from where it waits.
-type Job = { how: 'again' } | { how: 'repeat'; row: InboxRow } | { how: 'late'; row: InboxRow; afterRestart?: boolean } | { how: 'awaited'; row: InboxRow }
+// `id` of an 'again' job: the row of a kept message that goes on from the start (goOnAgain).
+type Job = { how: 'again'; id?: number } | { how: 'repeat'; row: InboxRow } | { how: 'late'; row: InboxRow; afterRestart?: boolean } | { how: 'awaited'; row: InboxRow }
 // awaiting: the start token of each message that waits for its start, with the start's rights. arrived: the sessions that
 // registered with those tokens, since the restart.
 // gap: another version of stolik ran in between. telling: the rows whose notice is being sent, so one row never gets two.
@@ -80,6 +82,21 @@ function whyOf(row: InboxRow, gap: boolean): string {
   return row.reason === 'interrupted' || row.kind === 'press' ? INTERRUPTED : NOT_ASKED
 }
 
+// Mode "keep": the waits the dispatcher ends (dispatch.ts). Their rows go on by themselves, and the owner is asked only
+// after 10 minutes, so a start says nothing about them.
+const DISPATCHED: ReadonlySet<WaitReason> = new Set<WaitReason>(['not-connected', 'backend-down', 'locked', 'rate-limit', 'quota'])
+
+// Puts a held message of the last run back into the router's holds, in the name of the addon that held it (kept with the
+// row's wait). False when the row does not say enough: the owner is then asked, as for any message a restart dropped.
+function restoreHold(router: Router, messages: MessagesStore, row: InboxRow): boolean {
+  const addon = messages.waits(row.id).filter((w) => w.reason === 'held' && w.endedAt === null).at(-1)?.detail
+  if (!addon || row.prepared === null || row.target === null || row.target.key === null || 'pressId' in row.payload) return false
+  const m = inboundOf(row)
+  openInbound(m)
+  router.holds.put({ sessionKey: row.target.key as Session['key'], m, p: row.prepared, addon, heldAt: row.updatedAt, ref: row.target }, true)
+  return true
+}
+
 // Claims the open messages and puts the ones to handle into the chat's queue. Called before the chat connects.
 export function replayAtStart(router: Router): void {
   const intake = router.intake
@@ -105,7 +122,9 @@ export function replayAtStart(router: Router): void {
     else if (row.reason === 'starting' && row.spawnToken !== null) queue.push({ id: row.id, m: inboundOf(row), job: { how: 'awaited', row } })
     // In mode "keep" a message that waits for its session goes on when the session registers (dispatch.ts): the owner is
     // asked only when it has waited for 10 minutes (sweepWaiting).
-    else if (intake.keeps && row.reason === 'not-connected') continue
+    else if (intake.keeps && row.reason !== null && DISPATCHED.has(row.reason)) continue
+    // A hold of an addon is read back: its addon releases or drops it, as before the restart.
+    else if (intake.keeps && row.reason === 'held' && restoreHold(router, intake.messages, row)) continue
     else if (row.askedAt === null) tell.push(row)
   }
   for (const { id, m } of joinAlbums(again)) queue.push({ id, m, job: { how: 'again' } })
@@ -177,7 +196,36 @@ export async function handleOrReplay(router: Router, m: Inbound): Promise<void> 
     })
   }
   await until(router, () => router.clock.now() - state.startedAt >= SESSIONS_BACK_MS)
-  return onInbound(router, m, { replay: true })
+  if (job.how !== 'again' || job.id === undefined) return onInbound(router, m, { replay: true })
+  // A kept message that goes on: the ones that waited behind it are looked for when it is done.
+  try {
+    await onInbound(router, m, { replay: true })
+  } finally {
+    void wake(router, { reason: 'rate-limit' }).catch((e: unknown) => router.logger.log(`kept messages not woken: ${errMsg(e)}`))
+  }
+}
+
+// Mode "keep": a message that was kept before it was routed (the lock, the rate limit) goes on from the start, through
+// the queue of its conversation. It is not counted by the rate limit again.
+export function goOnAgain(router: Router, row: InboxRow): void {
+  let state = states.get(router)
+  if (!state) {
+    // No sessions are awaited: the router has been running.
+    state = { jobs: new Map(), awaiting: new Map(), arrived: new Map(), startedAt: router.clock.now() - SESSIONS_BACK_MS, gap: false, telling: new Set() }
+    states.set(router, state)
+  }
+  const m = inboundOf(row)
+  state.jobs.set(m, { how: 'again', id: row.id })
+  router.chat.requeue?.(m)
+}
+
+// Mode "keep": whether a kept message older than the row `own` has been put back into the queue and is not handled yet. A
+// new message that the queue already held would pass it, so it waits behind it (handlers/inbound.ts).
+export function olderGoesOn(router: Router, own: number | null): boolean {
+  const state = states.get(router)
+  if (!state || own === null) return false
+  for (const job of state.jobs.values()) if (job.how === 'again' && job.id !== undefined && job.id < own) return true
+  return false
 }
 
 // Called when the owner pressed Send now or Run again on the notice of a message: the message goes on through the chat's queue.
@@ -304,6 +352,16 @@ async function refusedNow(router: Router, m: Inbound): Promise<boolean> {
     return true
   }
   if (!router.locked) return false
+  // Mode "keep": a lock is never passed, and the message is not lost to it. It waits for the unlock; a message that has
+  // its session already waits for that session, which gets nothing while the lock holds.
+  const intake = router.intake
+  const row = intake?.keeps ? intake.messages.get(intake.rowOf(m.intakeKeys ?? []) ?? -1) : null
+  // A routed row cannot wait for the lock by the state rules: it waits for its session.
+  const target = row?.state === 'routed' ? row.target : null
+  if (target ? keepRow(router, m, WAIT_NOT_CONNECTED, { session: target.name, target }) : keepRow(router, m, WAIT_LOCKED)) {
+    await say(router, LOCK_TEXT, m.messageId, inboundTarget(router, m))
+    return true
+  }
   settle(router, m, 'refused', { reason: 'locked' })
   await say(router, LOCK_TEXT, m.messageId, inboundTarget(router, m))
   return true
@@ -385,7 +443,7 @@ export function askAgain(router: Router): void {
   for (const row of intake.messages.open()) {
     if (row.state !== 'waiting' || row.askedAt !== null || row.reason === null || !ASK_AGAIN.has(row.reason)) continue
     // Mode "keep": the sweep of the dispatcher asks about these, after 10 minutes (sweepWaiting).
-    if (intake.keeps && row.reason === 'not-connected') continue
+    if (intake.keeps && DISPATCHED.has(row.reason)) continue
     if (live.some((b) => b.inboxId === row.id)) continue
     tellOwner(router, row, whyOf(row, state.gap)).catch((e: unknown) => router.logger.log(`notice not asked again: ${errMsg(e)}`))
   }

@@ -37,9 +37,16 @@ import { voiceRawTranscript } from '../voice.ts'
 import { LOCK_TEXT, type Prepared, type SpawnQueue } from '../shared.ts'
 import { effectiveModel, spawnFor, type SpawnOptions, type StartChoice } from '../spawn.ts'
 import { MODEL_RE, PROFILE_NAME_RE } from '../../config.ts'
-import { helpText, INBOUND_RATE_LIMIT, formatList, permissionRefusal, permissionVerdict, resolveMsgRef, resolveProject, chunkText, textLimit, routeInbound, isCommandText, isOwnerUser, liveSummary, type ReplyRef } from '../state.ts'
+import { helpText, INBOUND_RATE_LIMIT, INBOUND_RATE_WINDOW_MS, formatList, permissionRefusal, permissionVerdict, resolveMsgRef, resolveProject, chunkText, textLimit, routeInbound, isCommandText, isOwnerUser, liveSummary, type ReplyRef } from '../state.ts'
 import { currentTrace, isTraceCommand } from '../../brain/observe.ts'
-import { log } from '../log.ts'
+import { errMsg, log } from '../log.ts'
+import { canReceiveNow, findSession, noteQuotaAsked, rightsFit, wake } from '../dispatch.ts'
+import { WAIT_CHOICE, WAIT_LOCKED, WAIT_QUOTA, WAIT_RATE } from '../intake.ts'
+import { keepRow } from '../keep.ts'
+import { olderGoesOn } from '../replay.ts'
+import { askOwner } from './late.ts'
+import { pendingText } from '../../cli/chat.ts'
+import type { InboxRow, SessionRef, WaitReason } from '../../brain/messages-types.ts'
 import type { Router } from '../core.ts'
 
 // `replay`: the message was accepted by the last run, so the rate limit does not count it again.
@@ -90,16 +97,49 @@ function logIncoming(router: Router, m: Inbound): void {
   )
 }
 
+// Mode "keep": whether a message waits for the rate limit and may still go on by itself.
+function waitsForRate(router: Router): boolean {
+  const intake = router.intake
+  return intake?.keeps === true && intake.messages.open().some((r) => r.state === 'waiting' && r.reason === 'rate-limit' && r.askedAt === null)
+}
+
+// The kept messages go on when the limit has room: looked at when the window of the limit has passed (and at every sweep).
+const rateTimers = new WeakSet<Router>()
+function wakeAfterRate(router: Router): void {
+  if (rateTimers.has(router)) return
+  rateTimers.add(router)
+  router.clock.setTimer(() => {
+    rateTimers.delete(router)
+    void wake(router, { reason: 'rate-limit' }).catch((e: unknown) => router.logger.log(`kept messages not woken: ${errMsg(e)}`))
+    if (waitsForRate(router)) wakeAfterRate(router)
+  }, INBOUND_RATE_WINDOW_MS + 1000)
+}
+
 async function handleInbound(router: Router, m: Inbound, replay: boolean): Promise<void> {
   if (router.locked) {
+    // Mode "keep": the owner's message waits for the unlock (the sender was checked before this). Else it is refused.
+    const kept = keepRow(router, m, WAIT_LOCKED) !== null
     // A replay always says it under the message it is for; a new message says it once.
     if (replay || !router.lockNotified) {
       if (!replay) router.lockNotified = true
       await say(router, LOCK_TEXT, m.messageId, replay ? inboundTarget(router, m) : {})
     }
+    if (kept) return
     return settle(router, m, 'refused', { reason: 'locked' })
   }
   const rl = replay ? 'ok' : router.limiter.check(router.clock.now())
+  // Mode "keep": a message over the limit waits, and while older ones wait for the limit a new one waits behind them.
+  // The same holds while an older kept message is back in the queue behind this one.
+  if (!replay && (rl !== 'ok' || waitsForRate(router) || olderGoesOn(router, router.intake?.keeps ? router.intake.rowOf(m.intakeKeys ?? []) : null)) && keepRow(router, m, WAIT_RATE) !== null) {
+    if (rl !== 'ok') router.audit.event({ event: 'rate_limited', kind: m.kind })
+    // Nothing was dropped, so nothing is reported as dropped later.
+    router.limiter.takeDropped()
+    if (rl === 'drop-notify') {
+      await say(router, `More than ${INBOUND_RATE_LIMIT} messages a minute. I keep the rest and go on in a moment.`, m.messageId, inboundTarget(router, m))
+    }
+    wakeAfterRate(router)
+    return
+  }
   if (rl !== 'ok') {
     router.audit.event({ event: 'rate_limited', kind: m.kind })
     if (rl === 'drop-notify') {
@@ -133,7 +173,11 @@ async function handleInbound(router: Router, m: Inbound, replay: boolean): Promi
   if (m.kind === 'text' && isTraceCommand(m.text, m.forwarded)) return settleAfter(router, m, 'command', { reason: 'trace' }, traceCommand(router, m))
   // An edit of a delivered message goes to the session that got the original, as a correction. Otherwise the owner is
   // told once (no live session, or a media-only edit).
-  if (m.kind === 'edited') return settleAfter(router, m, 'refused', { reason: 'edit' }, handleEdit(router, m))
+  if (m.kind === 'edited') {
+    // Mode "keep": an edit the owner sent on as a new message is handled as one.
+    if (!sentOnAsNew(router, m)) return settleAfter(router, m, 'refused', { reason: 'edit' }, handleEdit(router, m))
+    m.kind = 'text'
+  }
   if (m.kind === 'unsupported') {
     return settleAfter(router, m, 'refused', { reason: 'unsupported_kind' }, say(router, `Can't forward ${m.label ?? 'this kind of message'}. Send it as text or a file.`, m.messageId, inboundTarget(router, m)))
   }
@@ -314,6 +358,13 @@ async function routeToTopic(router: Router, m: Inbound, threadId: ThreadId, prep
         return
       }
       router.audit.event({ event: 'topic_without_session', reason: block })
+      // Mode "keep": the message waits for the quota, with the folder and the rights it would have started with.
+      const target: SessionRef = { agent: router.profiles.profiles.get(profile)?.engine ?? 'claude', name: basename(rec.cwd), cwd: rec.cwd, backendSessionId: null, spawnToken: null, key: null, start: { profile, readOnly: false } }
+      const row = keepRow(router, m, WAIT_QUOTA, { session: target.name, target })
+      if (row) {
+        noteQuotaAsked(router)
+        return askOwner(router, row, m, `Not started by itself: ${block}.`, { early: true })
+      }
       return say(router, `${NO_LIVE_IN_FOLDER_TEXT} (not started by itself: ${block})`, m.messageId, inboundTarget(router, m))
     }
     router.audit.event({ event: 'topic_without_session' })
@@ -396,6 +447,13 @@ export async function runCommand(router: Router, cmd: string, m: Inbound, now: n
       return sendAddonMenu(router, m.messageId)
     case 'usage':
       return sendUsage(router, m.messageId)
+    case 'pending': {
+      const intake = router.intake
+      if (!intake?.messages) return say(router, 'The message store is off, so no message waits.', m.messageId)
+      // The command's own row is open while it runs: it is not a message that waits.
+      const own = intake.rowOf(m.intakeKeys ?? [])
+      return say(router, pendingText(intake.messages.open().filter((r) => r.id !== own), router.clock.now()), m.messageId)
+    }
     case 'model':
       return modelCommand(router, arg, m)
     case 'silent':
@@ -604,20 +662,98 @@ function modelCommand(router: Router, arg: string, m: Inbound): Promise<void> {
 // edit_of. Each edit is delivered as it comes (no throttle). Without a live session for the original, or without text
 // (a media-only edit), the owner is told once.
 async function handleEdit(router: Router, m: Inbound): Promise<void> {
+  // Mode "keep": the message store knows the original, also after a restart.
+  const intake = router.intake
+  const id = intake?.keeps ? intake.rowOf(m.intakeKeys ?? []) : null
+  const edit = id === null || id === undefined ? null : intake?.messages.get(id) ?? null
+  if (edit && edit.kind === 'edit' && m.text.trim() !== '') return applyEdit(router, edit, m)
   const entry = m.text.trim() === '' ? undefined : router.deliveredTo.get(m.messageId)
   const ref = entry ? resolveMsgRef(entry, deliverable(router)) : null
-  if (ref?.status === 'live') {
-    const num = wireNum(m.messageId)
-    const body = `[correction: the owner edited message #${num}; new text below, it replaces the old one]\n${m.text}`
-    const p = await prepare(router, { ...m, kind: 'text', replyToId: null, replyToText: null, replyQuoted: false }, body)
-    if (p) {
-      p.meta.edit_of = num
-      await send(router, ref.session, { ...m, kind: 'text', replyToId: null, replyToText: null, replyQuoted: false }, p)
-    }
-    return
-  }
+  if (ref?.status === 'live') return sendCorrection(router, ref.session, m)
   if (router.noticedEdits.has(m.messageId)) return
   router.noticedEdits.add(m.messageId)
   if (router.noticedEdits.size > 1000) router.noticedEdits.delete(router.noticedEdits.values().next().value as MessageId)
+  return say(router, "This edit can't be delivered (its session is gone). Send it again as a new message.", m.messageId, inboundTarget(router, m))
+}
+
+// The new text goes to the session as a correction of the message it got.
+async function sendCorrection(router: Router, s: Session, m: Inbound): Promise<void> {
+  const num = wireNum(m.messageId)
+  const body = `[correction: the owner edited message #${num}; new text below, it replaces the old one]\n${m.text}`
+  const p = await prepare(router, { ...m, kind: 'text', replyToId: null, replyToText: null, replyQuoted: false }, body)
+  if (!p) return
+  p.meta.edit_of = num
+  await send(router, s, { ...m, kind: 'text', replyToId: null, replyToText: null, replyQuoted: false }, p)
+}
+
+// Whether the owner sent this edit on as a new message (the button under "The session that got this message has ended").
+function sentOnAsNew(router: Router, m: Inbound): boolean {
+  const intake = router.intake
+  if (!intake?.keeps) return false
+  const id = intake.rowOf(m.intakeKeys ?? [])
+  const row = id === null ? null : intake.messages.get(id)
+  return row !== null && row.kind === 'edit' && row.lateOk
+}
+
+// What the session is to get after an edit, from what it was to get before. The body is the old text, or the old text
+// without a prefix the routing took off ("to name: "), and a voice note has its transcript after the first line. Null when
+// the new body cannot be told from these: nothing is guessed.
+export function editedBody(oldText: string, newText: string, body: string): string | null {
+  if (oldText === '') return null
+  if (body === oldText) return newText
+  if (body !== '' && oldText.endsWith(body)) {
+    const prefix = oldText.slice(0, oldText.length - body.length)
+    return newText.startsWith(prefix) ? newText.slice(prefix.length) : null
+  }
+  const line = body.indexOf('\n')
+  if (line === -1) return null
+  const head = editedBody(oldText, newText, body.slice(0, line))
+  return head === null ? null : head + body.slice(line)
+}
+
+const EDIT_ENDED = 'The session that got this message has ended.'
+const EDIT_NOT_APPLIED = 'The message this edit is for is already on its way, so the edit was not put into it.'
+// The waits in which a message has no copy outside its row, so an edit can change it there.
+// A message of a start (it waits for it, or the start failed) is not among them: its text was changed to what the session
+// gets, so the prefix the routing took off is not known any more.
+const EDITABLE: ReadonlySet<WaitReason> = new Set<WaitReason>(['not-connected', 'backend-down', 'held', 'locked', 'rate-limit', 'quota', 'transcription-failed', 'download-failed'])
+
+// Mode "keep": an edit, by the row of its original.
+//  - The original still waits: its text is replaced in place, in one write, and the session gets the new text once. A
+//    transcript and files stay; only the owner's text changes.
+//  - The original was handed over: the correction goes to the session of that row, found as a kept message's session is.
+//  - That session is gone, the original is not known, or the edit cannot be put into the message: the owner is asked, with
+//    Send as a new message / Drop.
+export async function applyEdit(router: Router, edit: InboxRow, m: Inbound): Promise<void> {
+  const messages = router.intake?.messages
+  if (!messages) return
+  const now = router.clock.now()
+  const orig = edit.messageId === null ? null : messages.byMessage(edit.chatId, edit.messageId)
+  if (orig) messages.patch(edit.id, { editOf: orig.id }, now)
+  let why = EDIT_ENDED
+  if (orig && orig.state === 'waiting' && orig.reason !== null && 'text' in orig.payload) {
+    const old = orig.payload.text
+    const editable = EDITABLE.has(orig.reason) && orig.spawnToken === null
+    const body = editable && orig.prepared !== null ? editedBody(old, m.text, orig.prepared.body) : null
+    if (editable && (orig.prepared === null || body !== null)) {
+      messages.patch(orig.id, {
+        payload: { ...orig.payload, text: m.text },
+        ...(orig.prepared !== null && body !== null ? { prepared: { ...orig.prepared, body } } : {}),
+      }, now)
+      // A hold keeps its own copy of what the session gets.
+      const hold = router.holds.get(m.messageId)
+      if (hold && body !== null) hold.p = { ...hold.p, body }
+      return settle(router, m, 'command', { reason: 'edit applied' })
+    }
+    why = EDIT_NOT_APPLIED
+  } else if (orig && orig.state === 'handed' && orig.target !== null) {
+    const s = findSession(router, orig.target)
+    // Only to a session that can take it now: a correction is not kept, so one that would wait is asked about instead.
+    if (s && rightsFit(s, orig.target) && canReceiveNow(router, s)) return sendCorrection(router, s, m)
+  } else if (orig && !['handed', 'refused', 'expired', 'dropped', 'done', 'merged'].includes(orig.state)) {
+    why = EDIT_NOT_APPLIED
+  }
+  const row = keepRow(router, m, WAIT_CHOICE)
+  if (row) return askOwner(router, row, m, why, { label: 'Send as a new message' })
   return say(router, "This edit can't be delivered (its session is gone). Send it again as a new message.", m.messageId, inboundTarget(router, m))
 }

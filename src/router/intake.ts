@@ -71,16 +71,21 @@ export const WAIT_NOT_CONNECTED = 'kept: not connected'
 export const WAIT_START_FAILED = 'kept: start failed'
 export const WAIT_TRANSCRIPTION = 'kept: transcription failed'
 export const WAIT_DOWNLOAD = 'kept: download failed'
+// Mode "keep": the router is locked, the owner sends too fast, or the quota does not allow a start by itself.
+export const WAIT_LOCKED = 'kept: locked'
+export const WAIT_RATE = 'kept: rate limit'
+export const WAIT_QUOTA = 'kept: quota'
 const WAITS: Record<string, WaitReason> = {
   [WAIT_STARTING]: 'starting', [WAIT_CHOICE]: 'needs-choice', [WAIT_HELD]: 'held', [WAIT_NOT_CONNECTED]: 'not-connected',
   [WAIT_START_FAILED]: 'start-failed', [WAIT_TRANSCRIPTION]: 'transcription-failed', [WAIT_DOWNLOAD]: 'download-failed',
+  [WAIT_LOCKED]: 'locked', [WAIT_RATE]: 'rate-limit', [WAIT_QUOTA]: 'quota',
 }
 // The wait a `queued` outcome with this reason stands for, as the store names it.
 export function waitOf(reason: string): WaitReason | undefined {
   return WAITS[reason]
 }
 // Waits that begin where the row is: nothing was routed, so the row is not moved on first.
-const FAILURES: ReadonlySet<WaitReason> = new Set<WaitReason>(['start-failed', 'transcription-failed', 'download-failed'])
+const FAILURES: ReadonlySet<WaitReason> = new Set<WaitReason>(['start-failed', 'transcription-failed', 'download-failed', 'locked', 'rate-limit'])
 
 // The outcome of a row that was open when the router stopped.
 const CUT_OFF = 'restart'
@@ -88,7 +93,8 @@ const CUT_OFF = 'restart'
 const NO_TARGET: SessionRef = { agent: 'claude', name: '', cwd: '', backendSessionId: null, spawnToken: null, key: null }
 
 // What an outcome says beside its name. `content` is what a starting session is to get; `repeat` marks a second hand-over.
-export type OutcomeNote = { reason?: string; target?: SessionRef; content?: string; repeat?: boolean }
+// `detail` is kept with a wait (the addon that holds the message).
+export type OutcomeNote = { reason?: string; target?: SessionRef; content?: string; repeat?: boolean; detail?: string }
 
 export const BAD_ITEM_NOTICE = 'I could not store this message; send it again.'
 
@@ -306,13 +312,14 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
             ...(f.content !== undefined && m && !('pressId' in m) ? { payload: { ...m, text: f.content } } : {}),
           }, deps.now())
         }
+        if (wait === 'quota' && f.target) store.patch(id, { target: f.target }, deps.now())
         if (wait === 'not-connected') {
           // The row names the session it waits for. No hand-over was made, so the step of one that was begun goes: a start
           // must not take the message for a possible repeat.
           if (f.target) store.patch(id, { target: f.target }, deps.now())
           store.setStep(id, null, deps.now())
         }
-        store.wait(id, wait, f.target?.name ?? null, deps.now())
+        store.wait(id, wait, f.detail ?? f.target?.name ?? null, deps.now())
         // The command that asked for the start has done its part: from here the message only waits for the session.
         if (wait === 'starting') store.setStep(id, 'spawn', deps.now())
       } else if (outcome === 'command' || outcome === 'addon') {

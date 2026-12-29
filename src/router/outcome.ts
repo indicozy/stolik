@@ -13,8 +13,8 @@ import { emit } from './log.ts'
 
 export type Outcome = 'delivered' | 'queued' | 'command' | 'addon' | 'refused' | 'dropped' | 'failed'
 
-// `target`, `content` and `repeat` are for the message store only; they are not logged.
-export type OutcomeFields = { session?: string; reason?: string; target?: SessionRef; content?: string; repeat?: boolean }
+// `target`, `content`, `repeat` and `detail` are for the message store only; they are not logged.
+export type OutcomeFields = { session?: string; reason?: string; target?: SessionRef; content?: string; repeat?: boolean; detail?: string }
 
 export function sessionRef(s: Session): SessionRef {
   return { agent: s.agent, name: s.name, cwd: s.cwd, backendSessionId: s.backendSessionId, spawnToken: s.backendKey ?? null, key: String(s.key), ...(s.startedWith ? { start: s.startedWith } : {}) }

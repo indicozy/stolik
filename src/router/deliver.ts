@@ -463,9 +463,12 @@ async function holdForGate(router: Router, s: Session, m: Inbound, p: Prepared):
     return false
   }
   if (!hit) return false
-  router.holds.put({ sessionKey: s.key, m, p, addon: hit.addon, heldAt: router.clock.now() })
+  // Mode "keep": the hold is also the message's row, with the addon's name, so a start after a restart reads it back.
+  const keeps = router.intake?.keeps === true
+  router.holds.put({ sessionKey: s.key, m, p, addon: hit.addon, heldAt: router.clock.now(), ...(keeps ? { ref: sessionRef(s) } : {}) }, keeps)
   track(router, s, m.messageId, 'held')
-  settle(router, m, 'queued', { session: s.name, reason: WAIT_HELD, target: sessionRef(s) })
+  if (keeps) router.intake?.notePrepared(m.intakeKeys ?? [], p)
+  settle(router, m, 'queued', { session: s.name, reason: WAIT_HELD, target: sessionRef(s), ...(keeps ? { detail: hit.addon } : {}) })
   router.audit.event({ event: 'held', session: s.name, addon: hit.addon, kind: m.kind, length: p.body.length })
   return true
 }

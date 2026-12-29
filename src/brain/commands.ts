@@ -8,6 +8,7 @@ export const BOT_COMMANDS: ReadonlyArray<{ command: string; description: string 
   { command: 'close', description: 'Close a session: in its topic, as a reply, or /close <name>' },
   { command: 'keepwarm', description: 'Keep a session warm: /keepwarm [length|status]' },
   { command: 'usage', description: 'Mode runs, cost and quota pace' },
+  { command: 'pending', description: 'Messages that wait: why, and for which session' },
   { command: 'model', description: 'Model new sessions start with: /model [name|default]' },
   { command: 'addons', description: 'List, enable or disable addons' },
   { command: 'away', description: 'Send everything here' },
