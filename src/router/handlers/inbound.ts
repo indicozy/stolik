@@ -219,9 +219,10 @@ async function handleInbound(router: Router, m: Inbound, replay: boolean): Promi
       }
       // The same path as a tap: the row decides, read once (perm-rows.ts).
       return settleStep(router, m, `command:/${v.behavior}`, 'command', { reason: 'permission' }, async () => {
-        const out = tapPerm(router, v.requestId, v.behavior, { key: `text:${String(m.messageId)}`, message: null })
+        const out = tapPerm(router, v.requestId, v.behavior, { key: `text:${String(m.messageId)}`, typed: true })
         if (out.how === 'sent') return out.done
-        if (out.how === 'memory') return resolvePermission(router, v.requestId, v.behavior)
+        // The row went away in between: nothing is answered from memory alone.
+        if (out.how === 'memory') return void (await say(router, 'Expired or already answered.', m.messageId, inboundTarget(router, m)))
         await (out.how === 'refused' ? sayMustSee : say)(router, out.text, m.messageId, inboundTarget(router, m))
       })
     }

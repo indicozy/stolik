@@ -491,6 +491,9 @@ export class Router {
         this.logger.log(`keyboards not saved: ${(e as Error).message}`)
       }
     })
+    // Config `buttons` "durable", before a session can connect: the questions of the last run went back to the desk; its
+    // permission prompts stay while they can still be answered.
+    void settleOrphans(this).catch((e: unknown) => this.logger.log(`prompts of the last run not settled: ${errMsg(e)}`))
     const socket: SocketHandler = {
       message: (conn, msg) => runTraced(traceFromPayload(msg?.trace) ?? newTraceId(), () => onSocket(this, conn, msg)),
       close: (conn) => onSocketClose(this, conn),
@@ -501,8 +504,6 @@ export class Router {
     // Config `buttons` "durable": the taps the last stop cut off are told, with Do it again (buttons.ts). They are read
     // before the replay, which then says nothing more about those taps.
     const cut = cutOffTaps(this)
-    // The questions of the last run went back to the desk; its permission prompts stay while they can still be answered.
-    void settleOrphans(this).catch((e: unknown) => this.logger.log(`prompts of the last run not settled: ${errMsg(e)}`))
     replayAtStart(this)
     void tellInterruptedTaps(this, cut)
     this.chat.start()

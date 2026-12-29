@@ -18,7 +18,7 @@ import type { ButtonRow, MessagesStore } from '../src/brain/messages-types.ts'
 import { setLocked } from '../src/router/handlers/socket.ts'
 import { stripStaleKeyboards } from '../src/router/handlers/timers.ts'
 import { makeIntake, type IntakeMode } from '../src/router/intake.ts'
-import { GONE_TEXT, NOT_BACK_TEXT, QUESTION_AT_DESK_TEXT } from '../src/router/perm-rows.ts'
+import { GONE_TEXT, NOT_BACK_TEXT, NOT_SHOWN_TEXT, QUESTION_AT_DESK_TEXT, settleOrphans } from '../src/router/perm-rows.ts'
 import { SWEEP_MS } from '../src/router/shared.ts'
 import { FakeConn, flush, harness, textFrom } from './helpers/fakes.ts'
 
@@ -32,6 +32,10 @@ const OVER = 'Expired or already answered.'
 const INPUT = '{"command":"ls"}'
 
 let runs = 0
+const QUESTION = {
+  tool_name: 'AskUserQuestion',
+  tool_input: { questions: [{ question: 'Which db?', header: 'Database', multiSelect: false, options: [{ label: 'Postgres' }, { label: 'SQLite' }] }] },
+}
 type HarnessOpts = NonNullable<Parameters<typeof harness>[0]>
 type H = Awaited<ReturnType<typeof run>>
 const newStore = (redact?: (t: string) => string): MessagesStore => openMessages(':memory:', { next, ...(redact ? { redact } : {}) })
@@ -369,6 +373,103 @@ test('a cut-off tap is not repeated after the expiry, nor to another process', a
   assert.notEqual(permRows(s2)[0]?.state, 'claimed')
 })
 
+test('a cut-off tap and a lock: while the router is locked no verdict leaves a row, and none follows after the unlock', async () => {
+  for (const behavior of ['allow', 'deny'] as const) {
+    const s = newStore()
+    const { h: first, prompt } = await prompted(s)
+    cutOff(s, first, behavior)
+    const h = await restart(s, first)
+    setLocked(h.router, true)
+    await connect(h)
+    await pass(h, 2 * SWEEP_MS)
+    assert.deepEqual(h.agent.permissions, [], `${behavior}: nothing while locked`)
+    assert.notEqual(permRows(s)[0]?.state, 'claimed', 'the row is over: the request is the desk\'s')
+    assert.equal(keyboardGone(h, prompt.id), true)
+    setLocked(h.router, false)
+    await connect(h)
+    await pass(h, 2 * SWEEP_MS)
+    assert.equal(await tap(h, `perm:${behavior}:abcde`, prompt.id), OVER)
+    assert.deepEqual(h.agent.permissions, [], `${behavior}: nothing after the unlock`)
+  }
+})
+
+// ---------- the request that was shown ----------
+
+const unplace = (s: MessagesStore): void => {
+  (s as unknown as { db: { prepare(q: string): { run(): unknown } } }).db.prepare("UPDATE buttons SET message_id = NULL WHERE kind = 'perm'").run()
+}
+
+test('a row without its message was not shown yet: a tap and a typed verdict are refused and the button stays live', async () => {
+  {
+    const s = newStore()
+    const { h, prompt } = await prompted(s)
+    unplace(s)
+    assert.equal(await tap(h, 'perm:allow:abcde', prompt.id), NOT_SHOWN_TEXT)
+    assert.equal(await tap(h, 'perm:deny:abcde', null), NOT_SHOWN_TEXT)
+    await h.chat.inbound(textFrom('yes abcde', { messageId: tgMsg(60) }))
+    await flush()
+    assert.ok(h.chat.texts().some(t => t.includes(NOT_SHOWN_TEXT)), JSON.stringify(h.chat.texts()))
+    assert.deepEqual(h.agent.permissions, [])
+    assert.deepEqual(h.agent.sent, [])
+    assert.equal(permRows(s)[0]?.state, 'live')
+  }
+  // After a restart such a row is over: its prompt may never have reached the chat.
+  const s = newStore()
+  const { h: first, prompt } = await prompted(s)
+  unplace(s)
+  const h = await restart(s, first)
+  await connect(h)
+  assert.notEqual(permRows(s)[0]?.state, 'live')
+  assert.equal(await tap(h, 'perm:allow:abcde', prompt.id), OVER)
+  assert.deepEqual(h.agent.permissions, [])
+})
+
+test('a tap counts only on the message the request was shown in: another message, or no message id, is not a verdict', async () => {
+  for (const restarted of [false, true]) {
+    const s = newStore()
+    const { h: first, prompt } = await prompted(s)
+    const h = restarted ? await restart(s, first) : first
+    if (restarted) await connect(h)
+    assert.equal(await tap(h, 'perm:allow:abcde', tgMsg(987)), OVER)
+    assert.equal(await tap(h, 'perm:deny:abcde', null), OVER)
+    assert.deepEqual(h.agent.permissions, [])
+    assert.equal(permRows(s)[0]?.state, 'live', 'and the prompt is not used up')
+    assert.equal(await tap(h, 'perm:allow:abcde', prompt.id), 'Sent: allow')
+    assert.equal(h.agent.permissions.length, 1)
+  }
+})
+
+test('a prompt the tool run answered at the desk (PostToolUse) is over in its row too: no marker, and a typed verdict sends nothing', async () => {
+  const dir = markerDir()
+  const s = newStore()
+  const { h: first } = await prompted(s)
+  const h = await restart(s, first)
+  await connect(h)
+  assert.equal(existsSync(markerPath(PID, dir)), true)
+  const k = callKey({ command: 'ls' })
+  h.agent.receive(new FakeConn(), { t: 'hook', event: 'PostToolUse', claudePid: PID, cwd: PROJ, payload: { tool_name: 'Bash', input_hash: k.hash, input_head: k.head } })
+  await flush()
+  assert.notEqual(permRows(s)[0]?.state, 'live')
+  assert.equal(existsSync(markerPath(PID, dir)), false)
+  await h.chat.inbound(textFrom('yes abcde', { messageId: tgMsg(70) }))
+  await flush()
+  await connect(h)
+  assert.deepEqual(h.agent.permissions, [])
+  assert.equal(h.router.pending.size, 0)
+})
+
+test('settling the last run leaves the prompts and questions of this run alone', async () => {
+  const s = newStore()
+  const { h, prompt } = await prompted(s)
+  h.agent.receive(new FakeConn(), { t: 'ask', claudePid: PID, cwd: PROJ, ...QUESTION })
+  await flush()
+  assert.equal(await settleOrphans(h.router), 0)
+  assert.equal(h.router.asks.size, 1)
+  assert.deepEqual(askRows(s).map(b => b.state), ['live'])
+  assert.equal(h.chat.rowEdits.length, 0)
+  assert.equal(await tap(h, 'perm:allow:abcde', prompt.id), 'Sent: allow')
+})
+
 // ---------- other ways a prompt ends ----------
 
 test('an answer at the terminal after the restart ends the row: the prompt says so and a tap is too late', async () => {
@@ -459,10 +560,6 @@ test('a start removes the marker of a session whose prompt is over, as before', 
   void h
 })
 
-const QUESTION = {
-  tool_name: 'AskUserQuestion',
-  tool_input: { questions: [{ question: 'Which db?', header: 'Database', multiSelect: false, options: [{ label: 'Postgres' }, { label: 'SQLite' }] }] },
-}
 const PLAN = { tool_name: 'ExitPlanMode', tool_input: { plan: 'Step one. Step two.' } }
 
 for (const [name, msg] of [['a question', QUESTION], ['a plan approval', PLAN]] as const) {

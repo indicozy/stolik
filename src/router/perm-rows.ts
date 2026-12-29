@@ -33,6 +33,8 @@ export const NOT_BACK_TEXT = 'The session is not back yet. Try again in a moment
 export const GONE_TEXT = 'Answered or expired. Look at the desk.'
 export const QUESTION_AT_DESK_TEXT = 'This question went back to the desk at the restart.'
 const OVER_TEXT = 'Expired or already answered.'
+// A tap or a typed verdict in the moment before the prompt's message is recorded in its row.
+export const NOT_SHOWN_TEXT = 'Try again in a moment.'
 
 // The row of a prompt that is in router.pending (by the row's id). An entry without one is a prompt of memory only.
 const linked = new WeakMap<PendingPerm, number>()
@@ -100,6 +102,8 @@ export function keepPerm(router: Router, requestId: string, p: PendingPerm): voi
     }
     linked.set(p, id)
   } catch (e) {
+    // Without a row the prompt is one of memory only. What was kept of it is not known, so it can only be denied.
+    p.redacted = true
     router.logger.log(`permission prompt not kept: ${errMsg(e)}`)
   }
 }
@@ -167,7 +171,9 @@ function processLives(router: Router, v: StoredPerm): boolean {
   return router.platform.pidAlive(v.pid) && router.platform.processStart(v.pid) === v.start
 }
 
+// A time that cannot be read counts as expired.
 function expired(r: PermRow, now: number): boolean {
+  if (!Number.isFinite(r.b.expiresAt) || !Number.isFinite(r.v.createdAt)) return true
   return now >= r.b.expiresAt || now - r.v.createdAt >= PERMISSION_TTL_MS
 }
 
@@ -233,9 +239,9 @@ export type PermTap =
   | { how: 'no'; text: string }
   | { how: 'sent'; text: string; done: Promise<void> }
 
-// A verdict from the chat: a tap (`message` is the message the button is on) or a typed /allow or /deny. `pressKey` names
-// the tap in the claim.
-export function tapPerm(router: Router, requestId: string, behavior: 'allow' | 'deny', press: { key: string; message: MessageId | null }): PermTap {
+// A verdict from the chat: a tap (`message` is the message the button is on, null when the chat did not say) or a typed
+// one (`typed`, it has no message). `key` names it in the claim.
+export function tapPerm(router: Router, requestId: string, behavior: 'allow' | 'deny', press: { key: string } & ({ typed: true } | { message: MessageId | null })): PermTap {
   const messages = router.buttonRows
   if (!messages) return { how: 'memory' }
   const r = rowFor(router, requestId)
@@ -247,8 +253,10 @@ export function tapPerm(router: Router, requestId: string, behavior: 'allow' | '
     syncPendingMarker(router, p.session.pid)
     return { how: 'no', text: OVER_TEXT }
   }
-  // A tap on another message than the one this request was shown in is not about this request.
-  if (press.message !== null && r.b.messageId !== null && String(press.message) !== String(r.b.messageId)) return { how: 'no', text: OVER_TEXT }
+  // A row without its message was not shown yet (the send is under way): nothing is a verdict for it, and it stays live.
+  if (r.b.messageId === null) return { how: 'no', text: NOT_SHOWN_TEXT }
+  // A tap counts only on the message this request was shown in: both ids known, and equal.
+  if (!('typed' in press) && (press.message === null || String(press.message) !== String(r.b.messageId))) return { how: 'no', text: OVER_TEXT }
   if (r.b.state === 'claimed') return { how: 'no', text: HANDLED_TEXT }
   const now = router.clock.now()
   if (expired(r, now)) {
@@ -280,6 +288,12 @@ function deliver(router: Router, r: PermRow, s: Session, behavior: 'allow' | 'de
   const messages = router.buttonRows
   if (!messages) return { how: 'memory' }
   const now = router.clock.now()
+  // Every verdict from a row passes here. While the router is locked none leaves, allow or deny, and a prompt that was
+  // never shown or has expired is not answered: the row ends and the request is the desk's.
+  if (router.locked || r.b.messageId === null || expired(r, now)) {
+    endRow(router, r, GONE_TEXT)
+    return { how: 'no', text: router.locked ? 'locked' : GONE_TEXT }
+  }
   let ok = false
   try {
     ok = router.agentFor(s.key).answerPermission(s.key, r.v.requestId, behavior)
@@ -296,7 +310,7 @@ function deliver(router: Router, r: PermRow, s: Session, behavior: 'allow' | 'de
   syncPendingMarker(router, r.v.pid)
   router.audit.event({ event: 'permission_decision', session: s.name, behavior })
   const label = verdictLabel(behavior)
-  const done = r.b.messageId !== null ? router.chat.editText(r.b.messageId, `${r.v.text}\n\n${label}`, null, 'urgent').catch(() => {}) : Promise.resolve()
+  const done = router.chat.editText(r.b.messageId, `${r.v.text}\n\n${label}`, null, 'urgent').catch(() => {})
   return { how: 'sent', text: label, done }
 }
 
@@ -381,6 +395,8 @@ export async function settleOrphans(router: Router): Promise<number> {
   const now = router.clock.now()
   try {
     for (const b of messages.liveButtons('ask')) {
+      // Only what the last run left: a question of this run has its ask in memory.
+      if (router.asks.has(b.ref)) continue
       messages.voidButton(b.id, now)
       const text = (b.payload as { v?: { text?: unknown } } | null)?.v?.text
       if (b.messageId !== null) edits.push(router.chat.editRows(b.messageId, `${typeof text === 'string' && text !== '' ? `${text}\n\n` : ''}${QUESTION_AT_DESK_TEXT}`, [], 'urgent'))
@@ -392,7 +408,9 @@ export async function settleOrphans(router: Router): Promise<number> {
     endRow(router, r, null)
     if (note !== null && r.b.messageId !== null) edits.push(router.chat.editText(r.b.messageId, `${r.v.text}\n\n${note}`, null, 'urgent'))
   }
+  const taken = new Set([...router.pending.values()].flatMap((p) => linked.get(p) ?? []))
   for (const r of openPermRows(router)) {
+    if (taken.has(r.b.id)) continue
     if (r.b.messageId === null) ended(r, null)
     else if (expired(r, now)) ended(r, r.b.state === 'claimed' ? GONE_TEXT : APPROVAL_EXPIRED_TEXT)
     else if (!processLives(router, r.v)) ended(r, GONE_TEXT)
