@@ -16,7 +16,7 @@ import { basename } from 'node:path'
 import type { Router } from './core.ts'
 import { keptLine, prepare, send } from './deliver.ts'
 import { findSession, inboundOf, rightsFit, wake } from './dispatch.ts'
-import { WAIT_LOCKED, WAIT_NOT_CONNECTED } from './intake.ts'
+import { WAIT_LOCKED, WAIT_NOT_CONNECTED, lockMarked } from './intake.ts'
 import { keepRow } from './keep.ts'
 import { errMsg } from './log.ts'
 import { onInbound } from './handlers/inbound.ts'
@@ -468,6 +468,7 @@ function joinAlbums(rows: InboxRow[]): Array<{ id: number; m: Inbound }> {
       continue
     }
     lead.intakeKeys?.push(row.intakeKey)
+    if (lockMarked([lead, m])) lead.lockedIn = true
     if (lead.text === '') lead.text = m.text
     if (!lead.album?.some((i) => i.messageId === m.messageId)) lead.album?.push(albumItem(m))
   }

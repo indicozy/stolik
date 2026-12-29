@@ -41,7 +41,7 @@ import { helpText, INBOUND_RATE_LIMIT, INBOUND_RATE_WINDOW_MS, formatList, permi
 import { currentTrace, isTraceCommand } from '../../brain/observe.ts'
 import { errMsg, log } from '../log.ts'
 import { askLocked, canReceiveNow, findSession, noteQuotaAsked, rightsFit, wake } from '../dispatch.ts'
-import { WAIT_CHOICE, WAIT_LOCKED, WAIT_QUOTA, WAIT_RATE } from '../intake.ts'
+import { WAIT_CHOICE, WAIT_LOCKED, WAIT_QUOTA, WAIT_RATE, lockMarked } from '../intake.ts'
 import { keepRow } from '../keep.ts'
 import { olderGoesOn } from '../replay.ts'
 import { askOwner } from './late.ts'
@@ -120,7 +120,8 @@ async function handleInbound(router: Router, m: Inbound, replay: boolean): Promi
   // never handled as a normal message, new or replayed, locked or not: it waits as locked and the owner is asked about it.
   // This covers one that is handled only after the unlock, and one the router died on.
   const own = router.intake?.keeps ? router.intake.messages.get(router.intake.rowOf(m.intakeKeys ?? []) ?? -1) : null
-  if (own && (own.payload as Inbound).lockedIn) m.lockedIn = true
+  // An album has a row per file, and one of a lock is enough.
+  if (own && (lockMarked([m, own.payload]) || router.intake?.lockedIn(m.intakeKeys ?? []))) m.lockedIn = true
   if (own && m.lockedIn && !own.lateOk && !router.locked) {
     const verdict = (m.kind === 'text' || m.kind === 'edited') && !m.forwarded && permissionVerdict(m.text) !== null
     if (verdict || keepRow(router, m, WAIT_LOCKED) === null) return settle(router, m, 'refused', { reason: 'locked' })
@@ -753,7 +754,7 @@ export async function applyEdit(router: Router, edit: InboxRow, m: Inbound): Pro
   if (orig) messages.patch(edit.id, { editOf: orig.id }, now)
   let why = EDIT_ENDED
   // The mark of an edit that came in during a lock goes with its text.
-  const mark = m.lockedIn ? { lockedIn: true as const } : {}
+  const mark = lockMarked([m, orig?.payload]) ? { lockedIn: true as const } : {}
   if (orig && orig.state === 'waiting' && orig.reason === 'locked' && 'text' in orig.payload) {
     // The owner is asked about this message. A question that shows the old text is no way to send the new one: its tap is
     // checked against what it showed, and the owner is asked again (onLateCallback).

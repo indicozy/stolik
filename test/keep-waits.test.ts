@@ -566,6 +566,81 @@ test('a verdict of the lock that is handled only after the unlock answers nothin
   assert.equal(lockedAsks(h).length, 0)
 })
 
+// An album has one row per file. The joined message is one of a lock when any of its rows is.
+const ALBUM = [
+  { messageId: tgMsg(10), kind: 'photo' as const, fileRef: 'a10' },
+  { messageId: tgMsg(11), kind: 'photo' as const, fileRef: 'a11' },
+]
+const album = (h: H) => h.chat.inbound({ ...textFrom('two photos', { messageId: tgMsg(10) }), kind: 'photo', fileRef: 'a10', album: ALBUM })
+type Taker = { intakeFn: (item: unknown) => string }
+// The lock is set only when the second file of the album comes in.
+function lockAtSecondFile(h: H): void {
+  const chat = h.chat as unknown as Taker
+  const take = chat.intakeFn
+  let n = 0
+  chat.intakeFn = item => {
+    if (++n === 2) h.router.locked = true
+    return take(item)
+  }
+}
+async function askedOnceSentOnce(h: H): Promise<void> {
+  assert.equal(h.agent.sent.length, 0, 'not delivered by itself')
+  assert.equal(lockedAsks(h).length, 1, JSON.stringify(h.chat.texts()))
+  await tap(h, sendNowOf(lockedAsks(h)[0]))
+  await pass(h, 3 * SWEEP_MS)
+  assert.equal(h.agent.sent.length, 1, JSON.stringify(h.chat.texts()))
+  assert.match(got(h)[0] ?? '', /two photos/)
+  assert.equal(lockedAsks(h).length, 1, 'asked once')
+}
+
+test('an album received during a lock and handled after the unlock: asked once, delivered once after Send now', async () => {
+  const s = newStore()
+  const h = await run(s)
+  await connect(h)
+  setLocked(h.router, true, 'test')
+  const chat = h.chat as unknown as Fn
+  const inboundFn = chat.inboundFn
+  let open: () => void = () => {}
+  const held = new Promise<void>(r => { open = r })
+  chat.inboundFn = async m => { await held; return inboundFn(m) }
+  const sent = album(h)
+  await flush()
+  chat.inboundFn = inboundFn
+  setLocked(h.router, false, 'test')
+  await flush()
+  open()
+  await sent
+  await pass(h, 2 * SWEEP_MS)
+  await askedOnceSentOnce(h)
+})
+
+test('an album whose later file only came during the lock, handled after the unlock: asked once, delivered once after Send now', async () => {
+  const s = newStore()
+  const h = await run(s)
+  await connect(h)
+  lockAtSecondFile(h)
+  const chat = h.chat as unknown as Fn
+  const inboundFn = chat.inboundFn
+  chat.inboundFn = async m => { h.router.locked = false; return inboundFn(m) }
+  await album(h)
+  chat.inboundFn = inboundFn
+  await pass(h, 2 * SWEEP_MS)
+  await askedOnceSentOnce(h)
+})
+
+test('an album whose later file only came during the lock, a kill before it was handled, started again unlocked: asked once, delivered once after Send now', async () => {
+  const s = newStore()
+  const first = await run(s)
+  lockAtSecondFile(first)
+  ;(first.chat as unknown as Fn).inboundFn = async () => {}
+  await album(first)
+
+  const h = await run(s)
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS + 2 * SWEEP_MS)
+  await askedOnceSentOnce(h)
+})
+
 test('a permission verdict typed while locked is refused as today and never replayed', async () => {
   const s = newStore()
   const h = await run(s)

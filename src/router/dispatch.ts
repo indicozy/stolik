@@ -6,6 +6,7 @@
 // A row has one owner: wake takes only rows that wait for a reason in WAKES. A row that waits for its start belongs to the
 // start's queue (spawn.ts) or, after a restart, to its job in replay.ts.
 import { createHash } from 'node:crypto'
+import { lockMarked } from './intake.ts'
 import type { Inbound } from '../brain/chat-types.ts'
 import { isOwnerUser } from '../brain/approvals.ts'
 import { AUTO_DELIVER_MS, mayAutoDeliver } from '../brain/inbox.ts'
@@ -281,7 +282,8 @@ export async function askLocked(router: Router): Promise<void> {
     const newest = edits.at(-1)
     if (row.kind === 'message' && newest && 'text' in row.payload && 'text' in newest.payload) {
       // The text first, then the ends of the edit rows: a stop in between leaves the edits to be put in again.
-      row = messages.patch(row.id, { payload: { ...row.payload, text: newest.payload.text } }, now)
+      const marked = lockMarked([row.payload, ...edits.map((e) => e.payload)]) ? { lockedIn: true as const } : {}
+      row = messages.patch(row.id, { payload: { ...row.payload, text: newest.payload.text, ...marked } }, now)
       for (const e of edits) messages.apply(e.id, { event: { t: 'drop' }, set: { outcome: 'put into the message it edits' } }, now)
       edited = true
     }

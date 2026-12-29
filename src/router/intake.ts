@@ -55,6 +55,8 @@ export type Intake = {
   messages: MessagesStore
   // The whole album, kept on its first row before the rows of the other files end in it.
   noteAlbum: (keys: readonly string[], m: Inbound) => void
+  // Whether the message of these rows came in during a lock (lockMarked over its rows).
+  lockedIn: (keys: readonly string[]) => boolean
   noteWait: (id: number, reason: WaitReason) => void
   // The id of the row of an update that is being handled, or null.
   rowOf: (keys: readonly string[]) => number | null
@@ -144,6 +146,14 @@ function minimalOf(item: IntakeItem): IntakeItem {
       forwarded: false, from: '', fromId: i.fromId, chat: i.chat,
     },
   }
+}
+
+// The one rule for the mark of a lock (`lockedIn` of chat-types.ts) where rows are joined or merged, as for the files of an
+// album or a message and its edits: the joined message is one of a lock when ANY of its parts is. Every place that builds
+// one message from several rows or payloads asks here, so the mark cannot be lost on the way.
+export function lockMarked(parts: Iterable<unknown>): boolean {
+  for (const p of parts) if (typeof p === 'object' && p !== null && (p as { lockedIn?: unknown }).lockedIn === true) return true
+  return false
 }
 
 export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeMode = 'shadow'): Intake {
@@ -411,9 +421,21 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
     return out
   }
 
+  function lockedIn(keys: readonly string[]): boolean {
+    try {
+      return lockMarked(keys.map((k) => rows.get(k)).map((id) => (id === undefined ? null : store.get(id)?.payload)))
+    } catch (e) {
+      // Not readable: the stricter side.
+      deps.log(`intake: lock mark not read: ${reasonOf(e)}`)
+      return true
+    }
+  }
+
   function noteAlbum(keys: readonly string[], m: Inbound): void {
     guarded(keys, 'the album', () => {
       const id = keys[0] === undefined ? undefined : rows.get(keys[0])
+      // The joined message is the adapter's object: the mark of a lock is on the rows, so it is put on here.
+      if (lockedIn(keys) || lockMarked([m])) m.lockedIn = true
       if (id !== undefined) store.patch(id, { payload: m }, deps.now())
     })
   }
@@ -427,5 +449,5 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
   }
 
   const rowOf = (keys: readonly string[]): number | null => (keys[0] === undefined ? null : rows.get(keys[0]) ?? null)
-  return { replays: mode === 'on' || mode === 'keep', keeps: mode === 'keep', rowOf, busy: (id: number) => flowing.has(id), messages: store, recover, noteAlbum, noteWait, noteAsked, intake, notePrepared, noteStep, noteFiles, noteOutcome, settle, endOldRows, close: () => store.close() }
+  return { replays: mode === 'on' || mode === 'keep', keeps: mode === 'keep', rowOf, busy: (id: number) => flowing.has(id), messages: store, recover, noteAlbum, lockedIn, noteWait, noteAsked, intake, notePrepared, noteStep, noteFiles, noteOutcome, settle, endOldRows, close: () => store.close() }
 }
