@@ -38,10 +38,18 @@ export function mayAutoDeliver(row: Pick<InboxRow, 'receivedAt' | 'lateOk' | 'as
 // What an open row becomes at start. A row that waits for the owner's tap keeps its own question. A row the owner sent on
 // (late_ok) has no age limit, but after a gap (another build ran in between) nothing goes on by itself.
 export function atRestart(
-  row: Pick<InboxRow, 'state' | 'reason' | 'step' | 'receivedAt' | 'kind' | 'lateOk'>,
+  row: Pick<InboxRow, 'state' | 'reason' | 'step' | 'receivedAt' | 'kind' | 'lateOk'> & { payload?: unknown },
   now: number,
   gap: boolean,
 ): 'replay' | 'redeliver-labelled' | 'await-spawn' | 'stale' | 'interrupted' | 'keep-waiting' {
+  // A message that came in during a lock (the mark in its payload) and that the owner has not sent on is chosen by that
+  // mark, whatever its age and also over a gap: it never becomes stale. It keeps waiting as locked, or it is handled again,
+  // which makes it wait as locked (handlers/inbound.ts). Either way the owner gets the question of the lock, with the
+  // stored content, and not the general one.
+  const p = row.payload
+  const marked = !row.lateOk && typeof p === 'object' && p !== null && (p as { lockedIn?: unknown }).lockedIn === true
+  if (marked && row.state === 'waiting' && row.reason === 'locked') return 'keep-waiting'
+  if (marked && row.state === 'received' && row.step === null) return 'replay'
   if (row.state === 'waiting' && row.reason !== null && OWNER_ENDS.has(row.reason)) return 'keep-waiting'
   const step = row.step
   if (step !== null) {

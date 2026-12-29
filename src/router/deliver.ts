@@ -365,13 +365,19 @@ function rememberDelivery(router: Router, messageId: MessageId, s: Session): voi
 export const REPEAT_LINE = '(possible repeat after a restart)'
 
 // What the owner reads under a message that is kept for its session (mode "keep").
+// The line under a message that waits its turn: its session is connected, and earlier messages for it go first.
+export function behindLine(s: Pick<Session, 'name'>): string {
+  return `Earlier messages for ${s.name} go first. I keep this one and send it right after them.`
+}
+
 export function keptLine(s: Pick<Session, 'name'>): string {
   return `${s.name} is not connected. I keep your message and send it when it is back.`
 }
 
 // Mode "keep": the session cannot take the message now, so its row waits with the session as its target and with what the
 // session will get. The owner is told once: a message that waits again after a wake (`woken`) was told about already.
-async function keep(router: Router, s: Session, m: Inbound, p: Prepared, woken: boolean): Promise<false> {
+// `behind`: the session is there, and the message only waits its turn behind earlier ones.
+async function keep(router: Router, s: Session, m: Inbound, p: Prepared, woken: boolean, behind = false): Promise<false> {
   const intake = router.intake
   const keys = m.intakeKeys ?? []
   intake?.notePrepared(keys, p)
@@ -390,8 +396,9 @@ async function keep(router: Router, s: Session, m: Inbound, p: Prepared, woken: 
   // The reaction is not followed for the session: the hand-over sets the next one.
   router.chat.react(m.messageId, 'held').catch(() => {})
   // A message the owner sent on has no age limit any more, so no question comes by itself: its line has a Drop button.
-  if (row.lateOk) await askOwner(router, row, m, `${keptLine(s)} It goes however late that is.`, { dropOnly: true })
-  else await say(router, keptLine(s), m.messageId, inboundTarget(router, m))
+  const line = behind ? behindLine(s) : keptLine(s)
+  if (row.lateOk) await askOwner(router, row, m, `${line} It goes however late that is.`, { dropOnly: true })
+  else await say(router, line, m.messageId, inboundTarget(router, m))
   return false
 }
 
@@ -400,7 +407,7 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
   const keeps = router.intake?.keeps === true
   // In mode "keep" a message does not overtake an older one that waits for this session: it waits too. That holds for a
   // message the owner released from a hold as well: order comes first, and the dispatcher hands it over in its turn.
-  if (keeps && !opts.woken && mustWaitInOrder(router, s, m)) return keep(router, s, m, p, false)
+  if (keeps && !opts.woken && mustWaitInOrder(router, s, m)) return keep(router, s, m, p, false, canReceiveNow(router, s))
   if (keeps ? !canReceiveNow(router, s) : !router.agentFor(s.key).isConnected(s.key)) {
     if (keeps) return keep(router, s, m, p, opts.woken === true)
     settle(router, m, 'failed', { session: s.name, reason: 'not connected' })

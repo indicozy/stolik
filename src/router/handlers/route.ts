@@ -33,7 +33,7 @@ import {
 } from '../state.ts'
 import type { Router } from '../core.ts'
 import { onCrashResume } from './resume.ts'
-import { settle, settleNotDelivered } from '../outcome.ts'
+import { sessionRef, settle, settleNotDelivered } from '../outcome.ts'
 
 export const OC_UNAVAILABLE_TEXT = 'opencode is not available here.'
 export const OC_USAGE = 'Usage: oc <name>: <text>. <name> is a trusted folder.'
@@ -476,7 +476,9 @@ export async function confirmSend(router: Router, id: string, p: RoutePending, a
   if (p.mode !== 'confirm' || !p.pick) return answer('Already answered.')
   const s = p.pick
   if (!deliverable(router).includes(s)) return answer('That session is no longer running.')
-  if (!(await send(router, s, p.m, p.prepared))) return answer('Not connected.')
+  const taken = takeRow(router, p.m, s)
+  if (taken === 'busy') return alreadyHandled(router, id, p, answer)
+  if (!(await sendTaken(router, s, p, taken))) return answer('Not connected.')
   router.audit.event({
     event: 'route', decision: 'forward', source: p.via?.source ?? 'model', session: s.name, reason: 'confirmed', ...(p.via ? { confidence: p.via.confidence ?? -1 } : {}),
   })
@@ -489,6 +491,58 @@ export async function confirmSend(router: Router, id: string, p: RoutePending, a
   logRouteDecision(router, p.m, s)
   await router.chat.editRows(p.messageId, p.text, [[{ text: '↩ wrong one?', data: `rt:w:${id}` }]]).catch(() => {})
   return answer()
+}
+
+// Mode "keep": the row of the message a pick is for is taken in one write before anything is sent, so that the pick and the
+// dispatcher (which hands a kept message to its session when that is back) never both deliver it.
+//  'free':  there is no row to take (another mode, or the message has none): as before.
+//  'taken': the row was waiting and is now on its way to `target`.
+//  'busy':  the row is being handed over, or has gone on or ended another way: the pick must do nothing.
+function takeRow(router: Router, m: Inbound, target: Session): 'free' | 'taken' | 'busy' {
+  const intake = router.intake
+  if (!intake?.keeps) return 'free'
+  const id = intake.rowOf(m.intakeKeys ?? [])
+  const row = id === null ? null : intake.messages.get(id)
+  if (id === null || !row) return 'free'
+  if (row.state !== 'waiting' || row.reason === null) return 'busy'
+  const now = router.clock.now()
+  const ref = sessionRef(target)
+  try {
+    if (row.reason === 'needs-choice') intake.messages.apply(id, { event: { t: 'routed', target: ref } }, now)
+    else if (row.reason === 'not-connected' || row.reason === 'backend-down') intake.messages.apply(id, { event: { t: 'resume' }, set: { target: ref } }, now)
+    else return 'busy'
+  } catch (e) {
+    router.logger.log(`route pick: the message was not taken: ${errMsg(e)}`)
+    return 'busy'
+  }
+  return intake.messages.get(id)?.state === 'routed' ? 'taken' : 'busy'
+}
+
+// Sends a picked message. A taken row that the send left on its way (it threw, or it noted nothing) waits for the choice
+// again: nothing is lost, and the buttons still work.
+async function sendTaken(router: Router, s: Session, p: RoutePending, taken: 'free' | 'taken'): Promise<boolean> {
+  let ok = false
+  try {
+    ok = await send(router, s, p.m, p.prepared)
+  } finally {
+    const intake = router.intake
+    const id = taken === 'taken' && !ok && intake ? intake.rowOf(p.m.intakeKeys ?? []) : null
+    if (intake && id !== null && intake.messages.get(id)?.state === 'routed') {
+      try {
+        intake.messages.wait(id, 'needs-choice', null, router.clock.now())
+      } catch (e) {
+        router.logger.log(`route pick: the message was not put back: ${errMsg(e)}`)
+      }
+    }
+  }
+  return ok
+}
+
+// The message of this keyboard went on another way: the buttons go, and the tap says so.
+function alreadyHandled(router: Router, id: string, p: RoutePending, answer: Answer): Promise<void> {
+  router.routePending.delete(id)
+  void router.chat.editRows(p.messageId, p.text, []).catch(() => {})
+  return answer('Already handled.')
 }
 
 // Other… on a confirm: the buttons of the open sessions (a session confirm), or the folder picker (a folder confirm).
@@ -543,7 +597,10 @@ export async function pickSession(router: Router, id: string, p: RoutePending, i
   if (p.mode !== 'ask' && p.mode !== 'moving') return answer('Already answered.')
   const target = p.candidates[idx]
   if (!target || !deliverable(router).includes(target)) return answer('That session is no longer running.')
-  if (!(await send(router, target, p.m, p.prepared))) return answer('Not connected.')
+  // A move sends a delivered message once more, on purpose. A first pick takes the message's row before it sends.
+  const taken = p.mode === 'moving' ? 'free' : takeRow(router, p.m, target)
+  if (taken === 'busy') return alreadyHandled(router, id, p, answer)
+  if (!(await sendTaken(router, target, p, taken))) return answer('Not connected.')
   router.routePending.delete(id)
   const text = p.mode === 'moving' ? `→ [${labelOf(target)}] (moved)` : `→ [${labelOf(target)}]`
   recordMsg(router, target, p.messageId, null)

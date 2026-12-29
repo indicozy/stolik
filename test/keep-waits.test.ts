@@ -17,6 +17,7 @@ import * as chatCli from '../src/cli/chat.ts'
 const pendingText = (chatCli as unknown as { pendingText: (rows: InboxRow[], now: number) => string }).pendingText
 import type { AddonInfo, AddonsPort } from '../src/ports.ts'
 import { AddonBridge } from '../src/router/addon-bridge.ts'
+import { askLocked } from '../src/router/dispatch.ts'
 import { HOLD_CAP } from '../src/router/gate.ts'
 import { setLocked } from '../src/router/handlers/socket.ts'
 import { makeIntake, type IntakeMode } from '../src/router/intake.ts'
@@ -39,6 +40,9 @@ function storeLog(line: string): void {
 }
 
 type H = Awaited<ReturnType<typeof run>>
+
+const PROJ_B = `${process.env.HOME ?? '/home'}/proj-b`
+const withButtons = (h: H, words: string) => [...h.chat.sent].reverse().find(m => m.text.includes(words) && (m.opts?.rows ?? []).length > 0)
 
 function newStore(): MessagesStore {
   return openMessages(':memory:', { next })
@@ -64,12 +68,29 @@ class GateAddons implements AddonsPort {
   }
 }
 
-async function run(s: MessagesStore, opts: { mode?: IntakeMode; harness?: Partial<HarnessOpts>; transcript?: () => Promise<string> } = {}) {
+// A gate whose call number `slowAt` takes a while: that hand-over waits in it until `open` is called.
+class SlowGate extends GateAddons {
+  slowAt = 0
+  calls = 0
+  private waiting: Array<() => void> = []
+  open(): void {
+    this.slowAt = 0
+    for (const go of this.waiting.splice(0)) go()
+  }
+  async gate(): Promise<{ addon: string } | null> {
+    if (++this.calls === this.slowAt) await new Promise<void>(r => this.waiting.push(r))
+    return null
+  }
+}
+
+// `at`: the time the router starts at (a start that comes some time after the last run).
+async function run(s: MessagesStore, opts: { mode?: IntakeMode; harness?: Partial<HarnessOpts>; transcript?: () => Promise<string>; at?: number } = {}) {
   let now = (): number => 0
   let locked = (): boolean => false
   const intake = makeIntake(s, { now: () => now(), log: storeLog, notice: () => {}, alert: () => {}, fatal: () => {}, locked: () => locked() }, opts.mode ?? 'keep')
   const ml = { transcribe: opts.transcript ?? (async () => ''), close: () => {} }
   const h = harness({ intake, ml, ...opts.harness })
+  if (opts.at) (h.clock as unknown as { t: number }).t = opts.at
   now = () => h.clock.now()
   // As app.ts does: the lock of the router, and the stored one before the router has started.
   locked = () => h.router.locked || (opts.harness?.store?.isLocked() ?? false)
@@ -674,7 +695,8 @@ test('messages kept by the lock survive a restart: no buttons while the next sta
   await text(first, 'one', 10)
   const store = new FakeStore()
   store.setLocked(true)
-  const h = await run(s, { harness: { store } })
+  // The next start comes when the message is older than 10 minutes.
+  const h = await run(s, { harness: { store }, at: first.clock.now() + 11 * MIN })
   await connect(h)
   await pass(h, SESSIONS_BACK_MS + 12 * MIN)
   assert.equal(lateButtons(h), 0, `no buttons while locked: ${JSON.stringify(h.chat.texts())}`)
@@ -683,6 +705,9 @@ test('messages kept by the lock survive a restart: no buttons while the next sta
   await pass(h, 3 * SWEEP_MS)
   assert.deepEqual(got(h), [], 'nothing by itself')
   assert.equal(lateButtons(h), 1, 'asked once')
+  assert.equal(lockedAsks(h).length, 1, `the question of the lock, not the general one: ${JSON.stringify(h.chat.texts())}`)
+  assert.match(lockedAsks(h)[0]?.text ?? '', /\none\n/, 'it shows the stored content')
+  assert.equal(row(s, 10)?.reason, 'locked')
   const sendNow = [...h.chat.sent].reverse().find(m => (m.opts?.rows ?? []).length > 0)?.opts?.rows?.[0]?.[0]?.data ?? ''
   await tap(h, sendNow)
   await pass(h, 1000)
@@ -695,11 +720,17 @@ test('messages kept by the lock and a start that is not locked: they are asked a
   await connect(first)
   setLocked(first.router, true, 'test')
   await text(first, 'one', 10)
-  const h = await run(s)
+  const h = await run(s, { at: first.clock.now() + 11 * MIN })
   await connect(h)
   await pass(h, SESSIONS_BACK_MS + 2 * SWEEP_MS)
   assert.deepEqual(got(h), [])
   assert.equal(h.chat.sent.filter(m => m.text.includes(LOCKED_ASK)).length, 1, JSON.stringify(h.chat.texts()))
+  assert.match(lockedAsks(h)[0]?.text ?? '', /\none\n/, 'it shows the stored content')
+  assert.equal(lateButtons(h), 1, 'one question, and not the general one of a restart')
+  assert.equal(row(s, 10)?.reason, 'locked')
+  await tap(h, sendNowOf(lockedAsks(h)[0]))
+  await pass(h, 3 * SWEEP_MS)
+  assert.deepEqual(got(h), ['one'])
 })
 
 // ---------- the rate limit ----------
@@ -1041,6 +1072,199 @@ test('a row that ended by its outcome is not counted as being handled any more',
     assert.equal(h.intake.busy(id), false, `row of message ${r}`)
   }
   assert.equal(row(s, 10)?.state, 'done')
+})
+
+// ---------- findings of the review of 2831044 ----------
+
+test('K2: asked about, then edited, then a restart more than 10 minutes later: a tap on the old question sends nothing and brings a new question with the new text', async () => {
+  const s = newStore()
+  const first = await run(s)
+  await connect(first)
+  setLocked(first.router, true, 'test')
+  await text(first, 'A', 10)
+  setLocked(first.router, false, 'test')
+  await pass(first, 1000)
+  const old = sendNowOf(lockedAsks(first)[0])
+  await edit(first, 'B', 10)
+
+  const h = await run(s, { at: first.clock.now() + 11 * MIN })
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS + 2 * SWEEP_MS)
+  assert.equal(row(s, 10)?.reason, 'locked', 'not turned into a stale row')
+  const before = h.chat.answers.length
+  await tap(h, old)
+  await pass(h, 2 * SWEEP_MS)
+  assert.equal(h.chat.answers[before]?.text, CHANGED)
+  assert.deepEqual(got(h), [])
+  assert.equal(lockedAsks(h).length, 1, JSON.stringify(h.chat.texts()))
+  assert.match(lockedAsks(h)[0]?.text ?? '', /\nB\n/)
+  await tap(h, sendNowOf(lockedAsks(h)[0]))
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h), ['B'])
+})
+
+test('K2: a message of the lock that was never handled, and a restart more than 10 minutes later: the question of the lock, not delivered', async () => {
+  const s = newStore()
+  const first = await run(s)
+  setLocked(first.router, true, 'test')
+  ;(first.chat as unknown as Fn).inboundFn = async () => {}
+  await text(first, 'hello', 10)
+  const h = await run(s, { at: first.clock.now() + 11 * MIN })
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS + 2 * SWEEP_MS)
+  assert.deepEqual(got(h), [])
+  assert.equal(lockedAsks(h).length, 1, JSON.stringify(h.chat.texts()))
+  assert.match(lockedAsks(h)[0]?.text ?? '', /\nhello\n/)
+  assert.equal(lateButtons(h), 1)
+})
+
+test('K3: two looks at the locked messages at once ask about each message once', async () => {
+  const s = newStore()
+  const h = await run(s)
+  await connect(h)
+  setLocked(h.router, true, 'test')
+  await text(h, 'one', 10)
+  await text(h, 'two', 11)
+  await text(h, 'three', 12)
+  // The first question takes long to send: the second run asks about the other messages meanwhile, and the first run
+  // comes to them after that.
+  const sendText = h.chat.sendText.bind(h.chat)
+  let questions = 0
+  h.chat.sendText = async (t, o) => {
+    if (t.includes(LOCKED_ASK) && ++questions === 1) for (let i = 0; i < 20; i++) await flush()
+    return sendText(t, o)
+  }
+  h.router.locked = false
+  const a = askLocked(h.router)
+  await flush()
+  const b = askLocked(h.router)
+  await Promise.all([a, b])
+  await pass(h, 2 * SWEEP_MS)
+  h.chat.sendText = sendText
+  assert.equal(lockedAsks(h).length, 3, JSON.stringify(h.chat.texts()))
+  assert.equal(s.liveButtons('late').length, 3)
+})
+
+test('K1: a failed transcription whose question could not be sent is asked about again at the sweep, with the same words and Retry / Drop', async () => {
+  const s = newStore()
+  const h = await run(s, { transcript: async () => { throw new Error('worker down') } })
+  await connect(h)
+  const sendText = h.chat.sendText.bind(h.chat)
+  h.chat.sendText = async (t, o) => {
+    if (t.includes('Could not transcribe')) throw new Error('chat is down')
+    return sendText(t, o)
+  }
+  await h.chat.inbound({ ...textFrom('', { messageId: tgMsg(10) }), kind: 'voice', fileRef: 'v10' })
+  await flush()
+  assert.equal(row(s, 10)?.reason, 'transcription-failed')
+  assert.equal(lateButtons(h), 0, 'the question did not go out')
+  h.chat.sendText = sendText
+  await pass(h, 2 * SWEEP_MS)
+  const asked = h.chat.sent.filter(m => m.text.includes('Could not transcribe: worker down.'))
+  assert.equal(asked.length, 1, JSON.stringify(h.chat.texts()))
+  assert.deepEqual((asked[0]?.opts?.rows ?? []).flat().map(b => b.text), ['Retry', 'Drop'])
+  await pass(h, 3 * SWEEP_MS)
+  assert.equal(h.chat.sent.filter(m => m.text.includes('Could not transcribe')).length, 1, 'asked once')
+})
+
+test('K1: a start that failed and an edit that could not be delivered, whose questions could not be sent, are asked about again with their own words', async () => {
+  const s = newStore()
+  const h = await run(s)
+  const ses = await connect(h)
+  const sendText = h.chat.sendText.bind(h.chat)
+  h.chat.sendText = async (t, o) => {
+    if ((o?.rows ?? []).length > 0) throw new Error('chat is down')
+    return sendText(t, o)
+  }
+  const cap = h.router as unknown as { maxSpawnedSessions: number }
+  const max = cap.maxSpawnedSessions
+  cap.maxSpawnedSessions = 0
+  await text(h, `new ${NAME} @claude: one`, 10)
+  cap.maxSpawnedSessions = max
+  assert.equal(row(s, 10)?.reason, 'start-failed')
+  await text(h, `to ${NAME}: first text`, 11)
+  h.away.add(String(ses.key))
+  await edit(h, `to ${NAME}: final text`, 11)
+  assert.equal(lateButtons(h), 0)
+  h.chat.sendText = sendText
+  await pass(h, 2 * SWEEP_MS)
+  const start = withButtons(h, 'did not start')
+  assert.ok(start, JSON.stringify(h.chat.texts()))
+  assert.ok(!h.chat.texts().some(t => /restart/i.test(t)), 'no words about a restart: there was none')
+  assert.deepEqual((start.opts?.rows ?? []).flat().map(b => b.text), ['Retry', 'Drop'])
+  const ed = withButtons(h, 'The session that got this message has ended.')
+  assert.ok(ed, JSON.stringify(h.chat.texts()))
+  assert.deepEqual((ed.opts?.rows ?? []).flat().map(b => b.text), ['Send as a new message', 'Drop'])
+})
+
+test('K5: a pick of another session for a message that is being handed to its first one, or was, does nothing: one session gets it', async () => {
+  const s = newStore()
+  const gate = new SlowGate()
+  const h = await run(s, { harness: { addons: gate } })
+  h.platform.dirs.add(PROJ_B)
+  h.agent.trusted.add(PROJ_B)
+  const a = await connect(h, 4242)
+  // The first session is away, and an older message waits for it.
+  h.away.add(String(a.key))
+  await text(h, `to ${NAME}: older`, 10)
+  h.away.delete(String(a.key))
+  h.agent.receive(new FakeConn(), { t: 'register', claudePid: 4243, cwd: PROJ_B })
+  await flush()
+  await text(h, 'hello', 11)
+  const ask = [...h.chat.sent].reverse().find(m => (m.opts?.rows ?? []).flat().some(b => /^rt:s:/.test(b.data ?? '')))
+  assert.ok(ask, JSON.stringify(h.chat.texts()))
+  const pickOf = (name: RegExp) => (ask.opts?.rows ?? []).flat().find(b => name.test(b.text))?.data ?? ''
+  // The first pick: the message waits its turn behind the older one, for the first session.
+  await tap(h, pickOf(/proj-keep/))
+  assert.equal(row(s, 11)?.reason, 'not-connected', JSON.stringify(h.chat.answers.slice(-1)))
+  // The session takes its messages: the older one goes, and the hand-over of this one is under way (its gate takes a
+  // while) when the other session is picked.
+  gate.slowAt = gate.calls + 2
+  await connect(h, 4242)
+  await pass(h, SPAWN_FLUSH_DELAY_MS)
+  assert.deepEqual(got(h), ['older'], 'the hand-over of the second is still under way')
+  const before = h.chat.answers.length
+  await tap(h, pickOf(/proj-b/))
+  assert.equal(h.chat.answers[before]?.text, 'Already handled.')
+  gate.open()
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h), ['older', 'hello'], 'one hand-over')
+  assert.ok(h.agent.sent.every(x => x.key === a.key), 'and to the first session only')
+  await tap(h, pickOf(/proj-b/))
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h), ['older', 'hello'], 'a pick after the hand-over sends nothing either')
+})
+
+test('K6: a kept message without a prepared body is prepared at its hand-over and does not hold back the newer ones', async () => {
+  const s = newStore()
+  const h = await run(s)
+  const ses = await connect(h)
+  h.away.add(String(ses.key))
+  await text(h, `to ${NAME}: old`, 10)
+  await text(h, `to ${NAME}: new`, 11)
+  const id = row(s, 10)?.id ?? -1
+  s.patch(id, { prepared: null }, h.clock.now())
+  await back(h, ses)
+  await pass(h, 2 * SWEEP_MS)
+  assert.equal(got(h).length, 2, JSON.stringify([got(h), h.chat.texts()]))
+  assert.match(got(h)[0] ?? '', /old/)
+  assert.equal(got(h)[1], 'new')
+  assert.equal(row(s, 10)?.state, 'handed')
+})
+
+test('a message that only waits its turn behind earlier ones is told so, not that its session is not connected', async () => {
+  const s = newStore()
+  const h = await run(s)
+  const ses = await connect(h)
+  h.away.add(String(ses.key))
+  await text(h, `to ${NAME}: first`, 10)
+  // The session can take messages again, and the kept one has not gone yet.
+  h.away.delete(String(ses.key))
+  await text(h, `to ${NAME}: second`, 11)
+  assert.equal(said(h, `Earlier messages for ${NAME} go first`), 1, JSON.stringify(h.chat.texts()))
+  assert.equal(h.chat.texts().filter(t => /not connected/.test(t)).length, 1, 'only the first one was told that')
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h), ['first', 'second'])
 })
 
 // ---------- /pending ----------

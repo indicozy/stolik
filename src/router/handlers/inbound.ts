@@ -782,7 +782,8 @@ export async function applyEdit(router: Router, edit: InboxRow, m: Inbound): Pro
   } else if (orig && !['handed', 'refused', 'expired', 'dropped', 'done', 'merged'].includes(orig.state)) {
     why = EDIT_NOT_APPLIED
   }
-  const row = keepRow(router, m, WAIT_CHOICE)
+  // The text is kept with the wait, for the sweep that asks again when this question cannot be sent (askAgain).
+  const row = keepRow(router, m, WAIT_CHOICE, { detail: why })
   if (row) return askOwner(router, row, m, why, { label: 'Send as a new message' })
   return say(router, "This edit can't be delivered (its session is gone). Send it again as a new message.", m.messageId, inboundTarget(router, m))
 }

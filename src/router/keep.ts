@@ -31,7 +31,9 @@ export function keepRow(router: Router, m: Inbound, reason: string, fields: Outc
 
 // The same, and the owner is asked under the message with `text`. True when the message is kept.
 export async function keepFailed(router: Router, m: Inbound, reason: string, text: string, fields: OutcomeFields = {}): Promise<boolean> {
-  const row = keepRow(router, m, reason, fields)
+  // The text is kept with the wait: when the question cannot be sent now, the sweep asks it again with the same words
+  // (askAgain in replay.ts).
+  const row = keepRow(router, m, reason, { ...fields, detail: fields.detail ?? text })
   if (!row) return false
   await askOwner(router, row, m, text)
   return true

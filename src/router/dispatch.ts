@@ -14,7 +14,8 @@ import type { ButtonRow, InboxRow, MessagesStore, SessionRef, WaitReason } from 
 import { runTraced } from '../brain/observe.ts'
 import type { Session } from '../brain/sessions.ts'
 import type { Router } from './core.ts'
-import { send } from './deliver.ts'
+import { prepare, send } from './deliver.ts'
+import type { Prepared } from './shared.ts'
 import { askOwner } from './handlers/late.ts'
 import { quotaBlock } from './handlers/route.ts'
 import { goOnAgain, goOnLate } from './replay.ts'
@@ -268,6 +269,9 @@ export async function askLocked(router: Router): Promise<void> {
     if (router.locked) return
     let row = messages.get(first.id)
     if (!waits(row)) continue
+    // Looked at again right before the question, after every wait of this loop: another run of this function may have
+    // asked about the row meanwhile, and one question is enough.
+    if (st.asking.has(first.id) || messages.liveButtons('late').some((b) => b.inboxId === first.id)) continue
     const now = router.clock.now()
     // The edits of the same chat message that wait for the lock too, oldest first, as they are now.
     const edits = open
@@ -340,8 +344,11 @@ export async function handOver(router: Router, row: InboxRow, s: Session): Promi
   const now = router.clock.now()
   const fresh = messages.get(row.id)
   if (!fresh || fresh.state !== 'waiting' || fresh.reason === null || !WAKES.has(fresh.reason)) return 'waiting'
-  if (fresh.prepared === null || fresh.target === null || !mayAutoDeliver(fresh, now)) return 'waiting'
+  if (fresh.target === null || !mayAutoDeliver(fresh, now)) return 'waiting'
   if (router.locked || !canReceiveNow(router, s) || !rightsFit(s, fresh.target)) return 'waiting'
+  // A row that was kept before its body was made (a message sent on late for a session that was away) is prepared here: left
+  // as it is, it would never be handed over and would hold back every newer message of the session.
+  if (fresh.prepared === null) return prepareKept(router, fresh, s)
   try {
     messages.apply(row.id, { event: { t: 'resume' } }, now)
   } catch (e) {
@@ -376,6 +383,35 @@ export async function handOver(router: Router, row: InboxRow, s: Session): Promi
   return after?.state === 'handed' ? 'handed' : 'waiting'
 }
 
+// Makes the body of a kept row that has none, then hands it over. A row that cannot be prepared ends its wait for the
+// session the way a new message does (its download or transcription failed: it waits for that, with Retry / Drop), so it
+// blocks nothing.
+async function prepareKept(router: Router, row: InboxRow, s: Session): Promise<'handed' | 'waiting'> {
+  const intake = router.intake
+  if (!intake) return 'waiting'
+  const m = inboundOf(row)
+  openInbound(m)
+  let p: Prepared | null = null
+  try {
+    p = await prepare(router, m, m.text)
+  } catch (e) {
+    router.logger.log(`kept message not prepared: ${errMsg(e)}`)
+  }
+  const now = intake.messages.get(row.id)
+  if (!now || now.state !== 'waiting' || now.reason !== row.reason) return 'waiting'
+  if (!p) {
+    // Not prepared and still waiting for the session: it must not hold the others back. The owner decides about it.
+    try {
+      intake.messages.wait(row.id, 'stale', null, router.clock.now())
+    } catch (e) {
+      router.logger.log(`kept message without a body not set aside: ${errMsg(e)}`)
+    }
+    return 'waiting'
+  }
+  intake.messages.patch(row.id, { prepared: p }, router.clock.now())
+  return handOver(router, row, s)
+}
+
 // The buttons under a row that goes on by itself are over: a tap on them would find nothing to do.
 export function endButtons(router: Router, messages: MessagesStore, id: number, now: number): void {
   let live: ButtonRow[]
@@ -392,10 +428,13 @@ export function endButtons(router: Router, messages: MessagesStore, id: number, 
 }
 
 // What the owner is asked about a message that has waited for 10 minutes.
-function stillWaits(row: InboxRow): string {
+function stillWaits(router: Router, row: InboxRow): string {
   const tail = 'and this is more than 10 minutes old. Use a button below to send it'
   if (row.reason === 'rate-limit') return `This is still kept for the rate limit, ${tail}, or drop it.`
   const who = row.target?.name || 'The session'
+  // Its session is there: it waits its turn behind earlier messages, and saying "not connected" would be false.
+  const s = row.target ? findSession(router, row.target) : null
+  if (s && canReceiveNow(router, s)) return `This still waits behind earlier messages for ${who}, ${tail} now, or drop it.`
   return `${who} is still not connected, ${tail} when ${row.target?.name ? 'it' : 'the session'} is back, or drop it.`
 }
 
@@ -426,7 +465,7 @@ export async function sweepWaiting(router: Router, now: number): Promise<void> {
     }
     st.asking.add(row.id)
     asked.push(
-      askOwner(router, row, inboundOf(row), stillWaits(row))
+      askOwner(router, row, inboundOf(row), stillWaits(router, row))
         .catch((e: unknown) => router.logger.log(`waiting message not asked about: ${errMsg(e)}`))
         .finally(() => { st.asking.delete(row.id) }),
     )

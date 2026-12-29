@@ -379,7 +379,8 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
     }
     // A routed row fails its start by way of the start it was to get: the state rules know no other way there.
     if (wait === 'start-failed' && store.get(id)?.state === 'routed') store.wait(id, 'starting', f.target?.name ?? null, now)
-    store.wait(id, wait, f.target?.name ?? null, now)
+    // The words of the failure's question are kept with the wait when the caller gives them (keepFailed).
+    store.wait(id, wait, f.detail ?? f.target?.name ?? null, now)
   }
 
   // The router is done with an update: a row that waits stays open with its reason, and any other row ends here.
