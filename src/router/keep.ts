@@ -4,7 +4,7 @@ import type { Inbound } from '../brain/chat-types.ts'
 import type { InboxRow } from '../brain/messages-types.ts'
 import type { Router } from './core.ts'
 import { askOwner } from './handlers/late.ts'
-import { waitOf } from './intake.ts'
+import { WAIT_LOCKED, waitOf } from './intake.ts'
 import { closeKept, flowOf, settle, type OutcomeFields } from './outcome.ts'
 
 // Makes the row of `m` wait for `reason` (one of the WAIT_ names of intake.ts). Null when the message is not kept: the
@@ -14,6 +14,14 @@ export function keepRow(router: Router, m: Inbound, reason: string, fields: Outc
   if (!intake?.keeps || flowOf(m) === undefined) return null
   const id = intake.rowOf(m.intakeKeys ?? [])
   if (id === null) return null
+  // A message the lock caught is marked before it is kept, in its row, so the mark holds over a restart: it never acts as
+  // a permission verdict (handlers/inbound.ts). This is the one place a row comes to wait for the lock.
+  if (reason === WAIT_LOCKED && !m.lockedIn) {
+    const cur = intake.messages.get(id)
+    if (!cur) return null
+    m.lockedIn = true
+    intake.messages.patch(id, { payload: { ...cur.payload, lockedIn: true } }, router.clock.now())
+  }
   settle(router, m, 'queued', { ...fields, reason })
   const row = intake.messages.get(id)
   if (!row || row.state !== 'waiting' || row.reason !== waitOf(reason)) return null

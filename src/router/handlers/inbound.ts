@@ -123,11 +123,7 @@ async function handleInbound(router: Router, m: Inbound, replay: boolean): Promi
     const verdict = (m.kind === 'text' || m.kind === 'edited') && !m.forwarded && permissionVerdict(m.text) !== null
     const row = verdict ? null : keepRow(router, m, WAIT_LOCKED)
     const kept = row !== null
-    // The mark stays with the row, also over a restart: this message never acts as a permission verdict (see below).
-    if (row && !replay) {
-      m.lockedIn = true
-      router.intake?.messages.patch(row.id, { payload: { ...row.payload, lockedIn: true } }, router.clock.now())
-    }
+    // keepRow marks it as a message of a lock: it never acts as a permission verdict (see below).
     // A replay always says it under the message it is for; a new message says it once.
     if (replay || !router.lockNotified) {
       if (!replay) router.lockNotified = true

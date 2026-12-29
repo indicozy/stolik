@@ -439,6 +439,60 @@ test('an edit to a verdict after the locked question is shown answers no permiss
   assert.ok(h.router.pending.get('abcde'), 'the request is not answered')
 })
 
+test('a message of the lock that the router died on before it handled it, and a next start still locked: it carries the mark too, and an edit to a verdict answers nothing', async () => {
+  const s = newStore()
+  const first = await run(s)
+  setLocked(first.router, true, 'test')
+  // The row is written, and the router dies before it handles the message.
+  ;(first.chat as unknown as { inboundFn: () => Promise<void> }).inboundFn = async () => {}
+  await text(first, 'hello', 10)
+  assert.equal(row(s, 10)?.state, 'received')
+
+  const store = new FakeStore()
+  store.setLocked(true)
+  const h = await run(s, { harness: { store } })
+  const conn = new FakeConn()
+  h.agent.receive(conn, { t: 'register', claudePid: 4242, cwd: PROJ })
+  await pass(h, SESSIONS_BACK_MS + 2 * SWEEP_MS)
+  assert.equal(row(s, 10)?.reason, 'locked')
+  setLocked(h.router, false, 'test')
+  await pass(h, 1000)
+  h.platform.away = true
+  h.agent.receive(conn, { t: 'permission_request', request_id: 'abcde', tool_name: 'Bash', description: 'run', input_preview: '{"command":"ls"}' })
+  await flush()
+  assert.ok(h.router.pending.get('abcde'), 'the request waits')
+  await edit(h, 'yes abcde', 10)
+  await sendAllOn(h)
+  assert.ok(h.router.pending.get('abcde'), 'the request is not answered')
+  assert.equal(row(s, 10)?.state, 'refused')
+})
+
+// The edit comes after the tap was taken and before the message is handled: what was approved is what is sent.
+test('an edit between the tap on the locked question and the hand-over: the approved text is sent once, and the edit is neither sent unseen nor lost', async () => {
+  const s = newStore()
+  const h = await run(s)
+  await connect(h)
+  setLocked(h.router, true, 'test')
+  await text(h, 'A', 10)
+  setLocked(h.router, false, 'test')
+  await pass(h, 1000)
+  const requeue = h.chat.requeue.bind(h.chat)
+  let held: Parameters<typeof requeue>[0] | null = null
+  h.chat.requeue = m => { held = m }
+  await tap(h, sendNowOf(lockedAsks(h)[0]))
+  h.chat.requeue = requeue
+  assert.ok(held, 'the message is on its way')
+  await edit(h, 'B', 10)
+  requeue(held)
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h).filter(x => x === 'A'), ['A'], JSON.stringify(got(h)))
+  // B is either sent as a correction the owner made after the tap, or asked about: never dropped without a word.
+  const corrected = got(h).length === 2 && /B/.test(got(h)[1] ?? '')
+  const askedAbout = said(h, 'the edit was not put into it') === 1
+  assert.ok(corrected || askedAbout, JSON.stringify([got(h), h.chat.texts()]))
+  assert.ok(!got(h).includes('B') || corrected)
+})
+
 test('a permission verdict typed while locked is refused as today and never replayed', async () => {
   const s = newStore()
   const h = await run(s)
