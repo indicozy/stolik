@@ -351,6 +351,7 @@ export async function buildRouter(cfg: Config, fatal: (reason: string) => void =
   const router: Router = new Router({
     intake,
     outbox: tg.outbox,
+    buttons: tg.buttons,
     build: readBuildId(),
     schema: store.schemaVersion(),
     outboundPending: () => Object.values(queues.depths()).reduce((a, b) => a + b, 0),

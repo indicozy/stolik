@@ -2,6 +2,8 @@
 // to the home chat, the startable folders, starting a full session, recording a run's cost, and the quota gate. Buttons
 // it sends are laid out for the chat app (buttons capability), their data kept in the host's token table (tokens.ts),
 // and come back as `ax:<token>`, routed to the addon. The request handler is wired in app.ts.
+import { atTap, keepShown } from './buttons.ts'
+import { TOKEN_CAP, TOKEN_TTL_MS } from '../addons-host/tokens.ts'
 import { randomUUID } from 'node:crypto'
 import { openInbound, settle } from './outcome.ts'
 import { basename, join } from 'node:path'
@@ -215,7 +217,7 @@ export class AddonBridge implements UsagePort {
     }
     const laid = layoutRows(parsed, caps)
     if (laid.dropped > 0) this.r.logger.log(`addon ${addon}: ${laid.dropped} button row(s) past the limit of ${caps.maxRows} were not sent`)
-    return laid.rows.map((row) => row.map((b) => ({ text: b.text, data: `ax:${this.r.addonButtons.issue(addon, b.data)}` })))
+    return laid.rows.map((row) => row.map((b) => ({ text: b.text, data: `ax:${issueAddonToken(this.r, addon, b.data, b.text)}` })))
   }
 
   // Startable folders, the master project first.
@@ -414,9 +416,33 @@ export class AddonBridge implements UsagePort {
 }
 
 // A tap on one of an addon's buttons, answered with the addon's toast. An unknown or expired token never reaches the addon.
+// The version of an addon that runs now, or null (not installed, switched off, or stopped).
+function runningVersion(router: Router, addon: string): string | null {
+  const info = router.addons?.list().find((a) => a.name === addon)
+  return info && info.enabled && info.running ? info.version : null
+}
+
+// The token of one button of an addon. Config `buttons` "durable": the token, the addon's name and version and its button
+// data are also kept as a row, so the button works after a restart. Never the addon's token of the socket.
+function issueAddonToken(router: Router, addon: string, data: string, label: string): string {
+  const token = router.addonButtons.issue(addon, data)
+  keepShown(router, 'addon', token, { addon, data, version: runningVersion(router, addon) }, [{ label, data: `ax:${token}` }], TOKEN_TTL_MS, TOKEN_CAP)
+  return token
+}
+
+// A token this run did not issue, read from its row: only while the addon that made the button runs, in the version that
+// made it. Its data goes to that addon and no other. Anything else counts as expired.
+function storedAddonToken(router: Router, token: string): { addon: string; data: string } | null {
+  const at = atTap<{ addon?: unknown; data?: unknown; version?: unknown }>(router, 'addon', token)
+  if (at.state !== 'live') return null
+  const { addon, data, version } = at.v
+  if (typeof addon !== 'string' || typeof data !== 'string' || typeof version !== 'string') return null
+  return runningVersion(router, addon) === version ? { addon, data } : null
+}
+
 export async function onBridgeCallback(router: Router, cb: ButtonPress, token: string): Promise<void> {
   const answer = (t?: string) => router.chat.ackButton(cb.pressId, t).catch(() => {})
-  const hit = router.addonButtons.resolve(token)
+  const hit = router.addonButtons.resolve(token) ?? storedAddonToken(router, token)
   if (!hit) return answer('This button has expired.')
   const { addon, data } = hit
   if (!router.addons?.callback) return answer('Not available.')

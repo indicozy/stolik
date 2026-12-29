@@ -841,6 +841,20 @@ class Messages implements MessagesStore {
     })
   }
 
+  reviveButton(id: number, payload: unknown, now: number): boolean {
+    return this.write(now, () => {
+      const res = this.db.prepare("UPDATE buttons SET state = 'live', claimed_by = NULL, press_key = NULL, payload = ? WHERE id = ? AND state = 'claimed'")
+        .run(this.toJson(payload), id)
+      return Number(res.changes) === 1
+    })
+  }
+
+  placeButton(id: number, messageId: MessageId, dm: boolean, now: number): void {
+    this.write(now, () => {
+      this.db.prepare('UPDATE buttons SET message_id = ?, dm = ? WHERE id = ?').run(String(messageId), dm ? 1 : 0, id)
+    })
+  }
+
   claimedButtons(): ButtonRow[] {
     return this.db.prepare("SELECT * FROM buttons WHERE state = 'claimed' ORDER BY id").all().map(toButton)
   }

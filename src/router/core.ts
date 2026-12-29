@@ -27,6 +27,7 @@ import { logSocketDrop } from './outcome.ts'
 import type { Intake } from './intake.ts'
 import { resumeAtStart, startOutbox, stopOutbox, type OutboxMode } from './outbox.ts'
 import { handleOrReplay, replayAtStart } from './replay.ts'
+import { tellInterruptedTaps } from './buttons.ts'
 import { onChatEvent } from './handlers/group.ts'
 import { announceBoot, stripStaleKeyboards, sweep } from './handlers/timers.ts'
 import { onAccessLost } from './handlers/group.ts'
@@ -46,6 +47,7 @@ import type { IdleVerdict } from '../brain/idle.ts'
 import type { E2e } from './e2e.ts'
 import { Holds } from './gate.ts'
 import { ButtonTokens } from '../addons-host/tokens.ts'
+import type { MessagesStore } from '../brain/messages-types.ts'
 import type { IdleWarning } from './shared.ts'
 import type { Backends } from './backends.ts'
 import type { KeepwarmOutcome } from '../adapters/keepwarm.ts'
@@ -148,6 +150,8 @@ export type RouterDeps = {
   intake?: Intake
   // How answers go out (config outbox). Default 'memory'. Without a message store it counts as 'memory'.
   outbox?: OutboxMode
+  // Where the entries behind multi-tap buttons are kept (pending-store.ts). Absent: 'memory'.
+  buttons?: 'memory' | 'durable'
   // How many router-started sessions may run at once (config maxSpawnedSessions). Default 12.
   maxSpawnedSessions?: number
   // The resolved profiles (config, see brain/profiles.ts). Absent: the built-in claude and opencode profiles from claudeModel.
@@ -246,6 +250,8 @@ export class Router {
   readonly intake: Intake | undefined
   // How answers go out: 'memory' (as ever), 'shadow' (also written to the message store) or 'durable' (sent from it).
   readonly outbox: OutboxMode
+  // The message store when config `buttons` is "durable" and there is one; else null (the entries stay in memory).
+  readonly buttonRows: MessagesStore | null
   readonly statusButtons = new Map<SessionKey, MessageId>()
   // The cap on router-started sessions running at once (see RouterDeps.maxSpawnedSessions).
   readonly maxSpawnedSessions: number
@@ -407,6 +413,8 @@ export class Router {
     this.statusButton = deps.statusButton ?? true
     this.intake = deps.intake
     this.outbox = deps.intake ? (deps.outbox ?? 'memory') : 'memory'
+    this.buttonRows = deps.buttons === 'durable' && deps.intake ? deps.intake.messages : null
+    if (deps.buttons === 'durable' && !deps.intake) this.logger.log('buttons "durable" needs the message store (config inbox): buttons stay in memory')
     if (this.outbox !== (deps.outbox ?? 'memory')) this.logger.log(`outbox "${deps.outbox}" needs the message store (inbox); answers go out as with "memory"`)
     this.maxSpawnedSessions = deps.maxSpawnedSessions ?? 12
   }
@@ -488,6 +496,8 @@ export class Router {
     for (const backend of this.allAgents()) await backend.start(socket, () => this.routerPids())
     await this.addons?.start()
     replayAtStart(this)
+    // Config `buttons` "durable": the taps the last stop cut off are told, with Do it again (buttons.ts).
+    void tellInterruptedTaps(this)
     this.chat.start()
     // Folder topics an older build left closed are reopened once (group mode only; see reopenClosedTopics).
     void reopenClosedTopics(this)

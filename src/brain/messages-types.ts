@@ -265,6 +265,11 @@ export interface MessagesStore {
   claim(id: number, action: string, pressKey: string, now: number, effect?: (tx: MessagesStore) => void): boolean
   finishButton(id: number, result: string, now: number): void
   updateButton(id: number, payload: unknown, now: number): void
+  // A claimed button becomes live again with this payload: its entry goes on to a next tap, or a tap that the end of the
+  // router cut off is offered again. False when the button is not claimed.
+  reviveButton(id: number, payload: unknown, now: number): boolean
+  // The chat message that carries the keyboard of a button made before that message was sent.
+  placeButton(id: number, messageId: MessageId, dm: boolean, now: number): void
   // Buttons whose tap was taken but never finished: after a start, taps that the end of the router cut off.
   claimedButtons(): ButtonRow[]
   // Ends a live or claimed button whose subject is gone. A button that ended already stays as it is.

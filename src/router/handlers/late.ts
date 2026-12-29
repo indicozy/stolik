@@ -1,5 +1,6 @@
 // The buttons under a message that a restart left to the owner (replay.ts): Send now, Run again or Retry, and Drop. A tap
 // is taken once: the claim and the change of the message are one write, so a restart cannot take the tap twice.
+import { dropShown } from '../buttons.ts'
 import { askLocked, contentHash } from '../dispatch.ts'
 import { randomBytes } from 'node:crypto'
 import { rmSync } from 'node:fs'
@@ -134,7 +135,10 @@ export async function onLateCallback(router: Router, cb: ButtonPress, tap: LateT
   if (tap.action === 'drop') {
     // The audio that was kept for a Retry goes with the message, and so do the route buttons shown for it.
     dropFiles(row)
-    if (payload.routeId !== undefined) router.routePending.delete(payload.routeId)
+    if (payload.routeId !== undefined) {
+      router.routePending.delete(payload.routeId)
+      dropShown(router, 'route', payload.routeId)
+    }
   }
   if (tap.action === 'send') goOnLate(router, row)
 }

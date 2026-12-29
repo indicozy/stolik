@@ -1,4 +1,5 @@
 // Router housekeeping: boot announcement, the periodic sweep, approval reminders and expiry.
+import { liveKeyboardIds } from '../buttons.ts'
 import { dropOldStatusButtons } from './status-button.ts'
 import { expireLate } from './late.ts'
 import { RESUME_PENDING_TTL_MS } from '../../brain/resume.ts'
@@ -88,7 +89,8 @@ export function stripStaleKeyboards(router: Router): void {
       return id !== null && typeof x?.dm === 'boolean' ? [{ messageId: id as MessageId, dm: x.dm }] : []
     })
   // The keyboards of live late buttons still work (their handler is kept), so they stay in the list for the next start.
-  const live = liveLateIds(router)
+  // Config `buttons` "durable": so do the keyboards of every kind that has a live row (buttons.ts).
+  const live = new Set([...liveLateIds(router), ...liveKeyboardIds(router)])
   const kept = all.filter((it) => live.has(String(it.messageId)))
   const items = all.filter((it) => !live.has(String(it.messageId))).slice(0, KEYBOARD_STRIP_MAX)
   try {

@@ -188,6 +188,10 @@ export const REPO_DIR = join(dirname(fileURLToPath(import.meta.url)), '..')
 //                                  message store, with a three-symbol id in its label. "durable": the answer is written first
 //                                  and sent from the store, so a restart in the middle sends the rest. Needs the message store
 //                                  (inbox not "off"); without it this counts as "memory".
+//   buttons        "memory"|"durable"  where the entries behind route, resume, opencode, addon and voice echo buttons are
+//                                  kept. "memory" (default, also when the key is absent): in the process, so a restart ends
+//                                  them. "durable": in the message store, so they work after a restart. Needs the message
+//                                  store (inbox not "off"); without it this counts as "memory".
 //   startWhenNoSession boolean     with no live session at all, a plain General message that is not a reply starts a session
 //                                  by itself (a folder named or picked by the route addon, quota permitting), and a message in
 //                                  a folder topic with no live session in that folder starts one there (default true).
@@ -375,6 +379,9 @@ export const TgConfigSchema = z
     inbox: z.enum(['off', 'shadow', 'on', 'keep']).default('off'),
     // How answers go out (src/router/outbox.ts): "memory", "shadow" or "durable". Absent means "memory" (outboxMode).
     outbox: z.enum(['memory', 'shadow', 'durable']).optional(),
+    // Where the entries behind route, resume, opencode, addon and echo buttons are kept (src/router/pending-store.ts):
+    // "memory" or "durable". Absent means "memory".
+    buttons: z.enum(['memory', 'durable']).optional(),
     // With no live session, a plain message that is not a reply starts one by itself (route.ts, inbound.ts topics). Default on.
     startWhenNoSession: z.boolean().default(true),
     // Minutes a session may sit idle before the router closes it (idle close, docs/design-v3.md §4.1). 0 turns it off.
