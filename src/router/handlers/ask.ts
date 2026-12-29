@@ -1,5 +1,6 @@
 // Router approvals in Telegram while the user is away: every permission prompt (any tool), AskUserQuestion and plan
 // (ExitPlanMode) prompts.
+import { endAskRow, keepAsk } from '../perm-rows.ts'
 import type { AskDecision, AskMsg } from '../../adapters/channel/protocol.ts'
 import type { ButtonPress } from '../../brain/chat-types.ts'
 import type { SocketConn } from '../../ports.ts'
@@ -76,6 +77,7 @@ export async function onAsk(router: Router, conn: SocketConn, msg: AskMsg): Prom
     router.logger.log(`ask forward failed: ${errMsg(e)}`)
     if (router.asks.get(a.id) === a) {
       router.asks.delete(a.id)
+      endAskRow(router, a.id)
       endAsk(router, conn)
     }
   }
@@ -97,6 +99,7 @@ export async function sendQuestion(router: Router, a: PendingAsk): Promise<void>
   logSessionOut(router, a.session, sent.to, 'ask', text, sent.value)
   a.messageIds = [sent.value]
   a.text = text
+  keepAsk(router, a)
 }
 
 // A plan (one or more messages, sent as one group: no normal message lands between them; an urgent one may, which keeps
@@ -124,6 +127,7 @@ export async function sendApproval(router: Router, a: PendingAsk): Promise<void>
   })
   a.messageIds = sent.value
   a.text = chunks[chunks.length - 1]
+  keepAsk(router, a)
 }
 
 // Every path answers the tap first and only then does the work: the work may wait on queued edits, and the tap's
@@ -181,6 +185,7 @@ export async function answerQuestion(router: Router, a: PendingAsk, answer: stri
   const more = a.qIdx < a.input.questions.length
   if (!more) {
     router.asks.delete(a.id)
+    endAskRow(router, a.id)
     endAsk(router, a.conn, answersDecision(a.toolInput, a.answers))
     router.audit.event({ event: 'ask_answer', tool: 'AskUserQuestion', session: a.session.name, outcome: 'answered' })
   }
@@ -192,6 +197,7 @@ export async function answerQuestion(router: Router, a: PendingAsk, answer: stri
     router.logger.log(`ask next question failed: ${errMsg(e)}`)
     if (router.asks.get(a.id) === a) {
       router.asks.delete(a.id)
+      endAskRow(router, a.id)
       endAsk(router, a.conn)
     }
   }
@@ -200,6 +206,7 @@ export async function answerQuestion(router: Router, a: PendingAsk, answer: stri
 // Approve or reject a plan, or allow or deny a permission prompt. The decision goes back on the hook connection.
 export async function resolveApproval(router: Router, a: PendingAsk, decision: AskDecision, label: string, outcome: string): Promise<void> {
   router.asks.delete(a.id)
+  endAskRow(router, a.id)
   endAsk(router, a.conn, decision)
   router.audit.event({ event: 'ask_answer', tool: askToolName(a.input), session: a.session.name, outcome })
   const id = lastMessageId(a)
@@ -217,6 +224,7 @@ export async function answerAskText(router: Router, a: PendingAsk, text: string)
 export function releaseAsk(router: Router, a: PendingAsk, note: string, outcome: string): void {
   if (router.asks.get(a.id) !== a) return
   router.asks.delete(a.id)
+  endAskRow(router, a.id)
   endPhoneTurnOfAsk(a)
   endAsk(router, a.conn)
   router.audit.event({ event: 'ask_answer', tool: askToolName(a.input), session: a.session.name, outcome })
@@ -241,6 +249,7 @@ function endPhoneTurnOfAsk(a: PendingAsk): void {
 export function dropAsk(router: Router, a: PendingAsk): void {
   if (router.asks.get(a.id) !== a) return
   router.asks.delete(a.id)
+  endAskRow(router, a.id)
   endPhoneTurnOfAsk(a)
   router.audit.event({ event: 'ask_answer', tool: askToolName(a.input), session: a.session.name, outcome: 'cancelled' })
   noteAskMessage(router, a, ASK_CANCELLED_TEXT, 'notice')
@@ -268,6 +277,7 @@ export function onAskResolved(router: Router, raceId: string, verdict: string): 
     return
   }
   router.asks.delete(a.id)
+  endAskRow(router, a.id)
   endAsk(router, a.conn)
   router.audit.event({ event: 'ask_answer', tool: askToolName(a.input), session: a.session.name, outcome: 'terminal' })
   noteAskMessage(router, a, resolvedNote(router, verdict), 'notice')

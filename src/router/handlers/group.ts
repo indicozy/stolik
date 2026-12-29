@@ -8,6 +8,7 @@ import { say } from '../send.ts'
 import { offerBuiltins } from './builtins.ts'
 import { inboundTarget } from '../topics.ts'
 import { logSessionOut, syncPendingMarker } from '../approvals.ts'
+import { endPermRow } from '../perm-rows.ts'
 import { APPROVAL_EXPIRED_TEXT } from '../state.ts'
 import { ASK_BACK_TEXT } from '../shared.ts'
 import { releaseAsk } from './ask.ts'
@@ -62,6 +63,7 @@ export function expireDmPrompts(router: Router): void {
     // A prompt still in flight has no message yet, so it is not in the DM.
     if (p.messageId === null || router.chat.isDm?.(p.messageId) !== true) continue
     router.pending.delete(id)
+    endPermRow(router, p)
     syncPendingMarker(router, p.session.pid)
     router.chat.editText(p.messageId, `${p.text}\n\n${APPROVAL_EXPIRED_TEXT}`, null).catch(() => {})
     logSessionOut(router, p.session, { dm: true }, 'expired', APPROVAL_EXPIRED_TEXT, p.messageId)

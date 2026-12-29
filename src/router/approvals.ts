@@ -7,11 +7,13 @@ import { logOutgoing } from './send.ts'
 import type { RecentPerm } from './shared.ts'
 import type { Session } from './state.ts'
 import type { Router } from './core.ts'
+import { permRowWaits } from './perm-store.ts'
 
 // The marker of a Claude pid exists while it has a pending permission prompt, and not otherwise (plan 1.2).
 export function syncPendingMarker(router: Router, pid: number | null): void {
   if (pid === null) return
-  const waiting = [...router.pending.values()].some((x) => x.session.pid === pid)
+  // Config `buttons` "durable": also a prompt of the last run whose session has not registered again.
+  const waiting = [...router.pending.values()].some((x) => x.session.pid === pid) || permRowWaits(router, pid)
   try {
     if (waiting) setPendingMarker(pid)
     else clearPendingMarker(pid)

@@ -1,4 +1,5 @@
 // Router Telegram messages: lock, rate limit, permission text verdicts, notes, commands and routing to a session.
+import { permKept, tapPerm } from '../perm-rows.ts'
 import { basename } from 'node:path'
 import type { Inbound } from '../../brain/chat-types.ts'
 import type { MessageId, ThreadId } from '../../brain/chat-types.ts'
@@ -206,6 +207,24 @@ async function handleInbound(router: Router, m: Inbound, replay: boolean): Promi
   if (m.kind === 'text' && !m.forwarded) {
     const v = permissionVerdict(m.text)
     const pending = v ? router.pending.get(v.requestId) : undefined
+    // Config `buttons` "durable": a prompt of the last run is a row, also while its session is not back.
+    const kept = v !== null && permKept(router, v.requestId)
+    if (v && kept) {
+      if (!isOwnerUser(m.fromId, router.ownerId)) return
+      // Never a verdict: a message that came in during a lock, and a message that is handled again after a restart (it is
+      // not the owner answering now).
+      if (m.lockedIn || replay) {
+        const why = m.lockedIn ? 'This came in while the bot was locked' : 'A restart came between this message and now'
+        return settleAfter(router, m, 'refused', { reason: 'permission' }, say(router, `${why}, so it is not used as an answer to a permission request. Use the buttons of the request.`, m.messageId, inboundTarget(router, m)))
+      }
+      // The same path as a tap: the row decides, read once (perm-rows.ts).
+      return settleStep(router, m, `command:/${v.behavior}`, 'command', { reason: 'permission' }, async () => {
+        const out = tapPerm(router, v.requestId, v.behavior, { key: `text:${String(m.messageId)}`, message: null })
+        if (out.how === 'sent') return out.done
+        if (out.how === 'memory') return resolvePermission(router, v.requestId, v.behavior)
+        await (out.how === 'refused' ? sayMustSee : say)(router, out.text, m.messageId, inboundTarget(router, m))
+      })
+    }
     if (v && pending) {
       if (!isOwnerUser(m.fromId, router.ownerId)) return
       // A message that came in during a lock is never a verdict, whatever its text is by now and however it came to it.

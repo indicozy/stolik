@@ -102,7 +102,9 @@ export function cutOffTaps(router: Router): ButtonRow[] {
   if (!messages) return []
   try {
     const cut = messages.claimedButtons().filter((b) => CLAIMED_KINDS.has(b.kind))
-    cutPresses.set(router, new Set(cut.flatMap((b) => (b.pressKey === null ? [] : [b.pressKey]))))
+    // A cut-off verdict of a permission prompt is not offered again: it is repeated when its session is back (perm-rows.ts).
+    const quiet = [...cut, ...messages.claimedButtons().filter((b) => b.kind === 'perm')]
+    cutPresses.set(router, new Set(quiet.flatMap((b) => (b.pressKey === null ? [] : [b.pressKey]))))
     return cut
   } catch (e) {
     router.logger.log(`interrupted taps not read: ${errMsg(e)}`)
@@ -141,7 +143,7 @@ export function liveKeyboardIds(router: Router): Set<string> {
   const messages = router.buttonRows
   const out = new Set<string>()
   if (!messages) return out
-  for (const kind of ['route', 'resume', 'oc', 'addon'] as const) {
+  for (const kind of ['route', 'resume', 'oc', 'addon', 'perm'] as const) {
     try {
       const now = router.clock.now()
       for (const b of messages.liveButtons(kind)) if (b.messageId !== null && b.expiresAt > now) out.add(String(b.messageId))

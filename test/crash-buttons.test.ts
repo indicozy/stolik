@@ -51,3 +51,26 @@ test('press:after-claim on the start of a session, and no tap after it: nothing 
   const msg = r.rows.find(x => x.id === 1)
   assert.ok(msg && msg.state === 'waiting' && msg.reason !== null, `the message is not lost: ${show(r.rows)}`)
 })
+
+// The approval: the claim of Allow is written and the router is killed before the verdict leaves. Nothing answers the
+// request while the session is away; when the same process registers again it gets that verdict, once.
+test('press:after-claim on Allow of a permission prompt: the session that asked gets the verdict once, after it registered again', async () => {
+  const r = await runScenario({
+    name: 'allow', updates: [{ tap: '^perm:allow:' }], crashAt: 'press:after-claim', inbox: 'keep', buttons: 'durable', permission: 'abcde',
+  })
+  assert.equal(r.signal, 'SIGKILL', 'the first start was killed')
+  assert.deepEqual(r.verdicts, ['allow abcde'], show({ verdicts: r.verdicts, sent: r.sent }))
+})
+
+test('press:after-claim on Allow, and the session never registers again: no verdict at all', async () => {
+  const r = await runScenario({
+    name: 'allow, gone', updates: [{ tap: '^perm:allow:' }], crashAt: 'press:after-claim', inbox: 'keep', buttons: 'durable', permission: 'abcde', startupAfter: false,
+  })
+  assert.equal(r.signal, 'SIGKILL')
+  assert.deepEqual(r.verdicts, [], show({ verdicts: r.verdicts, sent: r.sent }))
+})
+
+test('Allow of a permission prompt without a kill: one verdict', async () => {
+  const r = await runScenario({ name: 'allow, no kill', updates: [{ tap: '^perm:allow:' }], inbox: 'keep', buttons: 'durable', permission: 'abcde' })
+  assert.deepEqual(r.verdicts, ['allow abcde'])
+})

@@ -49,6 +49,8 @@ export type Scenario = {
   second?: boolean
   permission?: string
   tapsAfter?: string[]
+  // `startupAfter: false`: the folder's session does not register in the second start.
+  startupAfter?: boolean
 }
 
 // What one start of a child does: whether the folder's session registers at the start, whether the chat refuses sends,
@@ -232,7 +234,7 @@ export async function runScenario(s: Scenario): Promise<Report> {
   const burst = s.burst === true
   const outbox = s.outbox ? { outbox: s.outbox } : {}
   const first: StartPlan = { startup: s.startup ?? true, refuseSends: false, register: register === 'first' ? 'now' : 'never', gapMs: RESTART_GAP_MS, burst, inbox: s.inbox, ...outbox, ...buttons, ...(s.permission !== undefined ? { permission: s.permission } : {}), ...(s.answer !== undefined ? { answer: s.answer } : {}) }
-  const second: StartPlan = { startup: s.startup ?? true, refuseSends: s.refuseSends === true, register: register === 'second' ? 'later' : register === 'restart' ? 'now' : 'never', gapMs: s.downFor ?? RESTART_GAP_MS, burst, inbox: s.inbox, ...outbox, ...buttons, ...(s.tapsAfter ? { taps: s.tapsAfter } : {}), ...(s.answerAgain && s.answer !== undefined ? { answer: s.answer } : {}) }
+  const second: StartPlan = { startup: s.startupAfter ?? s.startup ?? true, refuseSends: s.refuseSends === true, register: register === 'second' ? 'later' : register === 'restart' ? 'now' : 'never', gapMs: s.downFor ?? RESTART_GAP_MS, burst, inbox: s.inbox, ...outbox, ...buttons, ...(s.tapsAfter ? { taps: s.tapsAfter } : {}), ...(s.answerAgain && s.answer !== undefined ? { answer: s.answer } : {}) }
   // The children of this scenario: only these are ended at its end, so scenarios run at once do not kill each other.
   const live = new Set<ChildProcess>()
   try {

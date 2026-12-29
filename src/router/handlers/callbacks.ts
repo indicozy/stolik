@@ -14,6 +14,7 @@ import { textLimit, chatFit, permissionExpired, expandedPermissionText, parseCal
 import type { Router } from '../core.ts'
 import { decideInbound } from '../../brain/inbound.ts'
 import { logSessionOut, syncPendingMarker } from '../approvals.ts'
+import { endPermRow, NOT_BACK_TEXT, permEntry, syncPermView, tapPerm } from '../perm-rows.ts'
 import { sendTarget } from '../topics.ts'
 import { parseVoiceCallback } from '../voice-echo.ts'
 import { onVoiceCallback } from '../voice.ts'
@@ -70,7 +71,9 @@ export async function onCallback(router: Router, cb: ButtonPress): Promise<void>
   const parsed = parseCallbackData(cb.data)
   if (!parsed) return router.chat.ackButton(cb.pressId).catch(() => {})
   if (parsed.behavior === 'more') {
-    const p = router.pending.get(parsed.requestId)
+    // Config `buttons` "durable": the entry of a prompt of the last run comes back with its session.
+    const p = permEntry(router, parsed.requestId)
+    if (p === 'later') return router.chat.ackButton(cb.pressId, NOT_BACK_TEXT).catch(() => {})
     // A prompt still in flight has no message to show the full text in: no buttons can have reached it yet.
     if (!p || p.messageId === null) return router.chat.ackButton(cb.pressId, 'Expired or already answered.').catch(() => {})
     // Answered first: the edit may wait in the queue.
@@ -89,7 +92,15 @@ export async function onCallback(router: Router, cb: ButtonPress): Promise<void>
     if (edited && router.pending.get(parsed.requestId) === p) {
       p.expanded = true
       p.shown = full
+      syncPermView(router, p)
     }
+    return
+  }
+  // Config `buttons` "durable": the row of the prompt decides, read once (perm-rows.ts).
+  const kept = tapPerm(router, parsed.requestId, parsed.behavior, { key: cb.pressId, message: cb.message })
+  if (kept.how !== 'memory') {
+    void router.chat.ackButton(cb.pressId, kept.text).catch(() => {})
+    if (kept.how === 'sent') await kept.done
     return
   }
   const pending = router.pending.get(parsed.requestId)
@@ -107,6 +118,7 @@ export async function resolvePermission(router: Router, requestId: string, behav
   const p = router.pending.get(requestId)
   if (!p) return answer('Expired or already answered.')
   router.pending.delete(requestId)
+  endPermRow(router, p)
   syncPendingMarker(router, p.session.pid)
   const alive = router.registry.list().includes(p.session)
   const connected = router.agentFor(p.session.key).isConnected(p.session.key)

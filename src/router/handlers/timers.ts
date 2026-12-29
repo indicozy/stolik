@@ -18,6 +18,7 @@ import { ASK_BACK_TEXT, PHONE_ASK_HOLD_MS, PHONE_ASK_TIMEOUT_TEXT, lastMessageId
 import { PERMISSION_TTL_MS, permissionExpired, bootAnnouncementText, BOOT_ANNOUNCE_RETRY_MS, shouldAnnounceBoot, APPROVAL_EXPIRED_TEXT, approvalReminderDue, approvalReminderText } from '../state.ts'
 import { logOutgoing } from '../send.ts'
 import { logSessionOut, rememberRecentPerm, syncPendingMarker } from '../approvals.ts'
+import { endPermRow, sweepPermRows } from '../perm-rows.ts'
 import { idleAlertText } from '../../brain/away.ts'
 import { sweepIdle } from '../close.ts'
 import type { Router } from '../core.ts'
@@ -165,6 +166,7 @@ export function sweep(router: Router): void {
   for (const [id, p] of router.pending) {
     if (permissionExpired(p, now) || !live.includes(p.session)) {
       router.pending.delete(id)
+      endPermRow(router, p)
       syncPendingMarker(router, p.session.pid)
       // The terminal may still answer this prompt: a PermResolved within RECENT_PERM_TTL_MS edits the message with the verdict.
       // A prompt still in flight has no message yet: nothing to remember, edit or log.
@@ -175,6 +177,8 @@ export function sweep(router: Router): void {
       }
     }
   }
+  // Config `buttons` "durable": the prompts of the last run whose session did not come back.
+  sweepPermRows(router)
   for (const p of router.pending.values()) {
     if (approvalReminderDue(p, now)) remindPerm(router, p, now)
   }

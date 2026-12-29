@@ -28,6 +28,7 @@ import type { Intake } from './intake.ts'
 import { resumeAtStart, startOutbox, stopOutbox, type OutboxMode } from './outbox.ts'
 import { handleOrReplay, replayAtStart } from './replay.ts'
 import { cutOffTaps, tellInterruptedTaps } from './buttons.ts'
+import { settleOrphans } from './perm-rows.ts'
 import { onChatEvent } from './handlers/group.ts'
 import { announceBoot, stripStaleKeyboards, sweep } from './handlers/timers.ts'
 import { onAccessLost } from './handlers/group.ts'
@@ -500,6 +501,8 @@ export class Router {
     // Config `buttons` "durable": the taps the last stop cut off are told, with Do it again (buttons.ts). They are read
     // before the replay, which then says nothing more about those taps.
     const cut = cutOffTaps(this)
+    // The questions of the last run went back to the desk; its permission prompts stay while they can still be answered.
+    void settleOrphans(this).catch((e: unknown) => this.logger.log(`prompts of the last run not settled: ${errMsg(e)}`))
     replayAtStart(this)
     void tellInterruptedTaps(this, cut)
     this.chat.start()

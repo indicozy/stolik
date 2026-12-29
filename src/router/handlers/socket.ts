@@ -12,6 +12,7 @@ import { wireNum } from '../deliver.ts'
 import { parseLevel, LEVEL_ERROR } from '../../brain/notify-level.ts'
 import { ANSWERED_AT_DESK_TEXT, answeredAtDesk, callKey, previewMatches, type CallKey } from '../../brain/posttool.ts'
 import { syncPendingMarker, logSessionOut, pruneRecentPerms } from '../approvals.ts'
+import { deskAnsweredRow, endAskRow, endPermRow, keepPerm, onSessionBack, placePerm } from '../perm-rows.ts'
 import { PENDING_CAP, hasPhoneTurn, str, type PendingPerm } from '../shared.ts'
 import { claimAwaited } from '../replay.ts'
 import { expectStart, wake } from '../dispatch.ts'
@@ -180,6 +181,8 @@ export function onRegister(router: Router, conn: SocketConn, msg: ChRegister): v
     if (tn && !router.tmuxBySession.has(s.key)) router.tmuxBySession.set(s.key, tn)
   }
   conn.send({ t: 'registered', name: s.name })
+  // Config `buttons` "durable": the permission prompts this process asked before a restart are its prompts again.
+  onSessionBack(router, s)
   // Only the spawn this register belongs to (by its token) takes a queue; a stopped start's late register is counted.
   const claim = claimSpawn(router, router.platform.realpath(s.cwd), spawnToken, pid, backend)
   if (claim?.kind === 'late') s.spawned = true
@@ -276,23 +279,28 @@ export async function onPermissionRequest(router: Router, conn: SocketConn, msg:
       const oldestKey = router.pending.keys().next().value
       const oldest = oldestKey === undefined ? undefined : router.pending.get(oldestKey)
       if (oldestKey !== undefined) router.pending.delete(oldestKey)
+      if (oldest) endPermRow(router, oldest)
       if (oldest) syncPendingMarker(router, oldest.session.pid)
     }
     // The entry and its marker go in before the send, so a PostToolUse that arrives during the send finds them (finding 18).
     const shown = firstViewComplete(details, router.secrets, chatFit(router.chat), text)
     const entry: PendingPerm = { session: s, messageId: null, text, details, redacted, shown, expanded: false, createdAt: router.clock.now(), reminded: false }
     router.pending.set(requestId, entry)
+    // Config `buttons` "durable": the prompt is a row before it is sent (perm-rows.ts). The store may hide more of the
+    // request than the router does; then the entry is redacted from here on and the keyboard below has no Allow.
+    keepPerm(router, requestId, entry)
     syncPendingMarker(router, s.pid)
     let sent: { value: MessageId; to: SendTarget }
     try {
       const to = { ...sendTarget(router, 'approval', s), session: String(s.key) }
       // An approval is critical: it always pings, whatever the topic's mute.
       sent = await inTopic(router, s, to, (t) =>
-        router.chat.sendText(text, { perm: { requestId, withMore: true, redacted, full: shown }, ...t, priority: 'urgent', level: 'critical' }),
+        router.chat.sendText(text, { perm: { requestId, withMore: true, redacted: entry.redacted, full: shown }, ...t, priority: 'urgent', level: 'critical' }),
       )
     } catch (e) {
       if (router.pending.get(requestId) === entry) {
         router.pending.delete(requestId)
+        endPermRow(router, entry)
         syncPendingMarker(router, s.pid)
       }
       throw e
@@ -305,6 +313,7 @@ export async function onPermissionRequest(router: Router, conn: SocketConn, msg:
       router.chat.editText(id, `${text}\n\n${note}`, null).catch(() => {})
     } else if (router.pending.get(requestId) === entry) {
       entry.messageId = id
+      placePerm(router, entry, id, sent.to)
     }
     router.audit.event({ event: 'permission_prompt', session: s.name, tool: details.tool_name })
   } catch (e) {
@@ -443,6 +452,8 @@ export function onPermResolved(router: Router, pid: number | null, p: Record<str
   if (pid === null || tool === undefined || key === null || verdict === null) return
   const note = VERDICT_NOTE[verdict]
   if (answerChannelPrompt(router, pid, tool, key, note, verdict)) return
+  // Config `buttons` "durable": a prompt of the last run whose session has not registered again.
+  if (deskAnsweredRow(router, pid, tool, key, note)) return
   if (answerHookAsk(router, pid, tool, key, note, verdict)) return
   answerRecentPerm(router, pid, tool, key, note, verdict)
 }
@@ -458,6 +469,7 @@ function answerChannelPrompt(router: Router, pid: number, tool: string, key: Cal
   const prompt = router.pending.get(id)
   if (!prompt) return false
   router.pending.delete(id)
+  endPermRow(router, prompt)
   syncPendingMarker(router, pid)
   router.audit.event({ event: 'permission_answered_at_desk', session: prompt.session.name, tool, verdict })
   // Still sending: there are no buttons to clear yet. onPermissionRequest says so once the send returns.
@@ -473,6 +485,7 @@ function answerHookAsk(router: Router, pid: number, tool: string, key: CallKey, 
     x.input.tool === 'Permission' && x.session.pid === pid && x.input.toolName === tool && callKey(x.toolInput).hash === key.hash)
   if (!a) return false
   router.asks.delete(a.id)
+  endAskRow(router, a.id)
   endAsk(router, a.conn)
   router.audit.event({ event: 'ask_answer', tool, session: a.session.name, outcome: 'terminal', verdict })
   noteAskMessage(router, a, note, 'notice')

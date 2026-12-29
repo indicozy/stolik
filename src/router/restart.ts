@@ -8,6 +8,7 @@ import { BRIDGE_RESTART_TEXT } from '../brain/approvals.ts'
 import { errMsg } from './log.ts'
 import { lastMessageId } from './shared.ts'
 import type { Router } from './core.ts'
+import { endAskRow, hasPermRow } from './perm-rows.ts'
 
 // Removes every marker file in the pending folder. Returns how many were removed. A missing folder is fine.
 export function clearStaleMarkers(dir: string = pendingDir()): number {
@@ -34,6 +35,9 @@ export function clearStaleMarkers(dir: string = pendingDir()): number {
 export async function closeOpenApprovals(router: Router): Promise<void> {
   const edits: Promise<void>[] = []
   for (const p of router.pending.values()) {
+    // Config `buttons` "durable": a prompt that is a row can still be answered after the restart, so it stays as it is,
+    // with the marker of its session.
+    if (router.buttonRows && hasPermRow(p)) continue
     if (p.messageId !== null) edits.push(router.chat.editText(p.messageId, `${p.text}\n\n${BRIDGE_RESTART_TEXT}`, null, 'urgent'))
     if (p.session.pid !== null) {
       try {
@@ -44,6 +48,7 @@ export async function closeOpenApprovals(router: Router): Promise<void> {
     }
   }
   for (const a of router.asks.values()) {
+    endAskRow(router, a.id)
     const id = lastMessageId(a)
     if (id !== undefined) edits.push(router.chat.editRows(id, `${a.text}\n\n${BRIDGE_RESTART_TEXT}`, [], 'urgent'))
   }
