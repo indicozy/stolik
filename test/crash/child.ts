@@ -22,6 +22,8 @@ const PROJ = `${process.env.HOME ?? '/home'}/proj-replay`
 const REGISTER_MS = 2_000
 // The time between a session's start and its register, when the start registers in this child.
 const REGISTER_AFTER_START_MS = 1_000
+// The second folder of the button scenarios, and the pid of its session.
+const PROJ2 = `${process.env.HOME ?? '/home'}/proj-other`
 
 // Whether a path is the temp folder itself, or a path outside it.
 function outside(path: string): boolean {
@@ -76,9 +78,9 @@ async function pass(h: { clock: { advance(ms: number): void } }, ms: number): Pr
 }
 
 // A session of the scenario's folder registers with the spawn token it was started with (none for the folder's own).
-function register(h: { agent: { receive(conn: FakeConn, msg: object): void } }, spawnToken: string | null, pid: number): FakeConn {
+function register(h: { agent: { receive(conn: FakeConn, msg: object): void } }, spawnToken: string | null, pid: number, cwd = PROJ): FakeConn {
   const conn = new FakeConn()
-  h.agent.receive(conn, { t: 'register', claudePid: pid, cwd: PROJ, ...(spawnToken === null ? {} : { spawnToken }) })
+  h.agent.receive(conn, { t: 'register', claudePid: pid, cwd, ...(spawnToken === null ? {} : { spawnToken }) })
   return conn
 }
 
@@ -106,11 +108,12 @@ async function run(m: ParentMsg): Promise<void> {
   // The chat confirms an update once intake has taken it in, before any handling. So the confirm goes to the journal
   // when the intake returns, and a kill inside the handling finds it already there.
   const idOf = new Map(items.map(u => [String(tgMsg(u.id)), u.id]))
+  const tapOf = new Map(items.filter(u => u.tap !== undefined).map(u => [`u${u.id}`, u.id]))
   const intake: Intake = {
     ...takeIn,
     intake: item => {
       const v = takeIn.intake(item)
-      const id = item.kind === 'press' ? undefined : idOf.get(String(item.inbound.messageId))
+      const id = item.kind === 'press' ? tapOf.get(item.press.pressId) : idOf.get(String(item.inbound.messageId))
       if (id !== undefined) journal({ t: 'confirm', upTo: id, at: now() })
       return v
     },
@@ -124,7 +127,7 @@ async function run(m: ParentMsg): Promise<void> {
     },
     close: (): void => {},
   }
-  const h = harness({ intake, store, ml, ...(m.outbox ? { outbox: m.outbox } : {}) })
+  const h = harness({ intake, store, ml, ...(m.outbox ? { outbox: m.outbox } : {}), ...(m.buttons ? { buttons: m.buttons } : {}) })
   now = () => h.clock.now()
   // The real chat hands every inbound message, new or requeued, to one queue per chat and topic (telegram.ts receive).
   // The fake chat would call the handler at once, so a new message could overtake a recovered one; the same queue here.
@@ -154,7 +157,7 @@ async function run(m: ParentMsg): Promise<void> {
   h.agent.startSession = async spec => {
     journal({ t: 'started', token: spec.spawnToken, at: now() })
     const name = await startSession(spec)
-    if (m.registerNow) h.clock.setTimer(() => register(h, spec.spawnToken, 4343), REGISTER_AFTER_START_MS)
+    if (m.registerNow) h.clock.setTimer(() => register(h, spec.spawnToken, 4343, spec.dir), REGISTER_AFTER_START_MS)
     return name
   }
   // A stop of a session's process (stopClaude in close.ts) is a SIGTERM to its pid; the SIGKILL after it is the same stop.
@@ -169,14 +172,58 @@ async function run(m: ParentMsg): Promise<void> {
     return killSession(name)
   }
 
+  const answerPermission = h.agent.answerPermission.bind(h.agent)
+  h.agent.answerPermission = (key, requestId, behavior) => {
+    const ok = answerPermission(key, requestId, behavior)
+    if (ok) journal({ t: 'verdict', requestId, behavior, at: now() })
+    return ok
+  }
+  // The newest button whose label or callback data matches the pattern, and the message that carries it. A permission
+  // prompt has its keyboard made by the chat adapter: its buttons are those of the request.
+  const findButton = (pattern: string): { data: string; message: string } | null => {
+    const re = new RegExp(pattern)
+    type B = { text: string; data?: string }
+    const hit = (rows: readonly B[], message: unknown): { data: string; message: string } | null => {
+      const b = rows.find(x => x.data !== undefined && (re.test(x.text) || re.test(x.data)))
+      return b?.data !== undefined ? { data: b.data, message: String(message) } : null
+    }
+    for (const e of [...h.chat.rowEdits].reverse()) {
+      const found = hit(e.rows.flat(), e.messageId)
+      if (found) return found
+    }
+    for (const s of [...h.chat.sent].reverse()) {
+      const perm = s.opts?.perm
+      const rows: B[] = perm ? [{ text: 'Allow', data: `perm:allow:${perm.requestId}` }, { text: 'Deny', data: `perm:deny:${perm.requestId}` }] : (s.opts?.rows ?? []).flat()
+      const found = hit(rows, s.id)
+      if (found) return found
+    }
+    return null
+  }
+  const tap = async (pattern: string, pressId: string): Promise<void> => {
+    const b = findButton(pattern)
+    if (!b) throw new Error(`no button matches ${pattern}: ${JSON.stringify(h.chat.texts().slice(-4))}`)
+    await h.chat.callback({ pressId, data: b.data, message: b.message as never, from: h.router.ownerId })
+    await flush()
+  }
+
   h.platform.dirs.add(PROJ)
   h.agent.trusted.add(PROJ)
+  if (m.second) {
+    h.platform.dirs.add(PROJ2)
+    h.agent.trusted.add(PROJ2)
+  }
   await h.router.start()
   await flush()
   // The fake chat does not say that it is connected; the real one does, and the outbox goes on then (core.ts onStarted).
   if (m.outbox) await resumeAtStart(h.router)
   const folder = m.startup ? register(h, null, 4242) : null
+  if (m.second) register(h, null, 4243, PROJ2)
   await flush()
+  if (m.permission !== undefined && folder) {
+    h.platform.away = true
+    h.agent.receive(folder, { t: 'permission_request', request_id: m.permission, tool_name: 'Bash', description: 'list the folder', input_preview: 'ls' })
+    await flush()
+  }
   await pass(h, REGISTER_MS)
   if (m.registerToken !== null) register(h, m.registerToken, 4343)
 
@@ -187,6 +234,10 @@ async function run(m: ParentMsg): Promise<void> {
     const handled: Promise<void>[] = []
     for (const u of items) {
       journal({ t: 'given', id: u.id, at: now() })
+      if (u.tap !== undefined) {
+        await tap(u.tap, `u${u.id}`)
+        continue
+      }
       const inbound = u.voice
         ? textFrom('', { messageId: tgMsg(u.id), kind: 'voice', fileRef: 'f1' })
         : textFrom(u.text, { messageId: tgMsg(u.id) })
@@ -194,6 +245,14 @@ async function run(m: ParentMsg): Promise<void> {
       else await h.chat.inbound(inbound)
     }
     await Promise.all(handled)
+    // The taps of this start come once the start has said what it has to say (a tap that was cut off, a message left over).
+    if (m.taps && m.taps.length > 0) {
+      await pass(h, 5_000)
+      for (const [i, t] of m.taps.entries()) {
+        await tap(t, `late${now()}-${i}`)
+        await pass(h, 1_000)
+      }
+    }
     // The session's answer: a reply through its channel, as the reply tool sends it.
     if (m.answer !== undefined && folder) h.agent.receive(folder, { t: 'reply', reqId: 'answer', text: m.answer, kind: 'response' })
   })()

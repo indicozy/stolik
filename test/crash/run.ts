@@ -15,7 +15,7 @@ import { pendingUpdates, readJournal, type ChildMsg, type FakeUpdate, type Folde
 export type CrashAt = `${CrashPointName}` | `${CrashPointName}:${number}`
 
 // One update of a scenario: the owner's text, or a voice note (its words are the fake transcription's).
-export type Upd = string | { voice: true }
+export type Upd = string | { voice: true } | { tap: string }
 
 // One scenario: the updates in order (message ids 1, 2, ...), and the point where the first child is killed.
 // `downFor`: the ms the child is down before its second start (default RESTART_GAP_MS). `refuseSends`: the chat refuses
@@ -30,7 +30,8 @@ export type Scenario = {
   downFor?: number
   refuseSends?: boolean
   startup?: boolean
-  register?: 'first' | 'second' | 'never'
+  // 'restart': a session that the second start itself starts registers in it.
+  register?: 'first' | 'second' | 'never' | 'restart'
   thirdStart?: boolean
   mayNotReach?: boolean
   burst?: boolean
@@ -41,11 +42,18 @@ export type Scenario = {
   outbox?: 'durable'
   answer?: string
   answerAgain?: boolean
+  // The button scenarios (config buttons "durable" in every start). `second`: a second session, of another folder, so a
+  // plain text asks which session. `permission`: the folder's session asks for a permission with this request id in the
+  // first start. `tapsAfter`: the taps of the second start.
+  buttons?: 'durable'
+  second?: boolean
+  permission?: string
+  tapsAfter?: string[]
 }
 
 // What one start of a child does: whether the folder's session registers at the start, whether the chat refuses sends,
 // whether a started session registers in this start, and the ms the child was down before it (from the last journal time).
-export type StartPlan = { startup: boolean; refuseSends: boolean; register: 'now' | 'later' | 'never'; gapMs: number; burst: boolean; inbox?: 'on' | 'keep'; outbox?: 'durable'; answer?: string }
+export type StartPlan = { startup: boolean; refuseSends: boolean; register: 'now' | 'later' | 'never'; gapMs: number; burst: boolean; inbox?: 'on' | 'keep'; outbox?: 'durable'; answer?: string; buttons?: 'durable'; second?: boolean; permission?: string; taps?: string[] }
 
 // One part of an outbox row, as the file has it after the last child ended.
 export type PartOut = { outbox: number; seq: number; state: string; rowState: string; body: string; mark: string | null; mayRepeat: boolean }
@@ -63,6 +71,7 @@ export type Report = {
   started: string[] // the spawn token of each session start, in order
   transcribes: number
   killed: string[]
+  verdicts: string[] // the permission verdicts a session got, as "<behavior> <request id>"
   partFiles: string[] // the .part files left in the inbox folder: a download that was cut off
   crashed: boolean // the first start was killed
   rows: RowOut[] // read after the last child ended
@@ -148,6 +157,10 @@ export function launchChild(stateDir: string, updates: FakeUpdate[], crashAt?: s
           ...(plan.inbox ? { inbox: plan.inbox } : {}),
           ...(plan.outbox ? { outbox: plan.outbox } : {}),
           ...(plan.answer !== undefined ? { answer: plan.answer } : {}),
+          ...(plan.buttons ? { buttons: plan.buttons } : {}),
+          ...(plan.second ? { second: true } : {}),
+          ...(plan.permission !== undefined ? { permission: plan.permission } : {}),
+          ...(plan.taps ? { taps: plan.taps } : {}),
         }
         child.send(msg)
       } else if (m.t === 'settled') {
@@ -213,12 +226,13 @@ function partFiles(stateDir: string): string[] {
 export async function runScenario(s: Scenario): Promise<Report> {
   const started = Date.now()
   const stateDir = makeStateDir()
-  const updates: FakeUpdate[] = s.updates.map((u, i) => (typeof u === 'string' ? { id: i + 1, text: u } : { id: i + 1, text: '', voice: true }))
+  const updates: FakeUpdate[] = s.updates.map((u, i) => (typeof u === 'string' ? { id: i + 1, text: u } : 'tap' in u ? { id: i + 1, text: '', tap: u.tap } : { id: i + 1, text: '', voice: true }))
+  const buttons = { ...(s.buttons ? { buttons: s.buttons } : {}), ...(s.second ? { second: true } : {}) }
   const register = s.register ?? 'first'
   const burst = s.burst === true
   const outbox = s.outbox ? { outbox: s.outbox } : {}
-  const first: StartPlan = { startup: s.startup ?? true, refuseSends: false, register: register === 'first' ? 'now' : 'never', gapMs: RESTART_GAP_MS, burst, inbox: s.inbox, ...outbox, ...(s.answer !== undefined ? { answer: s.answer } : {}) }
-  const second: StartPlan = { startup: s.startup ?? true, refuseSends: s.refuseSends === true, register: register === 'second' ? 'later' : 'never', gapMs: s.downFor ?? RESTART_GAP_MS, burst, inbox: s.inbox, ...outbox, ...(s.answerAgain && s.answer !== undefined ? { answer: s.answer } : {}) }
+  const first: StartPlan = { startup: s.startup ?? true, refuseSends: false, register: register === 'first' ? 'now' : 'never', gapMs: RESTART_GAP_MS, burst, inbox: s.inbox, ...outbox, ...buttons, ...(s.permission !== undefined ? { permission: s.permission } : {}), ...(s.answer !== undefined ? { answer: s.answer } : {}) }
+  const second: StartPlan = { startup: s.startup ?? true, refuseSends: s.refuseSends === true, register: register === 'second' ? 'later' : register === 'restart' ? 'now' : 'never', gapMs: s.downFor ?? RESTART_GAP_MS, burst, inbox: s.inbox, ...outbox, ...buttons, ...(s.tapsAfter ? { taps: s.tapsAfter } : {}), ...(s.answerAgain && s.answer !== undefined ? { answer: s.answer } : {}) }
   // The children of this scenario: only these are ended at its end, so scenarios run at once do not kill each other.
   const live = new Set<ChildProcess>()
   try {
@@ -255,6 +269,7 @@ export async function runScenario(s: Scenario): Promise<Report> {
       started: folded.started,
       transcribes: folded.transcribes,
       killed: folded.killed,
+      verdicts: folded.verdicts,
       partFiles: partFiles(stateDir),
       crashed,
       rows: readRows(stateDir),

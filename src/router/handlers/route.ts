@@ -422,7 +422,21 @@ export function putRoutePending(router: Router, id: string, p: RoutePending): vo
   p.rowId = inboxId
   const stored = storedRoute(id, p, inboxId)
   keepShown(router, 'route', id, stored.v, stored.shown, ROUTE_PENDING_TTL_MS, ROUTE_PENDING_CAP, { to, messageId: p.messageId, dm: to.dm === true, inboxId })
+  // The store redacts the strings it writes. Read back once: when the kept message or its body is not what was given, the
+  // entry says so, and a later run does not take that copy for the owner's message (liveRoute).
+  const rows = rowsOf(router, 'route')
+  const kept = rows?.get(id)
+  if (!rows || !kept) return
+  const was = kept.v as StoredRoute
+  if (sameData(was.m, stored.v.m) && sameData(was.prepared, stored.v.prepared)) return
+  p.altered = true
+  rows.update(id, { ...kept, v: { ...was, altered: true } })
 }
+
+const sameData = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b)
+
+// Said on a tap whose entry holds only a redacted copy of the message.
+const ALTERED_TEXT = 'Send it again.'
 
 // A route entry as it is kept: plain data. `inboxId` is the row of its message, when it has one.
 type StoredRoute = Omit<RoutePending, 'candidates' | 'from' | 'pick' | 'rowId' | 'fromRow'> & { candidates: SessionRef[]; from?: SessionRef; pick?: SessionRef; inboxId: number | null }
@@ -462,7 +476,7 @@ function refSession(router: Router, ref: SessionRef): Session | null {
 
 // A kept entry as the handlers use it: its refs matched with the sessions of this run. `gone` names the refs that match
 // no session any more.
-function liveRoute(router: Router, v: StoredRoute): { p: RoutePending; gone: SessionRef[]; pickGone: boolean } {
+function liveRoute(router: Router, v: StoredRoute): { p: RoutePending; gone: SessionRef[]; pickGone: boolean; unsendable: boolean } {
   const gone: SessionRef[] = []
   const find = (ref: SessionRef): Session | null => {
     const s = refSession(router, ref)
@@ -477,9 +491,19 @@ function liveRoute(router: Router, v: StoredRoute): { p: RoutePending; gone: Ses
   // The message belongs to its row again while that row is open: what a tap does with it (a hand-over, a start, a mode) is
   // then noted on the row as it is for a tap of the same run, and the row cannot be left behind for a second delivery.
   const row = inboxId !== null ? router.buttonRows?.get(inboxId) ?? null : null
-  const m: Inbound = { ...rest.m, ...(row && row.settledAt === null ? { intakeKeys: [row.intakeKey] } : {}) }
+  const open = row && row.settledAt === null ? row : null
+  // The copy in the entry is the message only when the store changed nothing in it. Else the message and what a session
+  // gets of it are those of the message's own open row, as for any message that goes on after a restart; without such a
+  // row, or when it has no prepared text, there is nothing to send (`unsendable`).
+  const own = rest.altered === true && open && !('pressId' in open.payload) && usable(open.prepared) ? { m: open.payload, prepared: open.prepared } : null
+  const m: Inbound = { ...(own ? own.m : rest.m), ...(open ? { intakeKeys: [open.intakeKey] } : {}) }
   if (m.intakeKeys) openInbound(m)
-  return { p: { ...rest, m, candidates: live, ...(f ? { from: f } : {}), ...(k ? { pick: k } : {}), rowId: inboxId, fromRow: true }, gone, pickGone: gone.length > before }
+  const p: RoutePending = { ...rest, m, ...(own ? { prepared: own.prepared } : {}), candidates: live, ...(f ? { from: f } : {}), ...(k ? { pick: k } : {}), rowId: inboxId, fromRow: true }
+  return { p, gone, pickGone: gone.length > before, unsendable: rest.altered === true && own === null }
+}
+
+function usable(p: InboxRow['prepared']): p is NonNullable<InboxRow['prepared']> {
+  return p !== null && typeof p.body === 'string' && p.body !== '' && typeof p.meta === 'object' && p.meta !== null
 }
 
 // Ends a pending route. A delivered or started message just loses its button; a moved one keeps its target; the rest say so.
@@ -511,7 +535,14 @@ export async function onRouteCallback(router: Router, cb: ButtonPress, r: RouteC
   // is read from its row, once: the tap acts on what the keyboard showed.
   const messages = router.buttonRows
   if (router.routePending.get(id) === undefined) {
-    const { p, gone, pickGone } = liveRoute(router, at.v)
+    const { p, gone, pickGone, unsendable } = liveRoute(router, at.v)
+    // Only Stop it still works on such an entry: it sends nothing. Every other tap would lead to a delivery or a start of
+    // the redacted copy.
+    if (unsendable && r.kind !== 'k') {
+      dropShown(router, 'route', id)
+      void router.chat.editRows(p.messageId, p.mode === 'delivered' || p.mode === 'started' ? p.text : `${p.text}\n\n${ALTERED_TEXT}`, []).catch(() => {})
+      return answer(ALTERED_TEXT)
+    }
     if (gone.length > 0) return routeGone(router, id, p, gone, pickGone, at.v.inboxId, answer)
     router.routePending.put(id, p)
   }

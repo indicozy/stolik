@@ -6,7 +6,8 @@ import { join } from 'node:path'
 
 // One chat update the scenario sends: the owner's text, numbered from 1 (the message id is the number). A voice note has
 // no text of its own: its file is downloaded and the fake transcription gives it the words 'spoken words'.
-export type FakeUpdate = { id: number; text: string; voice?: true }
+// A tap has no text: `tap` is a pattern, and the newest button whose label or callback data matches it is tapped.
+export type FakeUpdate = { id: number; text: string; voice?: true; tap?: string }
 
 export type JournalRec =
   | { t: 'given'; id: number; at: number }
@@ -16,6 +17,7 @@ export type JournalRec =
   | { t: 'started'; token: string; at: number }
   | { t: 'transcribe'; at: number }
   | { t: 'killed'; name: string; at: number }
+  | { t: 'verdict'; requestId: string; behavior: string; at: number }
 
 // What the parent knows of the run: the journal, folded.
 export type Folded = {
@@ -27,6 +29,7 @@ export type Folded = {
   started: string[] // the spawn token of each start of a session, in order
   transcribes: number
   killed: string[]
+  verdicts: string[] // each permission verdict a session got, as "<behavior> <request id>", in order
   lastAt: number | null
 }
 
@@ -49,6 +52,14 @@ export type ParentMsg = {
   // are handed in.
   outbox?: 'memory' | 'shadow' | 'durable'
   answer?: string
+  // The button scenarios. `buttons`: the router's buttons mode. `second`: a session of a second folder registers at the
+  // start too, so a plain text asks which session. `permission`: the folder's session asks for this permission (a request
+  // id) at the start, with the owner away. `taps`: taps made in this start once the updates are in (patterns, as a tap of
+  // an update).
+  buttons?: 'durable'
+  second?: boolean
+  permission?: string
+  taps?: string[]
 }
 export type ChildMsg = { t: 'hello' } | { t: 'settled' }
 
@@ -56,7 +67,7 @@ export const JOURNAL_FILE = 'journal.jsonl'
 
 export function readJournal(stateDir: string): Folded {
   const out: Folded = {
-    given: [], confirmedUpTo: 0, sent: [], handovers: [], handMsgs: [], started: [], transcribes: 0, killed: [], lastAt: null,
+    given: [], confirmedUpTo: 0, sent: [], handovers: [], handMsgs: [], started: [], transcribes: 0, killed: [], verdicts: [], lastAt: null,
   }
   const file = join(stateDir, JOURNAL_FILE)
   if (!existsSync(file)) return out
@@ -72,6 +83,7 @@ export function readJournal(stateDir: string): Folded {
       out.handMsgs.push(r.mid)
     } else if (r.t === 'started') out.started.push(r.token)
     else if (r.t === 'transcribe') out.transcribes += 1
+    else if (r.t === 'verdict') out.verdicts.push(`${r.behavior} ${r.requestId}`)
     else out.killed.push(r.name)
   }
   return out

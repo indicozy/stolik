@@ -418,7 +418,6 @@ export class AddonBridge implements UsagePort {
   }
 }
 
-// A tap on one of an addon's buttons, answered with the addon's toast. An unknown or expired token never reaches the addon.
 // The version of an addon that runs now, or null (not installed, switched off, or stopped).
 function runningVersion(router: Router, addon: string): string | null {
   const info = router.addons?.list().find((a) => a.name === addon)
@@ -443,6 +442,7 @@ function storedAddonToken(router: Router, token: string): { addon: string; data:
   return runningVersion(router, addon) === version ? { addon, data } : null
 }
 
+// A tap on one of an addon's buttons, answered with the addon's toast. An unknown or expired token never reaches the addon.
 export async function onBridgeCallback(router: Router, cb: ButtonPress, token: string): Promise<void> {
   const answer = (t?: string) => router.chat.ackButton(cb.pressId, t).catch(() => {})
   const hit = router.addonButtons.resolve(token) ?? storedAddonToken(router, token)

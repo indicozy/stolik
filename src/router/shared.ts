@@ -147,6 +147,9 @@ export type RoutePending = {
   // from its row after a restart (handlers/route.ts).
   rowId?: number | null
   fromRow?: boolean
+  // Config `buttons` "durable": the copy of the message in the entry's row is not the message (the store redacts what it
+  // writes). An entry of an earlier run then never sends that copy on.
+  altered?: boolean
   // ask: rows that stand under the session buttons (the Drop of a message sent on late), kept for a redraw.
   more?: Rows
   // delivered / moving: the session the message went to first.

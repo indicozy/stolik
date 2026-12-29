@@ -559,3 +559,54 @@ test('the keyboards of live rows are not stripped at start, for every kind; with
     }
   }
 })
+
+// ---------- a kept entry whose text the store redacted ----------
+
+// The store masks secrets in everything it writes, so the entry of a keyboard can hold an altered copy of the message.
+const SECRET = 'hunter2-secret'
+const maskedStore = (): MessagesStore => openMessages(':memory:', { next, redact: (t) => t.replaceAll(SECRET, '[redacted]') })
+
+async function deliveredThenWrongOne(s: MessagesStore, body: string): Promise<{ h: H; reply: string | undefined; sentBefore: number }> {
+  const first = await run(s)
+  await connect(first, 4242, PROJ)
+  await text(first, body, 10)
+  await pass(first, 1000)
+  assert.deepEqual(got(first), [body], JSON.stringify(first.chat.texts()))
+  const note = [...first.chat.sent].reverse().find(m => (m.opts?.rows ?? []).flat().some(b => /^rt:w:/.test(b.data ?? '')))
+  assert.ok(note, JSON.stringify(first.chat.texts()))
+  const h = await again(s)
+  const sentBefore = h.agent.sent.length
+  await tap(h, dataOf(note, /wrong one/), note.id)
+  const picker = h.chat.rowEdits.filter(e => e.messageId === note.id).at(-1)
+  const pick = picker?.rows.flat().find(b => /^rt:s:/.test(b.data ?? '') && /proj-two/.test(b.text))?.data ?? ''
+  const reply = pick === '' ? h.chat.answers.at(-1)?.text : await tap(h, pick, note.id)
+  await pass(h, 2 * SWEEP_MS)
+  return { h, reply, sentBefore }
+}
+
+test('session choice: a delivered message moved after a restart goes on as it was written when the store changed nothing in it', async () => {
+  const { h, sentBefore } = await deliveredThenWrongOne(maskedStore(), 'plain words')
+  assert.deepEqual(h.agent.sent.slice(sentBefore).map(x => x.content), ['plain words'], JSON.stringify(h.chat.texts()))
+})
+
+test('session choice: an entry of an earlier run never sends on a copy of the message that the store redacted: Send it again', async () => {
+  const { h, reply, sentBefore } = await deliveredThenWrongOne(maskedStore(), `the key is ${SECRET} ok`)
+  assert.deepEqual(h.agent.sent.slice(sentBefore).map(x => x.content), [], 'no altered copy reaches a session')
+  assert.match(reply ?? '', /Send it again/)
+})
+
+test('session choice: a pick after a restart of a message the store redacted starts one session with what the open row of the message holds', async () => {
+  const s = maskedStore()
+  const first = await run(s)
+  await connect(first, 4242, PROJ)
+  await connect(first, 4243, PROJ2)
+  await text(first, `the key is ${SECRET} ok`, 10)
+  const ask = [...first.chat.sent].reverse().find(m => (m.opts?.rows ?? []).flat().some(b => /^rt:s:/.test(b.data ?? '')))
+  assert.ok(ask, JSON.stringify(first.chat.texts()))
+  const h = await again(s)
+  await newThenFolder(h, ask)
+  await pass(h, 2 * SWEEP_MS)
+  assert.equal(h.agent.startedSessions.length, 1, JSON.stringify(h.chat.texts()))
+  assert.equal(row(s, 10)?.prepared?.body, 'the key is [redacted] ok')
+  assert.deepEqual(got(h), [])
+})
