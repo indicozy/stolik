@@ -557,7 +557,7 @@ export async function onNotify(router: Router, conn: SocketConn, msg: NotifyMsg)
   }
 }
 
-export function onCtl(router: Router, conn: SocketConn, msg: { cmd?: unknown; userId?: unknown; yes?: unknown }): void {
+export function onCtl(router: Router, conn: SocketConn, msg: { cmd?: unknown; userId?: unknown; yes?: unknown; claudePid?: unknown }): void {
   if (msg.cmd === 'pair' || msg.cmd === 'pair_confirm') return onPairCtl(router, conn, msg)
   if (msg.cmd === 'lock' || msg.cmd === 'unlock') {
     setLocked(router, msg.cmd === 'lock', 'socket')
@@ -565,14 +565,15 @@ export function onCtl(router: Router, conn: SocketConn, msg: { cmd?: unknown; us
     conn.send({ t: 'ctl_result', ok: false, locked: router.locked, error: 'unknown command' })
     return
   }
-  conn.send({ t: 'ctl_result', ok: true, locked: router.locked, ...(msg.cmd === 'status' ? statusFields(router) : {}) })
+  conn.send({ t: 'ctl_result', ok: true, locked: router.locked, ...(msg.cmd === 'status' ? statusFields(router, typeof msg.claudePid === 'number' ? msg.claudePid : null) : {}) })
 }
 
 // What `status` adds to the reply. busy counts what a restart would cut off: permission prompts and asks (their buttons
 // die), starts in progress, sends queued or in flight, and inbound messages still being handled. quiet and busyWhy are
 // the router's own answer to "may I be restarted now" (core.ts isQuiet).
-export function statusFields(router: Router): Record<string, unknown> {
-  const { quiet, why } = isQuiet(router)
+// `askerPid` is the claude pid the request named (see isQuiet); the socket has checked that the caller runs under it.
+export function statusFields(router: Router, askerPid: number | null = null): Record<string, unknown> {
+  const { quiet, why } = isQuiet(router, { askerPid })
   return {
     quiet,
     busyWhy: why,

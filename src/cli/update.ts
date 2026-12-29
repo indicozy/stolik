@@ -41,6 +41,21 @@ const SETTLE_MS = 10_000
 const LOCK_FILE = 'update.lock'
 const DB_FILES = ['stolik.db', 'stolik.db-wal', 'stolik.db-shm']
 
+// The status request. `claudePid` is the Claude session this command runs under, if any: the router then leaves that
+// session's own turn out of its "not quiet" (core.ts isQuiet), so an update the owner asked for from the phone does not
+// wait for the session that runs it. A router of before ignores the field. When the request with the pid gets no good
+// answer (the router refuses a pid it cannot check), it is asked again without: the router must not be taken for stopped.
+export async function askStatus(
+  send: (msg: Record<string, unknown>) => Promise<Record<string, unknown> | null>, claudePid: number | null,
+): Promise<Record<string, unknown> | null> {
+  const good = (r: Record<string, unknown> | null): Record<string, unknown> | null => (r && r.t === 'ctl_result' && r.ok === true ? r : null)
+  if (claudePid !== null) {
+    const named = good(await send({ t: 'ctl', cmd: 'status', claudePid }))
+    if (named) return named
+  }
+  return good(await send({ t: 'ctl', cmd: 'status' }))
+}
+
 export function parseUpdateArgs(argv: string[]): UpdateArgs | string {
   const args: UpdateArgs = { now: false, waitMin: 10, rollback: false }
   for (let i = 0; i < argv.length; i++) {
@@ -76,6 +91,13 @@ export async function realUpdateDeps(stateDir: string, out: (line: string) => vo
   const { DEFAULT_UNIT } = await import('./service.ts')
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
   const unit = DEFAULT_UNIT
+  // The Claude session this command runs under, when it does (null at a plain terminal, or when it cannot be found).
+  let claudePid: number | null = null
+  try {
+    claudePid = (await import('../claudepid.ts')).findClaudePid()
+  } catch {
+    claudePid = null
+  }
   return {
     root,
     stateDir,
@@ -97,10 +119,7 @@ export async function realUpdateDeps(stateDir: string, out: (line: string) => vo
       return { ok: false, error: lines.slice(-5).join(' | ') || `exit ${r.status}` }
     },
     systemctl: async (args) => spawnSync('systemctl', ['--user', ...args], { stdio: 'ignore' }).status === 0,
-    status: async () => {
-      const reply = await oneShot({ t: 'ctl', cmd: 'status' }, 5000)
-      return reply && reply.t === 'ctl_result' && reply.ok === true ? reply : null
-    },
+    status: () => askStatus((msg) => oneShot(msg, 5000), claudePid),
     journal: async () => {
       const r = spawnSync('journalctl', ['--user', '-u', unit, '-n', '20', '--no-pager'], { encoding: 'utf8' })
       return (r.stdout ?? '').trim() || `no journal for ${unit}`

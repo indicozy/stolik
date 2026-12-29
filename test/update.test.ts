@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { runUpdate, parseUpdateArgs, type UpdateDeps, type UpdateArgs } from '../src/cli/update.ts'
+import { askStatus, runUpdate, parseUpdateArgs, type UpdateDeps, type UpdateArgs } from '../src/cli/update.ts'
 
 const OLD = 'old-1 2026-01-01T00:00:00.000Z'
 
@@ -341,4 +341,29 @@ test('update: quiet by its own word and busy by the counts still waits (an open 
   const w = world({ busy: [1, 0, 0] })
   assert.equal(await runUpdate(base, saysBusy(w, 0)), 0)
   assert.deepEqual(w.calls, ['stop', 'start'])
+})
+
+// ---------- the status request names the session that runs the update ----------
+
+test('update: the status request carries the claude pid the command runs under; with none it is the request of before', async () => {
+  const asked: Array<Record<string, unknown>> = []
+  const send = async (msg: Record<string, unknown>) => {
+    asked.push(msg)
+    return { t: 'ctl_result', ok: true, quiet: true }
+  }
+  assert.deepEqual(await askStatus(send, 4242), { t: 'ctl_result', ok: true, quiet: true })
+  assert.deepEqual(await askStatus(send, null), { t: 'ctl_result', ok: true, quiet: true })
+  assert.deepEqual(asked, [{ t: 'ctl', cmd: 'status', claudePid: 4242 }, { t: 'ctl', cmd: 'status' }])
+})
+
+test('update: a router that does not answer the request with a pid is asked again without it, so it is not taken for stopped', async () => {
+  const asked: Array<Record<string, unknown>> = []
+  const send = async (msg: Record<string, unknown>) => {
+    asked.push(msg)
+    return 'claudePid' in msg ? null : { t: 'ctl_result', ok: true }
+  }
+  assert.deepEqual(await askStatus(send, 4242), { t: 'ctl_result', ok: true })
+  assert.deepEqual(asked, [{ t: 'ctl', cmd: 'status', claudePid: 4242 }, { t: 'ctl', cmd: 'status' }])
+  assert.equal(await askStatus(async () => null, null), null)
+  assert.equal(await askStatus(async () => ({ t: 'ctl_result', ok: false }), 4242), null)
 })

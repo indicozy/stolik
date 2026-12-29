@@ -169,7 +169,9 @@ export type RouterDeps = {
 // Whether a restart now would cut nothing off, in every mode: no message from the chat is half handled (an inbox row in
 // `received`, `prepared` or `routed`), no part of an answer is on its way, no session is being started, and no session
 // is in the middle of a turn the owner started from the phone. `why` names the first thing that is open.
-export function isQuiet(router: Router): { quiet: boolean; why: string } {
+// `askerPid`: the claude pid of the session that asks (it runs `stolik update` because the owner told it to from the
+// phone). Its own turn is left out, or it would wait for itself; everything else of it counts as for any session.
+export function isQuiet(router: Router, opts: { askerPid?: number | null } = {}): { quiet: boolean; why: string } {
   const busy = (why: string): { quiet: boolean; why: string } => ({ quiet: false, why })
   const count = (n: number, one: string, many: string): string => (n === 1 ? one : `${n} ${many}`)
   const store = router.intake?.messages
@@ -186,7 +188,8 @@ export function isQuiet(router: Router): { quiet: boolean; why: string } {
   }
   if (router.spawns.size > 0) return busy(count(router.spawns.size, 'a session is starting', 'sessions are starting'))
   const now = router.clock.now()
-  const turn = router.registry.list().find((s) => s.inTurn && now - s.lastActive < IN_TURN_IDLE_MS && s.pendingTg !== null)
+  const asker = opts.askerPid ?? null
+  const turn = router.registry.list().find((s) => s.inTurn && now - s.lastActive < IN_TURN_IDLE_MS && s.pendingTg !== null && (asker === null || s.pid !== asker))
   if (turn) return busy(`${turn.name} is working on a message from the phone`)
   return { quiet: true, why: '' }
 }
