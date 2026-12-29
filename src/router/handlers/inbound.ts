@@ -1,5 +1,5 @@
 // Router Telegram messages: lock, rate limit, permission text verdicts, notes, commands and routing to a session.
-import { permKept, tapPerm } from '../perm-rows.ts'
+import { permKept, permKnown, tapPerm } from '../perm-rows.ts'
 import { basename } from 'node:path'
 import type { Inbound } from '../../brain/chat-types.ts'
 import type { MessageId, ThreadId } from '../../brain/chat-types.ts'
@@ -225,6 +225,12 @@ async function handleInbound(router: Router, m: Inbound, replay: boolean): Promi
         if (out.how === 'memory') return void (await say(router, 'Expired or already answered.', m.messageId, inboundTarget(router, m)))
         await (out.how === 'refused' ? sayMustSee : say)(router, out.text, m.messageId, inboundTarget(router, m))
       })
+    }
+    // Config `buttons` "durable": the request is over (answered, expired, or cut off by a restart). The text is still about
+    // it, and is never passed on to a session as a message.
+    if (v && !pending && permKnown(router, v.requestId)) {
+      if (!isOwnerUser(m.fromId, router.ownerId)) return
+      return settleAfter(router, m, 'refused', { reason: 'permission' }, say(router, 'Expired or already answered.', m.messageId, inboundTarget(router, m)))
     }
     if (v && pending) {
       if (!isOwnerUser(m.fromId, router.ownerId)) return

@@ -18,6 +18,7 @@ import type { MessageId, SendTarget } from '../brain/chat-types.ts'
 import { answeredAtDesk, type CallKey } from '../brain/posttool.ts'
 import type { Session } from '../brain/sessions.ts'
 import { syncPendingMarker } from './approvals.ts'
+import { say } from './send.ts'
 import { dropShown, HANDLED_TEXT, rowsOf } from './buttons.ts'
 import type { Router } from './core.ts'
 import { crashPoint } from './crashpoint.ts'
@@ -86,13 +87,14 @@ export function keepPerm(router: Router, requestId: string, p: PendingPerm): voi
     // The new prompt has taken the place of the old one in router.pending already.
     endRow(router, old, GONE_TEXT)
   }
+  let id: number | null = null
   try {
     const v: StoredPerm = {
       requestId, session: sessionRef(s), pid: s.pid, start: s.start, text: p.text, details: p.details,
       redacted: p.redacted, shown: p.shown, expanded: p.expanded, createdAt: p.createdAt,
     }
     const ref = `${requestId}-${randomBytes(6).toString('hex')}`
-    const id = messages.button({ kind: 'perm', ref, messageId: null, dm: false, inboxId: null, outboxId: null, payload: v, expiresAt: p.createdAt + PERMISSION_TTL_MS }, now)
+    id = messages.button({ kind: 'perm', ref, messageId: null, dm: false, inboxId: null, outboxId: null, payload: v, expiresAt: p.createdAt + PERMISSION_TTL_MS }, now)
     // The store redacts what it writes. When the row does not hold the request as it came in, part of it is hidden from
     // every later router: such a request can only be denied, from now on and after a restart.
     const kept = messages.buttonBy('perm', ref)?.payload as StoredPerm | undefined
@@ -102,9 +104,15 @@ export function keepPerm(router: Router, requestId: string, p: PendingPerm): voi
     }
     linked.set(p, id)
   } catch (e) {
-    // Without a row the prompt is one of memory only. What was kept of it is not known, so it can only be denied.
+    // Without a row the prompt is one of memory only. What was kept of it is not known, so it can only be denied. A row
+    // that was written half is ended: it must not stand for a prompt nobody is linked to.
     p.redacted = true
     router.logger.log(`permission prompt not kept: ${errMsg(e)}`)
+    try {
+      if (id !== null) messages.voidButton(id, now)
+    } catch (e2) {
+      router.logger.log(`half-kept permission row not ended: ${errMsg(e2)}`)
+    }
   }
 }
 
@@ -322,6 +330,31 @@ function repeat(router: Router, r: PermRow, s: Session): void {
   deliver(router, r, s, behavior, false)
 }
 
+// A prompt whose message was never recorded (the router died around its send): it may or may not be in the chat, so it is
+// not answered from the chat. The row ends and the owner is told once.
+function endUnshown(router: Router, r: PermRow): void {
+  endRow(router, r, null)
+  void say(router, `[${r.v.session.name}] asked for a permission (${r.v.details.tool_name}) right before a restart. It cannot be answered here: answer it at the desk.`)
+    .catch((e: unknown) => router.logger.log(`cut-off permission prompt not told: ${errMsg(e)}`))
+}
+
+// How long a typed verdict with the id of a request that is over is still taken for one (and not for a message).
+const KNOWN_MS = 4 * PERMISSION_TTL_MS
+
+// Whether a prompt with this request id was kept not long ago, whatever became of it. A typed "yes <id>" or "no <id>"
+// is then about that request and never a message for a session.
+export function permKnown(router: Router, requestId: string): boolean {
+  const messages = router.buttonRows
+  if (!messages) return false
+  try {
+    const now = router.clock.now()
+    return messages.buttonsByRefPrefix('perm', `${requestId}-`).some((b) => now - b.createdAt < KNOWN_MS)
+  } catch (e) {
+    router.logger.log(`permission rows not read: ${errMsg(e)}`)
+    return false
+  }
+}
+
 // A session registered: the kept prompts of its process are its prompts again, and a cut-off tap for it is repeated.
 export function onSessionBack(router: Router, s: Session): void {
   if (!router.buttonRows) return
@@ -335,7 +368,7 @@ export function onSessionBack(router: Router, s: Session): void {
       continue
     }
     // A prompt whose message never went out was never shown; an expired one ends at the sweep, with its edit.
-    if (r.b.messageId === null) endRow(router, r, null)
+    if (r.b.messageId === null) endUnshown(router, r)
     else if (expired(r, now)) continue
     else if (r.b.state === 'claimed') repeat(router, r, s)
     else if (!router.pending.has(r.v.requestId)) restore(router, r, s)
@@ -355,11 +388,12 @@ export function sweepPermRows(router: Router): void {
   }
 }
 
-// The terminal answered a prompt whose session has not registered again: its row ends and its message says so.
+// The terminal answered a prompt that no entry stands for: one whose session has not registered again, or one whose tap
+// was claimed and cut off. Its row ends and its message says so: an answer at the desk wins over a verdict not yet given.
 export function deskAnsweredRow(router: Router, pid: number, tool: string, key: CallKey, note: string): boolean {
   if (!router.buttonRows) return false
   const taken = new Set([...router.pending.values()].flatMap((p) => linked.get(p) ?? []))
-  const rows = openPermRows(router).filter((r) => !taken.has(r.b.id) && r.b.state === 'live' && r.v.pid === pid && router.platform.processStart(pid) === r.v.start)
+  const rows = openPermRows(router).filter((r) => !taken.has(r.b.id) && r.v.pid === pid && router.platform.processStart(pid) === r.v.start)
   const id = answeredAtDesk(rows.map((r) => ({ id: String(r.b.id), tool_name: r.v.details.tool_name, input_preview: r.v.details.input_preview })), { tool_name: tool, key })
   const r = rows.find((x) => String(x.b.id) === id)
   if (!r) return false
@@ -411,7 +445,7 @@ export async function settleOrphans(router: Router): Promise<number> {
   const taken = new Set([...router.pending.values()].flatMap((p) => linked.get(p) ?? []))
   for (const r of openPermRows(router)) {
     if (taken.has(r.b.id)) continue
-    if (r.b.messageId === null) ended(r, null)
+    if (r.b.messageId === null) endUnshown(router, r)
     else if (expired(r, now)) ended(r, r.b.state === 'claimed' ? GONE_TEXT : APPROVAL_EXPIRED_TEXT)
     else if (!processLives(router, r.v)) ended(r, GONE_TEXT)
     else if (r.b.state === 'live' && r.v.pid !== null) {

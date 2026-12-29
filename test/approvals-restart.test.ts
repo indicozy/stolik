@@ -3,7 +3,7 @@
 // request that was shown, only while it has not expired (counted from the request, not from the restart), and never by
 // itself. A question or a plan approval cannot be answered after a restart: its message says so at the start.
 import './helpers/isolate.ts'
-import { test } from 'node:test'
+import { afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -40,11 +40,16 @@ type HarnessOpts = NonNullable<Parameters<typeof harness>[0]>
 type H = Awaited<ReturnType<typeof run>>
 const newStore = (redact?: (t: string) => string): MessagesStore => openMessages(':memory:', { next, ...(redact ? { redact } : {}) })
 
-// A store in a file: a clean stop closes the store, and the next router opens the file again.
+// A store in a file: a clean stop closes the store, and the next router opens the file again. The folder goes after the test.
+const storeDirs: string[] = []
 function fileStore(): () => MessagesStore {
   const dir = mkdtempSync(join(tmpdir(), 'perm-'))
+  storeDirs.push(dir)
   return () => openMessages(dir, { next })
 }
+afterEach(() => {
+  for (const dir of storeDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
 
 // One router on the store. `at`: the clock of the run before, so that time goes on over the restart.
 async function run(s: MessagesStore, opts: { buttons?: 'memory' | 'durable' | null; mode?: IntakeMode; at?: number; harness?: Partial<HarnessOpts>; locked?: () => boolean } = {}) {
@@ -652,3 +657,81 @@ for (const buttons of ['memory', null] as const) {
     assert.deepEqual(h.agent.permissions.map(p => p.requestId), ['bcdef'])
   })
 }
+
+// ---------- findings of the final review ----------
+
+const deskHook = (event: 'PermResolved' | 'PostToolUse', verdict?: 'allowed' | 'denied') => {
+  const k = callKey({ command: 'ls' })
+  return { t: 'hook', event, claudePid: PID, cwd: PROJ, payload: { tool_name: 'Bash', input_hash: k.hash, input_head: k.head, ...(verdict ? { verdict } : {}) } }
+}
+
+for (const [name, hook] of [['denied at the desk', deskHook('PermResolved', 'denied')], ['run at the desk (PostToolUse)', deskHook('PostToolUse')]] as const) {
+  test(`a cut-off Allow is not repeated once the request was ${name}: any answer at the desk wins`, async () => {
+    const s = newStore()
+    const { h: first, prompt } = await prompted(s)
+    cutOff(s, first, 'allow')
+    const h = await restart(s, first)
+    h.agent.receive(new FakeConn(), hook)
+    await flush()
+    assert.notEqual(permRows(s)[0]?.state, 'claimed', 'the claimed row is over')
+    assert.equal(keyboardGone(h, prompt.id), true)
+    await connect(h)
+    await pass(h, 2 * SWEEP_MS)
+    assert.deepEqual(h.agent.permissions, [])
+  })
+}
+
+test('a kill between the send of a prompt and the record of its message: the owner is told once to answer at the desk, and a typed verdict for that request is never a message for a session', async () => {
+  const s = newStore()
+  const { h: first } = await prompted(s)
+  unplace(s)
+  const h = await restart(s, first)
+  await connect(h)
+  await pass(h, 2000)
+  const told = h.chat.texts().filter(t => /at the desk/.test(t) && /Bash/.test(t))
+  assert.equal(told.length, 1, JSON.stringify(h.chat.texts()))
+  await h.chat.inbound(textFrom('no abcde', { messageId: tgMsg(80) }))
+  await h.chat.inbound(textFrom('yes abcde', { messageId: tgMsg(81) }))
+  await flush()
+  assert.deepEqual(h.agent.sent, [], 'not handed to a session')
+  assert.deepEqual(h.agent.permissions, [])
+  // The next start says nothing more.
+  const third = await restart(s, h)
+  await connect(third)
+  await pass(third, 2000)
+  assert.equal(third.chat.texts().filter(t => /at the desk/.test(t)).length, 0)
+  await third.chat.inbound(textFrom('no abcde', { messageId: tgMsg(82) }))
+  await flush()
+  assert.deepEqual(third.agent.sent, [])
+})
+
+test('a typed verdict for a request that was answered is not a message for a session either; an unknown id is a message as before', async () => {
+  const s = newStore()
+  const { h, prompt } = await prompted(s)
+  assert.equal(await tap(h, 'perm:deny:abcde', prompt.id), 'Sent: deny')
+  await h.chat.inbound(textFrom('yes abcde', { messageId: tgMsg(83) }))
+  await flush()
+  assert.deepEqual(h.agent.sent, [])
+  assert.equal(h.agent.permissions.length, 1)
+  await h.chat.inbound(textFrom('yes zzzzz', { messageId: tgMsg(84) }))
+  await pass(h, 1000)
+  assert.deepEqual(h.agent.sent.map(x => x.content), ['yes zzzzz'])
+})
+
+test('the store fails in the middle of keeping a prompt: no live row is left, Allow is refused and Deny still works', async () => {
+  const s = newStore()
+  const h = await run(s)
+  const conn = await connect(h)
+  const by = s.buttonBy.bind(s)
+  s.buttonBy = (kind, ref) => {
+    if (kind === 'perm') throw new Error('disk I/O error')
+    return by(kind, ref)
+  }
+  const prompt = await ask(h, conn)
+  s.buttonBy = by
+  assert.equal(permRows(s).filter(b => b.state === 'live').length, 0, JSON.stringify(permRows(s).map(b => b.state)))
+  assert.equal(prompt.opts?.perm?.redacted, true, 'no Allow on the keyboard')
+  assert.equal(await tap(h, 'perm:allow:abcde', prompt.id), PERMISSION_REDACTED_REFUSAL)
+  assert.equal(await tap(h, 'perm:deny:abcde', prompt.id), 'Sent: deny')
+  assert.deepEqual(h.agent.permissions.map(p => p.behavior), ['deny'])
+})

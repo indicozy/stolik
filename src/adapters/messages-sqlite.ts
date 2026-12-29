@@ -842,6 +842,10 @@ class Messages implements MessagesStore {
     return r ? toButton(r) : null
   }
 
+  buttonsByRefPrefix(kind: string, prefix: string): ButtonRow[] {
+    return this.db.prepare('SELECT * FROM buttons WHERE kind = ? AND substr(ref, 1, ?) = ? ORDER BY id').all(kind, prefix.length, prefix).map(toButton)
+  }
+
   claim(id: number, action: string, pressKey: string, now: number, effect?: (tx: MessagesStore) => void): boolean {
     return this.write(now, () => {
       const res = this.db.prepare(`UPDATE buttons SET state = 'claimed', claimed_by = ?, press_key = ?

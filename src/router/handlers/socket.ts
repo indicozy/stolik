@@ -439,7 +439,9 @@ export function onToolDone(router: Router, pid: number | null, p: Record<string,
   const key = toolKey(p)
   if (pid === null || tool === undefined || key === null) return
   // The tool ran, so the call was allowed (a PermResolved for the same call finds nothing left and does nothing).
-  answerChannelPrompt(router, pid, tool, key, ANSWERED_AT_DESK_TEXT, 'allowed')
+  if (answerChannelPrompt(router, pid, tool, key, ANSWERED_AT_DESK_TEXT, 'allowed')) return
+  // Config `buttons` "durable": a prompt of the last run that no entry stands for (perm-rows.ts).
+  deskAnsweredRow(router, pid, tool, key, ANSWERED_AT_DESK_TEXT)
 }
 
 // The verdict of a permission the mod saw asked (sent by its tool.call hook): 'allowed' when the tool ran, 'denied' when the
