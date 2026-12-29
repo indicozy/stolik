@@ -136,6 +136,9 @@ export type RouterDeps = {
   stopSession?: (name: string) => Promise<boolean>
   // Sends a `/keepwarm` command to a session's terminal and returns the answer (see adapters/keepwarm.ts). Absent: failed.
   sendKeepwarm?: (tmux: string, cwd: string, sessionId: string | null, command: string) => Promise<KeepwarmOutcome>
+  // The tmux session whose pane runs a pid, or null (see adapters/tmux.ts tmuxSessionOfPid). Absent: no lookup, so a restarted
+  // session gets no tmux name back.
+  tmuxOfPid?: (pid: number) => Promise<string | null>
   // Minutes a session may sit idle before it is closed (config idleCloseMinutes). 0: never. Default 60.
   idleCloseMinutes?: number
   // The [📊 Status] button under each answer of a session (config statusButton). Default on.
@@ -206,6 +209,8 @@ export class Router {
   stopSession: (name: string) => Promise<boolean> = async () => false
   // Sends a keep-warm command to a session's terminal (see RouterDeps.sendKeepwarm). Public so tests can replace it.
   sendKeepwarm: (tmux: string, cwd: string, sessionId: string | null, command: string) => Promise<KeepwarmOutcome> = async () => ({ kind: 'failed', error: 'keep-warm is not wired' })
+  // Finds the tmux session of a claude pid (see RouterDeps.tmuxOfPid). Public so tests can replace it.
+  tmuxOfPid: (pid: number) => Promise<string | null> = async () => null
   // The idle close limit in minutes (see RouterDeps.idleCloseMinutes). 0 turns the idle sweep off.
   readonly idleCloseMinutes: number
   // Whether answers get the [📊 Status] button, and the message that carries it per session (see handlers/status-button.ts).
@@ -367,6 +372,7 @@ export class Router {
     if (deps.quotaRefusal) this.quotaRefusal = deps.quotaRefusal
     if (deps.stopSession) this.stopSession = deps.stopSession
     if (deps.sendKeepwarm) this.sendKeepwarm = deps.sendKeepwarm
+    if (deps.tmuxOfPid) this.tmuxOfPid = deps.tmuxOfPid
     this.idleCloseMinutes = deps.idleCloseMinutes ?? 60
     this.statusButton = deps.statusButton ?? true
     this.intake = deps.intake

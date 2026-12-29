@@ -128,6 +128,18 @@ function heldProfile(router: Router, backend: string, profile: string, current: 
   return current
 }
 
+// Sets the tmux name of a re-registered claude session from its pid. Only for the session the lookup was made for, and
+// only when the map has no name for it yet.
+async function restoreTmuxName(router: Router, s: Session, pid: number): Promise<void> {
+  try {
+    const name = await router.tmuxOfPid(pid)
+    if (name === null || router.registry.get(s.key) !== s || s.pid !== pid || router.tmuxBySession.has(s.key)) return
+    router.tmuxBySession.set(s.key, name)
+  } catch (e: unknown) {
+    router.logger.log(`tmux name not restored: ${errMsg(e)}`)
+  }
+}
+
 export function onRegister(router: Router, conn: SocketConn, msg: ChRegister): void {
   // An opencode or pi session registers with its agent name and the pid of its own process (no claude process).
   const backend: 'claude' | 'opencode' | 'pi' = msg.agent === 'opencode' ? 'opencode' : msg.agent === 'pi' ? 'pi' : 'claude'
@@ -171,6 +183,9 @@ export function onRegister(router: Router, conn: SocketConn, msg: ChRegister): v
   if (claim?.kind === 'late') s.spawned = true
   const queue = claim?.kind === 'queue' ? claim.q : null
   if (!claim) claimAwaited(router, s, spawnToken)
+  // A claude session with its spawn's token and no queue may have outlived a router restart: its tmux name is looked up by pid.
+  // The token is required: close kills the mapped tmux session, so a claude started by hand must never be mapped. Not awaited.
+  if (backend === 'claude' && pid !== null && spawnToken !== null && !queue) void restoreTmuxName(router, s, pid)
   void onSessionRegistered(router, s)
   router.logger.log(`session registered: ${s.name}`)
   router.audit.event({ event: 'register', session: s.name })

@@ -246,6 +246,19 @@ export async function tmuxPanePid(name: string, run: TmuxRun = runTmux): Promise
   return Number.isInteger(n) && n > 0 ? n : null
 }
 
+// The tmux session whose pane runs the given pid (the pane's shell; claude runs below it), or null. Exact match on the
+// pane pid: session names may contain spaces, so the line is split at its first space only.
+export async function tmuxSessionOfPid(pid: number, run: TmuxRun = runTmux): Promise<string | null> {
+  const r = await run('tmux', ['list-panes', '-a', '-F', '#{pane_pid} #{session_name}'])
+  if (r.code !== 0) return null
+  for (const line of r.stdout.split('\n')) {
+    const at = line.indexOf(' ')
+    if (at < 0) continue
+    if (Number(line.slice(0, at)) === pid) return line.slice(at + 1) || null
+  }
+  return null
+}
+
 // The last lines of a session's pane, for the log. Empty when the session is gone or tmux fails.
 export async function paneTail(name: string, run: TmuxRun = runTmux): Promise<string[]> {
   const pane = await run('tmux', ['capture-pane', '-p', '-t', exactTarget(name)])
