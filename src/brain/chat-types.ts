@@ -62,6 +62,10 @@ export type ChatErrorKind = 'rate-limited' | 'not-found' | 'thread-closed' | 'ac
 export type FileContent = { data: Uint8Array; name: string }
 export type FileSource = { load?: () => FileContent; content?: FileContent }
 
+// `noRetry`: the port's queue gives a failed send back at once and does not try it again (the outbox does, and it must
+// know of every try that ended with no result). The pause of a 429 still holds. Not passed to the port inside the queue.
+export type NoRetry = { noRetry?: boolean }
+
 // The callbacks of a chunk group (see ChatPort.sendChunks).
 export type ChunkHooks = { onChunkStart?: (index: number) => void; onChunkSent?: (index: number, id: MessageId) => void }
 
@@ -187,7 +191,7 @@ export interface ChatPort {
   // (muted folder topics included) and strips it before the adapter sees the send. Adapters ignore it.
   sendText(
     text: string,
-    opts?: { replyTo?: MessageId; perm?: PermKeyboard; rows?: Rows; silent?: boolean; level?: NotifyLevel; priority?: Priority; quiet?: boolean; format?: 'markdown' } & SendTarget,
+    opts?: { replyTo?: MessageId; perm?: PermKeyboard; rows?: Rows; silent?: boolean; level?: NotifyLevel; priority?: Priority; quiet?: boolean; format?: 'markdown' } & SendTarget & NoRetry,
   ): Promise<MessageId>
   // `quiet`: a failed send is not reported to the Logs topic (the Logs topic's own sends).
   // Sends several texts as one group: in order, one after another, so no normal send lands between them. An urgent
@@ -200,7 +204,7 @@ export interface ChatPort {
   // its first piece and sent after its last, with the id of its first piece. A callback that throws is ignored.
   sendChunks(
     texts: readonly string[],
-    opts?: { silent?: boolean; level?: NotifyLevel; priority?: Priority; replyTo?: MessageId; rows?: Rows; format?: 'markdown' } & SendTarget & ChunkHooks,
+    opts?: { silent?: boolean; level?: NotifyLevel; priority?: Priority; replyTo?: MessageId; rows?: Rows; format?: 'markdown' } & SendTarget & ChunkHooks & NoRetry,
   ): Promise<MessageId[]>
   // `format: 'markdown'`: the text is Markdown, sent as Telegram HTML (src/markdown.ts), plain text when Telegram refuses it.
   // Sends a local file as a document, or as a photo when `asPhoto`. Returns the message id.
@@ -209,7 +213,7 @@ export interface ChatPort {
   // queue calls it before each call of the port inside it, also on its own retries, and hands the result on as `content`;
   // a port with no queue around it calls it itself). What it throws ends the send for good: it is not tried again.
   // With `content` the port uploads those bytes under that name and never opens the path. Without either: the path.
-  sendFile(path: string, asPhoto: boolean, target?: SendTarget & { silent?: boolean; level?: NotifyLevel } & FileSource): Promise<MessageId>
+  sendFile(path: string, asPhoto: boolean, target?: SendTarget & { silent?: boolean; level?: NotifyLevel } & FileSource & NoRetry): Promise<MessageId>
   // Sets the bound supergroup (null: DM mode). Sends and edits without a `dm` target go there, else to the DM chat.
   setHome(groupId: ChatId | null): void
   // The link that opens the bound home for its members (Telegram: t.me/c/<id>), null when there is none. Optional.

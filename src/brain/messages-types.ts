@@ -122,6 +122,11 @@ export type NewOutbox = {
   format: 'markdown' | null
   level: NotifyLevel
   buttons?: number | null
+  // Which outbox mode wrote the row. Only a row written by 'durable' is ever sent from the store: a 'shadow' row stands
+  // beside a send the old path made. Absent: not known, and so not sent.
+  writer?: 'shadow' | 'durable' | null
+  // The kind of the message as the session gave it (the chat log names it). Absent for a notice.
+  kind?: 'response' | 'requested' | 'proactive' | null
   parts: NewOutboxPart[]
 }
 
@@ -143,8 +148,10 @@ export type OutboxPart = {
   mark: string | null
 }
 
-export type OutboxRow = Omit<NewOutbox, 'parts' | 'buttons'> & {
+export type OutboxRow = Omit<NewOutbox, 'parts' | 'buttons' | 'writer' | 'kind'> & {
   id: number
+  writer: 'shadow' | 'durable' | null
+  kind: 'response' | 'requested' | 'proactive' | null
   buttons: number | null
   state: OutboxState
   attempts: number
@@ -241,6 +248,9 @@ export interface MessagesStore {
   outboxOfTurn(sessionKey: string, turn: number): OutboxRow[]
   // The highest turn number a row of that session has, 0 when it has none.
   outboxLastTurn(sessionKey: string): number
+  // Ends, as dropped, the open rows a 'shadow' writer left: the old path sent them or reported them, and no start may
+  // send them again. Returns the number of rows ended.
+  endShadowRows(now: number): number
   // Parts in 'sending' become 'unknown' and their rows 'pending'. Returns the number of parts changed.
   markUnknownAfterCrash(now: number): number
   button(b: NewButton, now: number): number

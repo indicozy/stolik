@@ -135,7 +135,9 @@ CREATE TABLE IF NOT EXISTS outbox (
   next_try_at INTEGER,
   last_error  TEXT,
   created_at  INTEGER NOT NULL,
-  settled_at  INTEGER
+  settled_at  INTEGER,
+  writer      TEXT,
+  kind        TEXT
 );
 CREATE INDEX IF NOT EXISTS outbox_open    ON outbox (next_try_at)           WHERE settled_at IS NULL;
 CREATE INDEX IF NOT EXISTS outbox_dedup   ON outbox (idem_key, created_at);
@@ -294,6 +296,9 @@ function toOutbox(r: Rec, parts: OutboxPart[]): OutboxRow {
     lastError: nullable(r.last_error),
     createdAt: Number(r.created_at),
     settledAt: nullableNum(r.settled_at),
+    // A read-only look at a file of schema 1 has neither column.
+    writer: (r.writer === undefined ? null : nullable(r.writer)) as OutboxRow['writer'],
+    kind: (r.kind === undefined ? null : nullable(r.kind)) as OutboxRow['kind'],
     parts,
   }
 }
@@ -433,6 +438,8 @@ class Messages implements MessagesStore {
     // A file of schema 1 gains the column of schema 2. min_reader is left as it is: the build before can still use the file.
     const columns = db.prepare('PRAGMA table_info(outbox_parts)').all().map((c) => String(c.name))
     if (!columns.includes('mark')) db.exec('ALTER TABLE outbox_parts ADD COLUMN mark TEXT')
+    const rowColumns = db.prepare('PRAGMA table_info(outbox)').all().map((c) => String(c.name))
+    for (const name of ['writer', 'kind']) if (!rowColumns.includes(name)) db.exec(`ALTER TABLE outbox ADD COLUMN ${name} TEXT`)
     const at = this.now()
     db.prepare(`INSERT INTO meta (schema_version, min_reader, created_at, last_alive_at)
                 SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM meta)`).run(SCHEMA_VERSION, MIN_READER, at, at)
@@ -669,10 +676,10 @@ class Messages implements MessagesStore {
           ORDER BY id DESC LIMIT 1`).get(msg.idemKey, session, msg.turn, now - JOIN_WINDOW_MS)
       if (joinable) return { id: Number(joinable.id), joined: true }
       const res = this.db.prepare(`INSERT INTO outbox
-          (idem_key, body_key, source, klass, session, turn, inbox_id, target, reply_to, format, level, buttons, state, attempts, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)`).run(
+          (idem_key, body_key, source, klass, session, turn, inbox_id, target, reply_to, format, level, buttons, state, attempts, created_at, writer, kind)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)`).run(
         msg.idemKey, msg.bodyKey, msg.source, msg.klass, session, msg.turn, msg.inboxId, JSON.stringify(msg.target), msg.replyTo,
-        msg.format, msg.level, msg.buttons ?? null, now,
+        msg.format, msg.level, msg.buttons ?? null, now, msg.writer ?? null, msg.kind ?? null,
       )
       const id = Number(res.lastInsertRowid)
       const part = this.db.prepare(`INSERT INTO outbox_parts (outbox_id, seq, kind, body, path, optional, state, mark)
@@ -765,6 +772,11 @@ class Messages implements MessagesStore {
   outboxLastTurn(sessionKey: string): number {
     const r = this.db.prepare("SELECT MAX(turn) AS n FROM outbox WHERE json_extract(session, '$.key') = ?").get(sessionKey)
     return Number(r?.n ?? 0)
+  }
+
+  endShadowRows(now: number): number {
+    return this.write(now, () => Number(this.db.prepare(
+      "UPDATE outbox SET state = 'dropped', settled_at = ?, next_try_at = NULL WHERE settled_at IS NULL AND writer = 'shadow'").run(now).changes))
   }
 
   markUnknownAfterCrash(now: number): number {
