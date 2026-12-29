@@ -339,7 +339,8 @@ test('a reply to a message with an id in its label quotes the text without the l
   const own = { name: 'proj', backendSessionId: null }
   const m = (replyToText: string): Inbound => textFrom('ok', { replyToId: tgMsg(5), replyToText })
   for (const text of ['[proj-x7q] Which file?', `[proj-x7q] ${REPEAT_NOTE} Which file?`, '[proj] Which file?']) {
-    assert.equal(withReplyQuote(m(text), 'ok', [], own), '[reply to #5 (your message): "Which file?"]\nok', text)
+    // The quote is made from the body the store kept for the message (deliver.ts ownQuote), not from the text in the chat.
+    assert.equal(withReplyQuote(m(text), 'ok', [], own, '[proj] Which file?'), '[reply to #5 (your message): "Which file?"]\nok', text)
   }
   // A label with the chat id, and the same with the id of the message after it.
   const chat = { name: 'proj', backendSessionId: 'sid-one' }

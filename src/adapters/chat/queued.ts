@@ -149,7 +149,8 @@ export class QueuedChat implements ChatPort {
     }
     const laid = e.rows ? { ...rest, rows: e.rows } : rest
     return this.run(rest, () => this.inner.sendText(e.texts[0] ?? text, laid), { priority, session, noRetry }).catch((err: unknown) => {
-      this.noteReplyFailure(rest, opts.replyTo, err)
+      // A caller that tries again by itself (the outbox) reports its own failures: this try is not the end of the reply.
+      if (!noRetry) this.noteReplyFailure(rest, opts.replyTo, err)
       throw err
     })
   }
@@ -215,7 +216,7 @@ export class QueuedChat implements ChatPort {
     for (const r of settled) {
       if (r.status === 'fulfilled') sentIds.push(r.value)
       else {
-        this.noteReplyFailure(target, replyTo, r.reason)
+        if (!o.noRetry) this.noteReplyFailure(target, replyTo, r.reason)
         throw new ChunkSendError(r.reason, sentIds)
       }
     }

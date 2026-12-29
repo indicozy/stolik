@@ -6,7 +6,8 @@ import { next } from '../../src/brain/inbox.ts'
 import type { IntakeFn } from '../../src/brain/chat-types.ts'
 import { REACTION_EMOJI, TELEGRAM_CAPABILITIES, toChatError } from '../../src/adapters/chat/telegram.ts'
 import type { TranscriptMeta } from '../../src/brain/resume.ts'
-import { ChunkSendError } from '../../src/brain/outbound-queue.ts'
+import { ChunkSendError, OutboundQueues } from '../../src/brain/outbound-queue.ts'
+import { QueuedChat } from '../../src/adapters/chat/queued.ts'
 import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { ISOLATED_ROOT } from './isolate.ts'
@@ -939,6 +940,8 @@ export function harness(opts: {
   // The backend registry (RouterDeps.backends). Absent: a profile with a backend is refused as not available here.
   backends?: Backends
   idleCloseMinutes?: number; statusButton?: boolean; intake?: Intake; maxSpawnedSessions?: number; home?: string
+  // The router sends through the real chat queue (QueuedChat on the router's clock) in front of the FakeChat.
+  queuedChat?: boolean
   // How answers go out (RouterDeps.outbox). It needs `intake`. Absent: 'memory'.
   outbox?: 'memory' | 'shadow' | 'durable'
   // The speech-to-text port (RouterDeps.ml). Absent: a transcription that is always empty.
@@ -991,7 +994,7 @@ export function harness(opts: {
     outbox: opts.outbox,
     maxSpawnedSessions: opts.maxSpawnedSessions,
     socketPath: '/fake/router.sock',
-    chat,
+    chat: opts.queuedChat ? new QueuedChat(chat, '111', new OutboundQueues(clock)) : chat,
     store: opts.store ?? store,
     traces: opts.store ?? store,
     platform,

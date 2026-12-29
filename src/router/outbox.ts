@@ -160,11 +160,21 @@ export function attachOutbox(router: Router, s: Session): { readSince?: number }
   if (router.outbox === 'memory') return {}
   if (!attached.has(s)) {
     attached.add(s)
+    const key = String(s.key)
     try {
-      s.outbound.seedTurn(storeOf(router).outboxLastTurn(String(s.key)))
+      // The turn the session had reached: the one the last router wrote, or that of its last row when none was written.
+      s.outbound.seedTurn(Math.max(storeOf(router).outboxLastTurn(key), storeOf(router).outboxTurn(key)))
     } catch (e) {
       router.logger.log(`outbox read failed: ${errMsg(e)}`)
     }
+    // Every new turn is written down, so a router that starts in the middle of it knows it is not the turn before.
+    s.outbound.onTurn((turn) => {
+      try {
+        storeOf(router).setOutboxTurn(key, turn, router.clock.now())
+      } catch (e) {
+        router.logger.log(`outbox: the turn of ${s.name} was not written: ${errMsg(e)}`)
+      }
+    })
     if (router.outbox === 'durable') s.outbound.useOutbox(viewOf(router, String(s.key)))
   }
   return router.outbox === 'durable' ? { readSince: router.clock.now() - DUPLICATE_WINDOW_MS } : {}
@@ -338,46 +348,58 @@ function arm(router: Router, st: State): void {
   }, Math.max(0, next - router.clock.now()))
 }
 
-// The lane takes itself out of the list in the same step in which it finds nothing left: a row written right after is
-// then seen by a pump that starts a new lane, not skipped for a lane that is already over.
+// The lane takes itself out of the list in the same step in which it finds nothing left to do (the `finally` runs with
+// the `return`, before anything else can): a row written right after is then seen by a pump that starts a new lane, not
+// skipped for a lane that is already over.
 async function runLane(router: Router, st: State, key: string): Promise<void> {
   try {
-    await laneRows(router, st, key)
+    // Not in the caller's step: the lane must be in the list (pump) before it can take itself out again.
+    await Promise.resolve()
+    for (;;) {
+      const row = nextOfLane(router, st, key)
+      if (!row) return
+      if (await sendOne(router, st, row)) return
+    }
   } finally {
     st.lanes.delete(key)
   }
 }
 
-async function laneRows(router: Router, st: State, key: string): Promise<void> {
-  for (;;) {
-    if (st.stopping) return
-    let row: OutboxRow | undefined
-    try {
-      row = openRows(router, st).find((r) => conversationOf(router, r) === key)
-    } catch (e) {
-      router.logger.log(`outbox read failed: ${errMsg(e)}`)
-    }
-    // A row of before waits for the chat; a row that waits for its next try holds back the rows behind it in this
-    // conversation, and only those.
-    if (!row || (st.before.has(row.id) && !st.resumed)) return
-    if (row.nextTryAt !== null && row.nextTryAt > router.clock.now()) return
-    const end = await sendRow(router, st, row)
-    if (end === 'waits') return
-    if (end === 'open') {
-      // Sent or failed with no record of it. It is left alone, so the lane cannot spin on it.
-      st.held.add(row.id)
-      router.logger.log(`outbox: row ${row.id} is still open after its send; it is left for the next start`)
-    }
-    const live = st.live.get(row.id)
-    st.live.delete(row.id)
-    if (end === 'sent' && live) {
-      markSent(live.s, live.kind, router.clock.now())
-      // The caller was told `queued` and is gone: the status button moves to this answer here.
-      if (st.told.delete(row.id) && live.kind === 'response') noteAnswer(router, live.s, resultOf(st, storeOf(router), row.id, false).messageIds)
-    }
-    if (end === 'failed') void askFailed(router, st, row.id)
-    wake(st, row.id)
+// The row the lane sends now, if any.
+function nextOfLane(router: Router, st: State, key: string): OutboxRow | null {
+  if (st.stopping) return null
+  let row: OutboxRow | undefined
+  try {
+    row = openRows(router, st).find((r) => conversationOf(router, r) === key)
+  } catch (e) {
+    router.logger.log(`outbox read failed: ${errMsg(e)}`)
   }
+  // A row of before waits for the chat; a row that waits for its next try holds back the rows behind it in this
+  // conversation, and only those.
+  if (!row || (st.before.has(row.id) && !st.resumed)) return null
+  if (row.nextTryAt !== null && row.nextTryAt > router.clock.now()) return null
+  return row
+}
+
+// One try of a row and what follows from its end. True when the row waits for its next try: the lane ends there.
+async function sendOne(router: Router, st: State, row: OutboxRow): Promise<boolean> {
+  const end = await sendRow(router, st, row)
+  if (end === 'waits') return true
+  if (end === 'open') {
+    // Sent or failed with no record of it. It is left alone, so the lane cannot spin on it.
+    st.held.add(row.id)
+    router.logger.log(`outbox: row ${row.id} is still open after its send; it is left for the next start`)
+  }
+  const live = st.live.get(row.id)
+  st.live.delete(row.id)
+  if (end === 'sent' && live) {
+    markSent(live.s, live.kind, router.clock.now())
+    // The caller was told `queued` and is gone: the status button moves to this answer here.
+    if (st.told.delete(row.id) && live.kind === 'response') noteAnswer(router, live.s, resultOf(st, storeOf(router), row.id, false).messageIds)
+  }
+  if (end === 'failed') void askFailed(router, st, row.id)
+  wake(st, row.id)
+  return false
 }
 
 function wake(st: State, id: number): void {
