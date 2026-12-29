@@ -248,6 +248,12 @@ export interface MessagesStore {
   outboxOfTurn(sessionKey: string, turn: number): OutboxRow[]
   // The highest turn number a row of that session has, 0 when it has none.
   outboxLastTurn(sessionKey: string): number
+  // The body the store kept for the text part that went out as this chat message (without the visible id and the notes
+  // the way out added), or null when no part has this message id.
+  outboxBodyOf(messageId: MessageId): string | null
+  // The turn number a session had reached, as the last router wrote it (0: nothing written), and the write of it.
+  outboxTurn(sessionKey: string): number
+  setOutboxTurn(sessionKey: string, turn: number, now: number): void
   // Whether a button of kind 'outbox' was ever made for this row: the owner was asked about it.
   outboxAsked(id: number): boolean
   // The ids of the failed answers a 'durable' writer left since `since` that the owner was never asked about.
