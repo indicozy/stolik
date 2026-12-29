@@ -1,8 +1,12 @@
 // Faults a review found in the outbox (config outbox "durable"), each with the test that shows it.
 import './helpers/isolate.ts'
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { openMessages } from '../src/adapters/messages-sqlite.ts'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { MESSAGES_FILE, openMessages } from '../src/adapters/messages-sqlite.ts'
 import { ChatError, type MessageId } from '../src/brain/chat-types.ts'
 import { next } from '../src/brain/inbox.ts'
 import type { MessagesStore, NewOutbox } from '../src/brain/messages-types.ts'
@@ -399,4 +403,119 @@ test('9: a question nobody answered within 24 hours ends: the row is dropped and
   await b.h.chat.callback({ pressId: 'p1', from: OWNER, data: notice?.opts?.rows?.[0]?.[0]?.data ?? '', message: notice?.id as MessageId })
   await flush()
   assert.deepEqual(answers(b.h), [])
+})
+
+// ---------- 10: a file of schema 1, and a stop while a send is out ----------
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'stolik-outbox-review-'))
+  after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+type Raw = { exec(sql: string): void; prepare(sql: string): { run(...args: unknown[]): unknown; all(...args: unknown[]): Array<Record<string, unknown>>; get(...args: unknown[]): Record<string, unknown> | undefined }; close(): void }
+function raw(path: string): Raw {
+  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as { DatabaseSync: new (p: string) => Raw }
+  return new DatabaseSync(path)
+}
+
+test('10: a real file of schema 1 (no mark, writer, kind, no turns) is opened, gains them, and its rows are read; the build before can still use it', async () => {
+  const dir = tempDir()
+  const path = join(dir, MESSAGES_FILE)
+  const old = raw(path)
+  old.exec(readFileSync(new URL('./fixtures/messages-schema-1.sql', import.meta.url), 'utf8'))
+  old.prepare('INSERT INTO meta (schema_version, min_reader, created_at, last_alive_at) VALUES (1, 1, 1000, 1000)').run()
+  old.prepare(`INSERT INTO outbox (idem_key, body_key, source, klass, session, turn, target, level, state, attempts, created_at)
+      VALUES ('k', 'b', 'reply', 'answer', ?, 3, '{}', 'default', 'pending', 0, ?)`).run(JSON.stringify({ agent: 'claude', name: 'proj', cwd: PROJ, backendSessionId: null, spawnToken: null, key: '4242:start-4242' }), 1_700_000_000_000)
+  old.prepare("INSERT INTO outbox_parts (outbox_id, seq, kind, body, optional, state, may_repeat) VALUES (1, 0, 'text', '[proj] written by the build before', 0, 'pending', 0)").run()
+  const columns = (table: string): string[] => raw(path).prepare(`PRAGMA table_info(${table})`).all().map((c) => String(c.name))
+  assert.ok(!columns('outbox_parts').includes('mark') && !columns('outbox').includes('writer') && !columns('outbox').includes('kind'), 'the fixture is of schema 1')
+  old.close()
+
+  const store = openMessages(dir, { next })
+  assert.deepEqual(store.notices, [], 'not set aside, nothing to tell')
+  const row = store.outboxGet(1)
+  assert.deepEqual([row?.writer, row?.kind, row?.turn, row?.parts[0].mark, row?.parts[0].body], [null, null, 3, null, '[proj] written by the build before'])
+  assert.equal(store.outboxTurn('4242:start-4242'), 0)
+  store.setOutboxTurn('4242:start-4242', 4, 2000)
+  assert.equal(store.outboxTurn('4242:start-4242'), 4)
+  const fresh = store.enqueue(rowOf('4242:start-4242', { idemKey: 'new' }), 1_700_000_000_000)
+  assert.equal(typeof store.outboxGet(fresh.id)?.parts[0].mark, 'string')
+
+  // A durable start does not send the row with no writer; it sends its own.
+  const h = setup(store)
+  await h.router.start()
+  await resumeAtStart(h.router)
+  await flush()
+  assert.deepEqual(h.chat.sent.map((m) => bare(m.text)), ['[proj] from before'])
+  assert.equal(store.outboxGet(1)?.state, 'pending')
+  store.close()
+
+  const after2 = raw(path)
+  assert.ok(columns('outbox_parts').includes('mark') && columns('outbox').includes('writer') && columns('outbox').includes('kind'))
+  assert.deepEqual({ ...after2.prepare('SELECT schema_version, min_reader FROM meta').get() }, { schema_version: 2, min_reader: 1 }, 'min_reader 1: the build before still opens the file')
+  // What the build before does with it: its statements name the columns it knows.
+  after2.prepare("INSERT INTO outbox (idem_key, body_key, source, klass, target, state, attempts, created_at) VALUES ('o', 'o', 'reply', 'answer', '{}', 'pending', 0, 5)").run()
+  after2.prepare("INSERT INTO outbox_parts (outbox_id, seq, kind, body, optional, state, may_repeat) VALUES (3, 0, 'text', 'x', 0, 'pending', 0)").run()
+  assert.equal(after2.prepare('SELECT COUNT(*) AS n FROM outbox').get()?.n, 3)
+  after2.close()
+})
+
+test('10: a stop while a send is out: the row stays open with no try counted, and the next start sends it once', async () => {
+  const dir = tempDir()
+  const a = await started(openMessages(dir, { next }))
+  let fail: (e: unknown) => void = () => {}
+  let calls = 0
+  a.h.chat.sendText = (): Promise<MessageId> => {
+    calls++
+    return new Promise<MessageId>((_resolve, reject) => {
+      fail = reject
+    })
+  }
+  // The chat queue ends what it holds when the router stops.
+  a.h.chat.stop = async () => {
+    fail(new Error('outbound queue is shutting down'))
+    await flush()
+  }
+  a.h.agent.receive(a.conn, { t: 'reply', reqId: 'r1', text: 'the answer', kind: 'response' })
+  await flush()
+  assert.deepEqual([calls, a.store.outboxGet(1)?.parts[0].state], [1, 'sending'])
+  await a.h.router.stop()
+  await pass(a.h, 120_000, 10_000)
+  assert.equal(calls, 1, 'no try after the stop')
+
+  const store = openMessages(dir, { next })
+  const row = store.outboxGet(1)
+  assert.deepEqual([row?.state, row?.attempts, row?.nextTryAt, row?.parts[0].state, row?.parts[0].mayRepeat], ['pending', 0, null, 'pending', false])
+  const b = await started(store)
+  await resumeAtStart(b.h.router)
+  await pass(b.h, 5000)
+  assert.deepEqual(answers(b.h).map(bare), ['[proj] the answer'], 'once, with no note of a repeat: the queue had not sent it')
+  assert.equal(store.outboxGet(1)?.attempts, 0)
+  await b.h.router.stop()
+})
+
+test('10: a stop while a send is out that ends with no result: the next start sends it as a possible repeat, and no try was counted', async () => {
+  const dir = tempDir()
+  const a = await started(openMessages(dir, { next }))
+  let fail: (e: unknown) => void = () => {}
+  a.h.chat.sendText = (): Promise<MessageId> => new Promise<MessageId>((_resolve, reject) => {
+    fail = reject
+  })
+  a.h.chat.stop = async () => {
+    fail(timedOut())
+    await flush()
+  }
+  a.h.agent.receive(a.conn, { t: 'reply', reqId: 'r1', text: 'the answer', kind: 'response' })
+  await flush()
+  await a.h.router.stop()
+
+  const store = openMessages(dir, { next })
+  const row = store.outboxGet(1)
+  assert.deepEqual([row?.state, row?.attempts, row?.nextTryAt, row?.parts[0].state, row?.parts[0].mayRepeat], ['pending', 0, null, 'unknown', true])
+  const b = await started(store)
+  await resumeAtStart(b.h.router)
+  await pass(b.h, 5000)
+  assert.deepEqual(answers(b.h).map(bare), ['[proj] (possible repeat) the answer'])
+  await b.h.router.stop()
 })
