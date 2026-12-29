@@ -839,6 +839,9 @@ test('after a restart the key of a held message belongs to a session with other 
   assert.deepEqual(got(h), [])
   assert.equal(h.router.holds.size, 1, 'the hold stays')
   assert.equal(row(s, 10)?.reason, 'held')
+  const held = (await bridge.request('cost-guard', 'held', { messageId: 'tg:10' })) as { ok: boolean; session?: unknown }
+  assert.equal(held.ok, true)
+  assert.equal(held.session, null, 'the session of the hold is gone: the one that has its key is not named')
   assert.deepEqual(await bridge.request('cost-guard', 'drop', { messageId: 'tg:10' }), { ok: true })
   assert.equal(other.reacted.length, 0, 'the other session follows no reaction of this message')
 })
@@ -1024,6 +1027,20 @@ test('an edit of a handed message whose session cannot take it now asks, and nev
   assert.equal(said(h, 'Send it again'), 0, JSON.stringify(h.chat.texts()))
   assert.equal(said(h, 'The session that got this message has ended.'), 1)
   assert.deepEqual(got(h), ['first text'])
+})
+
+test('a row that ended by its outcome is not counted as being handled any more', async () => {
+  const s = newStore()
+  const h = await run(s)
+  await connect(h)
+  await text(h, '/pending', 10)
+  await text(h, `to ${NAME}: hello`, 11)
+  await pass(h, 1000)
+  for (const r of s.byMessage('' as ChatId, tgMsg(10)) ? [10, 11] : []) {
+    const id = row(s, r)?.id ?? -1
+    assert.equal(h.intake.busy(id), false, `row of message ${r}`)
+  }
+  assert.equal(row(s, 10)?.state, 'done')
 })
 
 // ---------- /pending ----------

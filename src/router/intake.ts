@@ -164,6 +164,14 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
   // Set at the first disk problem: from then on nothing is handled.
   let broken = false
 
+  // A key leaves the map: its row is not being handled any more either. Every place that drops a key goes through here,
+  // so `flowing` cannot keep the id of a row that has ended.
+  function forget(key: string): void {
+    const id = rows.get(key)
+    if (id !== undefined) flowing.delete(id)
+    rows.delete(key)
+  }
+
   function diskFailure(key: string, e: unknown): 'drop' {
     deps.log(`intake: disk error on ${key}: ${reasonOf(e)}`)
     if (!broken) {
@@ -245,7 +253,7 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
       const other = rows.get(key)
       if (other === undefined) continue
       if (store.get(other)?.state === 'received') store.apply(other, { event: { t: 'merge', into: id } }, deps.now())
-      rows.delete(key)
+      forget(key)
     }
     return id
   }
@@ -351,7 +359,7 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
         endRow(id, 'refuse', f.reason ? `${outcome}: ${f.reason}` : outcome)
       }
       const state = store.get(id)?.state
-      if (state !== undefined && SETTLED.has(state) && keys[0] !== undefined) rows.delete(keys[0])
+      if (state !== undefined && SETTLED.has(state) && keys[0] !== undefined) forget(keys[0])
     })
   }
 
@@ -384,7 +392,7 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
       const id = leadRow(keys)
       const row = id === null ? null : store.get(id)
       if (id === null || row === null || row.state === 'waiting') return
-      if (keys[0] !== undefined) rows.delete(keys[0])
+      if (keys[0] !== undefined) forget(keys[0])
       if (SETTLED.has(row.state)) return
       if (row.kind !== 'press') deps.log(`intake: ${keys[0]} ended without an outcome`)
       endRow(id, 'done', row.kind === 'press' ? 'tap' : 'none')

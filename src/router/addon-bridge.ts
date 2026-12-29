@@ -384,7 +384,8 @@ export class AddonBridge implements UsagePort {
     { ok: boolean; error?: string; text?: string; session?: { name: string; cwd: string; backendSessionId: string | null } | null } {
     const own = this.ownHold(addon, payload)
     if ('error' in own) return { ok: false, error: own.error }
-    const s = this.r.registry.get(own.hold.sessionKey)
+    // A hold that names its session is matched that way only: its key may belong to another process by now.
+    const s = own.hold.ref ? this.holdSession(own.hold) : this.r.registry.get(own.hold.sessionKey)
     const session = s ? { name: s.name, cwd: s.cwd, backendSessionId: s.backendSessionId } : null
     return { ok: true, text: own.hold.p.body, session }
   }
