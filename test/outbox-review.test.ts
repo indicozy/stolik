@@ -7,6 +7,7 @@ import { ChatError, type MessageId } from '../src/brain/chat-types.ts'
 import { next } from '../src/brain/inbox.ts'
 import type { MessagesStore, NewOutbox } from '../src/brain/messages-types.ts'
 import { onTurnEnded } from '../src/router/handlers/socket.ts'
+import { sweep } from '../src/router/handlers/timers.ts'
 import { makeIntake } from '../src/router/intake.ts'
 import { resumeAtStart } from '../src/router/outbox.ts'
 import { sayMustSee } from '../src/router/send.ts'
@@ -162,4 +163,240 @@ test('7: a row written in the step in which a lane ends is sent at once', async 
   await flush()
   assert.equal(done, true)
   assert.deepEqual(x.h.chat.sent.map((m) => m.text), ['first', 'second'])
+})
+
+// ---------- 3 and 5: files with a passing failure ----------
+
+// The fake's sendFile, answered with what `errors` holds, one per call (null: it goes through).
+function filesFail(h: H, errors: Array<unknown | null>): { tries: () => number } {
+  const sendFile = h.chat.sendFile.bind(h.chat)
+  let n = 0
+  h.chat.sendFile = async (path, asPhoto, target) => {
+    const e = errors[Math.min(n++, errors.length - 1)]
+    if (e) {
+      // Like an adapter: the bytes are read before the upload.
+      target?.load?.()
+      throw e
+    }
+    return sendFile(path, asPhoto, target)
+  }
+  return { tries: () => n }
+}
+
+test('3: a file whose upload ended with no result is sent again with a line before it that says so', async () => {
+  const x = await started()
+  const files = filesFail(x.h, [timedOut(), null])
+  x.h.agent.receive(x.conn, { t: 'reply', reqId: 'r1', text: 'here it is', kind: 'response', files: [FILE] })
+  await pass(x.h, 5000)
+  assert.equal(x.store.outboxGet(1)?.state, 'sent')
+  assert.equal(files.tries(), 2)
+  assert.deepEqual(x.h.chat.sent.map((m) => bare(m.text)), ['[proj] here it is', '[proj] (possible repeat) out.txt may arrive twice: its first upload ended with no result.'])
+  assert.equal(x.h.chat.files.length, 1)
+})
+
+test('3: a file that was certainly not sent is sent again with no such line', async () => {
+  const x = await started()
+  filesFail(x.h, [refused(), null])
+  x.h.agent.receive(x.conn, { t: 'reply', reqId: 'r1', text: 'here it is', kind: 'response', files: [FILE] })
+  await pass(x.h, 5000)
+  assert.deepEqual([x.store.outboxGet(1)?.state, x.h.chat.sent.length, x.h.chat.files.length], ['sent', 1, 1])
+})
+
+test('3: an upload that ends with no result twice is not tried a third time: the owner is asked', async () => {
+  const x = await started()
+  const files = filesFail(x.h, [timedOut()])
+  x.h.agent.receive(x.conn, { t: 'reply', reqId: 'r1', text: 'here it is', kind: 'response', files: [FILE] })
+  await pass(x.h, 40 * 60_000, 10_000)
+  assert.equal(files.tries(), 2, 'two uploads, not one a minute for half an hour')
+  assert.equal(x.store.outboxGet(1)?.state, 'failed')
+  const notice = x.h.chat.sent.at(-1)
+  assert.equal(notice?.text, 'An answer from proj could not be sent: the upload of out.txt ended twice with no result; it may have arrived.')
+  assert.deepEqual(notice?.opts?.rows?.[0]?.map((b) => b.text), ['Try again', 'Drop'])
+  assert.equal(x.h.chat.sent.filter((m) => m.text.includes('may arrive twice')).length, 1)
+})
+
+test('5: an optional image that was certainly not sent is skipped, and the answer is sent', async () => {
+  const x = await started()
+  const files = filesFail(x.h, [refused()])
+  x.h.agent.receive(x.conn, { t: 'reply', reqId: 'r1', text: `see ${IMAGE}`, kind: 'response' })
+  await flush()
+  const row = x.store.outboxGet(1)
+  assert.deepEqual([row?.state, row?.parts.map((p) => p.state), files.tries()], ['sent', ['sent', 'skipped'], 1])
+  assert.equal(resultOf(x.conn, 'r1')?.ok, true)
+})
+
+test('5: an optional image whose upload ended with no result gets one more try, then it is skipped', async () => {
+  const x = await started()
+  const files = filesFail(x.h, [timedOut()])
+  x.h.agent.receive(x.conn, { t: 'reply', reqId: 'r1', text: `see ${IMAGE}`, kind: 'response' })
+  await pass(x.h, 5000)
+  const row = x.store.outboxGet(1)
+  assert.deepEqual([row?.state, row?.parts.map((p) => p.state), files.tries()], ['sent', ['sent', 'skipped'], 2])
+  assert.equal(x.h.chat.sent.filter((m) => m.opts?.rows).length, 0, 'the owner is not asked about it')
+  await pass(x.h, 40 * 60_000, 30_000)
+  assert.equal(files.tries(), 2)
+})
+
+// ---------- 4: one question per failed row, one new row per question ----------
+
+async function failedRow(x: Awaited<ReturnType<typeof started>>): Promise<void> {
+  const sendText = x.h.chat.sendText.bind(x.h.chat)
+  let first = true
+  x.h.chat.sendText = async (text, opts) => {
+    if (first && text.startsWith('[proj')) {
+      first = false
+      throw new ChatError('other', 'Bad Request: chat not found', { status: 400 })
+    }
+    return sendText(text, opts)
+  }
+  x.h.agent.receive(x.conn, { t: 'reply', reqId: 'r1', text: 'the answer', kind: 'response' })
+  await flush()
+}
+
+test('4: a failed row is put to the owner once, also when two parts of the router come to ask at the same moment', async () => {
+  const x = await started()
+  // The notice is slow: while it is out, the start asks about what is unasked.
+  const sendText = x.h.chat.sendText.bind(x.h.chat)
+  let release: () => void = () => {}
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  x.h.chat.sendText = async (text, opts) => {
+    if (text.startsWith('[proj')) throw new ChatError('other', 'Bad Request: chat not found', { status: 400 })
+    await gate
+    return sendText(text, opts)
+  }
+  x.h.agent.receive(x.conn, { t: 'reply', reqId: 'r1', text: 'the answer', kind: 'response' })
+  await flush()
+  const resumed = resumeAtStart(x.h.router)
+  await flush()
+  release()
+  await resumed
+  await flush()
+  assert.equal(x.h.chat.sent.filter((m) => m.opts?.rows).length, 1)
+})
+
+test('4: a second button of the same row does not send the answer a second time; it is taken off when the first is pressed', async () => {
+  const x = await started()
+  await failedRow(x)
+  const notice = x.h.chat.sent.at(-1)
+  const first = notice?.opts?.rows?.[0]?.[0]?.data ?? ''
+  // A second question about the same row, as a router before this fix could leave it.
+  const now = x.h.clock.now()
+  x.store.button({ kind: 'outbox', ref: 'aaaaaaaaaaaa', messageId: 'tg:900' as MessageId, dm: true, inboxId: null, outboxId: 1, payload: { text: 'again' }, expiresAt: now + 3_600_000 }, now)
+  await x.h.chat.callback({ pressId: 'p1', from: OWNER, data: first, message: notice?.id as MessageId })
+  await flush()
+  assert.equal(answers(x.h).length, 1)
+  assert.equal(x.store.buttonBy('outbox', 'aaaaaaaaaaaa')?.state, 'void', 'the other button of the row is ended')
+  assert.ok(x.h.chat.keyboards.some((k) => k.messageId === 'tg:900' && k.rows.length === 0), 'and its keyboard is taken off')
+
+  // A button that is still live for a row that was sent again (the other button was not ended in time).
+  x.store.button({ kind: 'outbox', ref: 'bbbbbbbbbbbb', messageId: 'tg:901' as MessageId, dm: true, inboxId: null, outboxId: 1, payload: { text: 'again' }, expiresAt: now + 3_600_000 }, now)
+  await x.h.chat.callback({ pressId: 'p2', from: OWNER, data: 'ob:bbbbbbbbbbbb:t', message: 'tg:901' as MessageId })
+  await flush()
+  assert.equal(answers(x.h).length, 1, 'not sent a second time')
+  assert.equal(x.h.chat.answers.at(-1)?.text, 'Already sent again.')
+  assert.equal(x.store.outboxGet(3), null, 'no third row')
+})
+
+// ---------- 6: the notice of a failed row finds a place, and gives up ----------
+
+test('6: the notice of a failed row whose topic is gone goes to General', async () => {
+  const store = openMessages(':memory:', { next })
+  const h = setup(store, 'durable', { groupId: '-1001' })
+  await h.router.start()
+  h.chat.goneThreads.add(555 as never)
+  const sendText = h.chat.sendText.bind(h.chat)
+  h.chat.sendText = async (text, opts) => {
+    if (text.startsWith('[proj')) throw new ChatError('other', 'Bad Request: chat not found', { status: 400 })
+    return sendText(text, opts)
+  }
+  store.enqueue(rowOf('gone:1', { target: { thread: 555 as never } }), h.clock.now())
+  await resumeAtStart(h.router)
+  await flush()
+  const notice = h.chat.sent.at(-1)
+  assert.match(notice?.text ?? '', /^An answer from proj could not be sent/)
+  assert.deepEqual([notice?.opts?.thread, notice?.opts?.dm, notice?.chat], [undefined, undefined, 'group'])
+  await pass(h, 10 * 60_000, 10_000)
+  assert.equal(h.chat.sent.filter((m) => m.opts?.rows).length, 1)
+})
+
+test('6: a notice that can be shown nowhere is not tried for ever', async () => {
+  const x = await started()
+  let tries = 0
+  x.h.chat.sendText = async () => {
+    tries++
+    throw new ChatError('other', 'Bad Request: chat not found', { status: 400 })
+  }
+  x.h.agent.receive(x.conn, { t: 'reply', reqId: 'r1', text: 'the answer', kind: 'response' })
+  await pass(x.h, 60 * 60_000, 10_000)
+  const after = tries
+  assert.ok(after <= 1 + 10, `the notice was tried ${after - 1} times`)
+  await pass(x.h, 6 * 60 * 60_000, 60_000)
+  assert.equal(tries, after, 'and then no more')
+  assert.ok(x.h.logger.lines.some((l) => /outbox: the notice for row 1 is given up/.test(l)))
+})
+
+// ---------- 9: back from "durable" ----------
+
+for (const mode of ['memory', 'shadow'] as const) {
+  test(`9: a start with "${mode}" after "durable": the owner is told once how many answers were left, and they are ended`, async () => {
+    const store = openMessages(':memory:', { next })
+    const a = await started(store)
+    const sendText = a.h.chat.sendText.bind(a.h.chat)
+    let down = true
+    a.h.chat.sendText = async (text, opts) => {
+      if (down) throw refused()
+      return sendText(text, opts)
+    }
+    a.h.agent.receive(a.conn, { t: 'reply', reqId: 'r1', text: 'one', kind: 'response' })
+    await flush()
+    void sayMustSee(a.h.router, 'a notice that waits')
+    await flush()
+    down = false
+    assert.deepEqual([store.outboxGet(1)?.state, store.outboxGet(2)?.state], ['pending', 'pending'])
+
+    const b = await started(store, mode)
+    await resumeAtStart(b.h.router)
+    await flush()
+    assert.deepEqual(b.h.chat.sent.map((m) => m.text), ['1 answer written before the restart was not sent: the outbox is switched off now (config outbox). Ask the session for it again.'])
+    assert.deepEqual([store.outboxGet(1)?.state, store.outboxGet(1)?.settledAt === null], ['dropped', false])
+    await resumeAtStart(b.h.router)
+    await pass(b.h, 120_000, 10_000)
+    assert.equal(b.h.chat.sent.length, 1, 'said once, and nothing is sent')
+  })
+}
+
+test('9: a tap on Try again while the outbox is off says so, and sends nothing', async () => {
+  const store = openMessages(':memory:', { next })
+  const a = await started(store)
+  await failedRow(a)
+  const notice = a.h.chat.sent.at(-1)
+  const b = await started(store, 'memory')
+  await resumeAtStart(b.h.router)
+  await b.h.chat.callback({ pressId: 'p1', from: OWNER, data: notice?.opts?.rows?.[0]?.[0]?.data ?? '', message: notice?.id as MessageId })
+  await flush()
+  assert.equal(b.h.chat.answers.at(-1)?.text, 'Not available: the outbox is switched off.')
+  assert.deepEqual(answers(b.h), [])
+  assert.equal(store.outboxGet(2), null)
+  assert.ok(b.h.chat.rowEdits.every((e) => !/Sending/.test(e.text)))
+})
+
+test('9: a question nobody answered within 24 hours ends: the row is dropped and the buttons go', async () => {
+  const store = openMessages(':memory:', { next })
+  const a = await started(store)
+  store.enqueue(rowOf(String(a.s.key)), a.h.clock.now() - 31 * 60_000)
+  const b = await started(store)
+  assert.deepEqual(await resumeAtStart(b.h.router), { resumed: 0, asked: 1 })
+  const notice = b.h.chat.sent.at(-1)
+  assert.deepEqual(notice?.opts?.rows?.[0]?.map((x) => x.text), ['Send', 'Drop'])
+  b.h.clock.advance(24 * 60 * 60_000 + 1000)
+  sweep(b.h.router)
+  await flush()
+  assert.equal(store.outboxGet(1)?.state, 'dropped')
+  assert.equal(store.liveButtons('outbox').length, 0)
+  assert.match(b.h.chat.rowEdits.at(-1)?.text ?? '', /Not sent: nobody chose within 24 hours\.$/)
+  await b.h.chat.callback({ pressId: 'p1', from: OWNER, data: notice?.opts?.rows?.[0]?.[0]?.data ?? '', message: notice?.id as MessageId })
+  await flush()
+  assert.deepEqual(answers(b.h), [])
 })

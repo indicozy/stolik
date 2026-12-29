@@ -21,11 +21,29 @@ export async function onOutboxCallback(router: Router, cb: ButtonPress, tap: Out
   const answer = (t?: string): Promise<void> => router.chat.ackButton(cb.pressId, t).catch(() => {})
   const store = router.intake?.messages
   const b = store?.buttonBy('outbox', tap.ref) ?? null
+  const strip = (): void => {
+    if (b && b.messageId !== null) void router.chat.editKeyboard?.(b.messageId, [], { dm: b.dm }).catch(() => {})
+  }
+  // With the outbox off nothing would send the row: the tap must not say it does.
+  if (router.outbox !== 'durable') {
+    strip()
+    return answer('Not available: the outbox is switched off.')
+  }
   if (!store || !b || b.outboxId === null) return answer('Expired or already answered.')
   const row = store.outboxGet(b.outboxId)
   if (b.state !== 'live' || !row) return answer('Already handled.')
   const now = router.clock.now()
   const open = row.settledAt === null
+  // The same answer was written again after this row (another button of it, or the session sent it again) and is open
+  // or sent: this tap would send it a second time.
+  if (tap.action === 'try' && row.session?.key != null && row.turn !== null) {
+    const again = store.outboxOfTurn(row.session.key, row.turn).some((r) => r.id > row.id && r.idemKey === row.idemKey && (r.settledAt === null || r.state === 'sent'))
+    if (again) {
+      store.voidButton(b.id, now)
+      strip()
+      return answer('Already sent again.')
+    }
+  }
   let taken = false
   try {
     taken = store.claim(b.id, tap.action, cb.pressId, now, (tx) => {
@@ -48,8 +66,14 @@ export async function onOutboxCallback(router: Router, cb: ButtonPress, tap: Out
     router.logger.log(`outbox button not taken: ${errMsg(e)}`)
   }
   if (!taken) {
-    if (b.messageId !== null) void router.chat.editKeyboard?.(b.messageId, [], { dm: b.dm }).catch(() => {})
+    strip()
     return answer('Already handled.')
+  }
+  // Any other question about the same row is over with this answer.
+  for (const other of store.liveButtons('outbox')) {
+    if (other.outboxId !== row.id || other.id === b.id) continue
+    store.voidButton(other.id, now)
+    if (other.messageId !== null) void router.chat.editKeyboard?.(other.messageId, [], { dm: other.dm }).catch(() => {})
   }
   store.finishButton(b.id, tap.action === 'drop' ? 'dropped' : 'sent', now)
   void answer(tap.action === 'drop' ? 'Dropped' : undefined)

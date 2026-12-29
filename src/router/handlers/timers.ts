@@ -1,6 +1,7 @@
 // Router housekeeping: boot announcement, the periodic sweep, approval reminders and expiry.
 import { dropOldStatusButtons } from './status-button.ts'
 import { expireLate } from './late.ts'
+import { expireOutbox } from '../outbox.ts'
 import { RESUME_PENDING_TTL_MS } from '../../brain/resume.ts'
 import { TRACE_KEEP_MS } from '../../brain/observe.ts'
 import { ASK_TTL_MS } from '../ask.ts'
@@ -132,6 +133,7 @@ export function sweep(router: Router): void {
   }
   dropOldStatusButtons(router)
   expireLate(router, now)
+  expireOutbox(router, now)
   askAgain(router)
   void sweepWaiting(router, now).catch((e: unknown) => router.logger.log(`waiting messages not swept: ${errMsg(e)}`))
   // Sessions of non-interactive claude runs are dropped (they exit on their own anyway).
