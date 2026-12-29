@@ -3,14 +3,14 @@
 import './helpers/isolate.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { openMessages } from '../src/adapters/messages-sqlite.ts'
 import { tgMsg } from '../src/adapters/chat/tg-ids.ts'
 import { KeyedSerial } from '../src/adapters/chat/telegram.ts'
 import type { ChatId, MessageId, ThreadId } from '../src/brain/chat-types.ts'
-import { AUTO_DELIVER_MS, next } from '../src/brain/inbox.ts'
+import { ASK_EXPIRE_MS, AUTO_DELIVER_MS, next } from '../src/brain/inbox.ts'
 import type { InboxRow, MessagesStore } from '../src/brain/messages-types.ts'
 import type { Session } from '../src/brain/sessions.ts'
 import * as chatCli from '../src/cli/chat.ts'
@@ -1265,6 +1265,45 @@ test('a message that only waits its turn behind earlier ones is told so, not tha
   assert.equal(h.chat.texts().filter(t => /not connected/.test(t)).length, 1, 'only the first one was told that')
   await pass(h, 2 * SWEEP_MS)
   assert.deepEqual(got(h), ['first', 'second'])
+})
+
+// A failure row whose question never went out ends two days after its receipt, by the state rule: only these reasons.
+test('the state rule: a never-asked failure row expires 2 x 24 h after its receipt, not a millisecond before, and no other never-asked row does', () => {
+  const T0 = 1_000_000
+  const base = { state: 'waiting' as const, step: null, receivedAt: T0, lateOk: false, askedAt: null, kind: 'message' as const, prepared: null, target: null }
+  for (const reason of ['start-failed', 'transcription-failed', 'download-failed'] as const) {
+    assert.equal(next({ ...base, reason }, { t: 'expire' }, T0 + 2 * ASK_EXPIRE_MS - 1).ok, false, `${reason}, just before`)
+    const after = next({ ...base, reason }, { t: 'expire' }, T0 + 2 * ASK_EXPIRE_MS)
+    assert.equal(after.ok && after.state, 'expired', `${reason}, just after`)
+  }
+  for (const reason of ['stale', 'interrupted', 'needs-choice', 'held', 'not-connected', 'locked', 'rate-limit', 'quota', 'starting', 'backend-down'] as const) {
+    assert.equal(next({ ...base, reason }, { t: 'expire' }, T0 + 10 * ASK_EXPIRE_MS).ok, false, `${reason} is not ended unasked`)
+  }
+})
+
+test('a chat that refuses every send for two days: the failed voice message ends, its kept audio is gone from the disk, and the next sweep logs nothing', async () => {
+  const s = newStore()
+  const lines: string[] = []
+  const h = await run(s, { transcript: async () => { throw new Error('worker down') } })
+  const log = h.router.logger.log.bind(h.router.logger)
+  h.router.logger.log = (l: string) => { lines.push(l); log(l) }
+  await connect(h)
+  h.chat.sendText = async () => { throw new Error('chat is down') }
+  await h.chat.inbound({ ...textFrom('', { messageId: tgMsg(10) }), kind: 'voice', fileRef: 'v10' })
+  await flush()
+  assert.equal(row(s, 10)?.reason, 'transcription-failed')
+  const audio = row(s, 10)?.files.find(f => f.kind === 'voice')?.path ?? ''
+  assert.ok(audio !== '' && existsSync(audio), 'the audio is kept for a Retry')
+  ;(h.clock as unknown as { t: number }).t += 2 * ASK_EXPIRE_MS - 10 * MIN
+  await pass(h, 2 * SWEEP_MS)
+  assert.equal(row(s, 10)?.state, 'waiting', 'not before the two days')
+  ;(h.clock as unknown as { t: number }).t += 10 * MIN
+  await pass(h, 2 * SWEEP_MS)
+  assert.equal(row(s, 10)?.state, 'expired')
+  assert.equal(existsSync(audio), false, 'the audio is gone')
+  lines.length = 0
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(lines.filter(l => /not expired|expire/i.test(l)), [])
 })
 
 // ---------- /pending ----------

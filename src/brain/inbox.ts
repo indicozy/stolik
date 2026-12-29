@@ -4,6 +4,10 @@ import type { InboxEvent, InboxNext, InboxRow, InboxState, InboxStep, InboxView,
 
 export const AUTO_DELIVER_MS = 10 * 60_000
 export const ASK_EXPIRE_MS = 24 * 60 * 60_000
+// A row that waits for a failure (Retry / Drop) and whose question never went out ends this long after its receipt: neither
+// the row nor its kept audio stays for ever. No other row ends without having been asked about.
+export const UNASKED_EXPIRE_MS = 2 * ASK_EXPIRE_MS
+export const UNASKED_ENDS: ReadonlySet<WaitReason> = new Set<WaitReason>(['start-failed', 'transcription-failed', 'download-failed'])
 
 // Commands that only read: running them again at start changes nothing.
 export const READ_ONLY_COMMANDS: ReadonlySet<string> = new Set(['/list', '/help', '/usage', '/profiles'])
@@ -145,7 +149,12 @@ function transition(row: InboxView, e: InboxEvent, now: number): InboxStep {
     case 'merge':
       return (row.state === 'received' || row.state === 'waiting') && row.kind === 'message' ? to('merged') : refused(`${row.state} cannot be merged`)
     case 'expire':
-      if (row.state !== 'waiting' || row.askedAt === null) return refused('nothing was asked')
+      if (row.state !== 'waiting') return refused('nothing was asked')
+      if (row.askedAt === null) {
+        // Only a failure that a tap alone can end, and only when its question could not be sent for two days.
+        const failure = row.reason !== null && UNASKED_ENDS.has(row.reason)
+        return failure && now - row.receivedAt >= UNASKED_EXPIRE_MS ? to('expired') : refused('nothing was asked')
+      }
       return now - row.askedAt >= ASK_EXPIRE_MS ? to('expired') : refused('not 24 hours since the ask')
     case 'restart':
       return restart(row, e)

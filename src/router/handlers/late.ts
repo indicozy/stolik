@@ -4,7 +4,7 @@ import { askLocked, contentHash } from '../dispatch.ts'
 import { randomBytes } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import type { ButtonPress, Inbound, MessageId } from '../../brain/chat-types.ts'
-import { ASK_EXPIRE_MS } from '../../brain/inbox.ts'
+import { ASK_EXPIRE_MS, UNASKED_ENDS, UNASKED_EXPIRE_MS } from '../../brain/inbox.ts'
 import type { ButtonRow, InboxRow } from '../../brain/messages-types.ts'
 import type { Router } from '../core.ts'
 import { errMsg } from '../log.ts'
@@ -164,9 +164,6 @@ const EXPIRED_TEXT = 'Not sent: nobody chose within 24 hours.'
 
 // A waiting message that nobody chose on within 24 hours is ended: its button and keyboard go, and the owner is told once
 // under the message. Nothing is sent. A failure on one row is logged and the other rows go on.
-// The waits of a failure, which only a tap ends (Retry / Drop).
-const TAP_ENDS: ReadonlySet<string> = new Set(['start-failed', 'transcription-failed', 'download-failed'])
-
 export function expireLate(router: Router, now: number): void {
   const intake = router.intake
   if (!intake?.replays) return
@@ -179,9 +176,9 @@ export function expireLate(router: Router, now: number): void {
     return
   }
   for (const row of messages.open()) {
-    // A row only a tap can end and whose question never went out (the chat refused it for two days) ends too: neither it
+    // A row only a tap can end and whose question never went out (the chat refused it for two days) ends too, by the state rule (brain/inbox.ts): neither it
     // nor its kept audio stays for ever.
-    const unasked = row.askedAt === null && row.reason !== null && TAP_ENDS.has(row.reason) && now - row.receivedAt >= 2 * ASK_EXPIRE_MS
+    const unasked = row.askedAt === null && row.reason !== null && UNASKED_ENDS.has(row.reason) && now - row.receivedAt >= UNASKED_EXPIRE_MS
     if (row.state !== 'waiting' || (!unasked && (row.askedAt === null || now - row.askedAt < ASK_EXPIRE_MS))) continue
     try {
       messages.apply(row.id, { event: { t: 'expire' } }, now)
