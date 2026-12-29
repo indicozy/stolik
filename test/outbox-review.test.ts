@@ -15,7 +15,7 @@ import { sweep } from '../src/router/handlers/timers.ts'
 import { makeIntake } from '../src/router/intake.ts'
 import { resumeAtStart } from '../src/router/outbox.ts'
 import { sayMustSee } from '../src/router/send.ts'
-import { FakeConn, HOME, OWNER, flush, harness } from './helpers/fakes.ts'
+import { FakeConn, FakeStore, HOME, OWNER, flush, harness } from './helpers/fakes.ts'
 
 const PROJ = `${HOME}/proj`
 const FILE = `${PROJ}/out.txt`
@@ -558,3 +558,50 @@ test('10: a stop while a send is out that ends with no result: the next start se
   assert.deepEqual(answers(b.h).map(bare), ['[proj] (possible repeat) the answer'])
   await b.h.router.stop()
 })
+
+// ---------- the end of a turn after the grace of an earlier Stop ----------
+
+// UserPromptSubmit, Stop, more than a minute, a reply, Stop: the session replied, so the last words of the turn are not
+// forwarded. "durable" must decide as "memory" does, also when the router restarts in the middle.
+for (const mode of ['memory', 'durable'] as const) {
+  for (const restart of ['none', 'after the first Stop', 'after the reply'] as const) {
+    test(`${mode}: a reply after the grace of a Stop still counts for the next Stop (restart: ${restart})`, async () => {
+      const messages = openMessages(':memory:', { next })
+      const ledger = new FakeStore()
+      const begin = async (at?: number) => {
+        let h: H | null = null
+        const quiet = (): void => {}
+        const intake = makeIntake(messages, { now: () => h?.clock.now() ?? 0, log: quiet, notice: quiet, alert: quiet, fatal: quiet })
+        h = harness({ intake, outbox: mode, store: ledger })
+        if (at !== undefined) h.clock.advance(at - h.clock.now())
+        h.platform.dirs.add(PROJ)
+        h.platform.away = true
+        await h.router.start()
+        const conn = new FakeConn()
+        h.agent.receive(conn, { t: 'register', claudePid: 4242, cwd: PROJ })
+        await flush()
+        return { h, conn, s: h.router.registry.list()[0] }
+      }
+      const stop = async (x: Awaited<ReturnType<typeof begin>>, text: string): Promise<void> => {
+        await onTurnEnded(x.h.router, x.s, { stopHookActive: false, lastMessage: text })
+        await flush()
+      }
+      let x = await begin()
+      x.h.agent.receive(x.conn, { t: 'hook', event: 'UserPromptSubmit', claudePid: 4242, cwd: PROJ, payload: {} })
+      await flush()
+      await stop(x, 'Shall I go on?')
+      assert.deepEqual(answers(x.h).map(bare), ['[proj] Shall I go on?'], 'the first Stop forwards: nothing was said in the turn yet')
+      const sentBefore = answers(x.h).length
+      if (restart === 'after the first Stop') x = await begin(x.h.clock.now())
+      x.h.clock.advance(61_000)
+      x.h.agent.receive(x.conn, { t: 'reply', reqId: 'r1', text: 'I went on and it is done.', kind: 'response' })
+      await flush()
+      assert.equal(resultOf(x.conn, 'r1')?.ok, true)
+      if (restart === 'after the reply') x = await begin(x.h.clock.now())
+      x.h.clock.advance(5_000)
+      await stop(x, 'Is that all?')
+      const all = restart === 'none' ? answers(x.h).slice(sentBefore) : answers(x.h).filter((t) => !t.includes('Shall I go on?'))
+      assert.deepEqual(all.filter((t) => t.includes('Is that all?')), [], 'the session replied in this turn: its last words are not forwarded')
+    })
+  }
+}

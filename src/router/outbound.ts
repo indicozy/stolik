@@ -89,7 +89,10 @@ export class OutboundLedger {
   // Set with attach(..., { readSince }): the store's rows are read and never written.
   private readOnly = false
 
-  turnNumber(): number {
+  // `now`: the grace after a Stop is ended first when it has run out, as every send and every check does. A row written
+  // then is of the turn the next check looks at; without it the row would keep the number of the turn before.
+  turnNumber(now?: number): number {
+    if (now !== undefined) this.prune(now)
     return this.turn
   }
 
