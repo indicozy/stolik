@@ -619,3 +619,27 @@ test('Discord reactions: a folder channel takes the reaction with no unarchive o
   assert.equal(fake.calls.filter((c) => c.method === 'patch').length, 0, 'no patch on a reaction')
   assert.equal(fake.calls.length, 1)
 })
+
+test('Discord sendFile with checked bytes (load): they are taken before the channel is looked up, and a path swapped meanwhile changes nothing', async () => {
+  const { fake, make } = discordFake()
+  const chat = await make()
+  const dir = join(ISOLATED_ROOT, 'discord-checked')
+  mkdirSync(dir, { recursive: true })
+  const path = join(dir, 'report.txt')
+  writeFileSync(path, 'checked')
+  chat.setHome(dcChat(GUILD, LOBBY))
+  let loads = 0
+  const sending = chat.sendFile(path, false, { load: () => (loads++, { data: Buffer.from('checked'), name: 'report.txt' }) })
+  // The adapter is waiting for the channel now: the path gets another content.
+  writeFileSync(path, 'swapped')
+  await sending
+  const post = fake.calls.find((c) => c.method === 'post' && c.route === `/channels/${LOBBY}/messages`)
+  assert.equal(post?.files?.[0]?.name, 'report.txt')
+  assert.equal(post?.files?.[0]?.data.toString(), 'checked')
+  assert.equal(loads, 1)
+  // Bytes handed in: the path is never opened.
+  await chat.sendFile('/no/such/folder/other.txt', false, { content: { data: Buffer.from('bytes'), name: 'other.txt' } })
+  const second = fake.calls.filter((c) => c.method === 'post' && c.route === `/channels/${LOBBY}/messages`)[1]
+  assert.deepEqual([second?.files?.[0]?.name, second?.files?.[0]?.data.toString()], ['other.txt', 'bytes'])
+  rmSync(path, { force: true })
+})

@@ -31,7 +31,7 @@ import { parseGeneral, type Prefix } from '../../brain/prefixes.ts'
 import { hasUserProfiles, profileByWord, profilesText } from '../../brain/profiles.ts'
 import { backendStates, backendsCommand } from './backends.ts'
 import { newChatLine } from '../../brain/chatlog.ts'
-import { say, sayStatus } from '../send.ts'
+import { say, sayMustSee, sayStatus } from '../send.ts'
 import { muteOf, setMute } from '../mute.ts'
 import { voiceRawTranscript } from '../voice.ts'
 import { LOCK_TEXT, type Prepared, type SpawnQueue } from '../shared.ts'
@@ -172,7 +172,7 @@ async function handleInbound(router: Router, m: Inbound, replay: boolean): Promi
   if (decision.action === 'use-group') {
     const link = router.chat.homeLink?.()
     const at = link ? `: ${link}` : ''
-    return settleAfter(router, m, 'refused', { reason: 'use_group' }, say(router, `Use the group${at}. Messages here are not routed.`, m.messageId, { dm: true }))
+    return settleAfter(router, m, 'refused', { reason: 'use_group' }, sayMustSee(router, `Use the group${at}. Messages here are not routed.`, m.messageId, { dm: true }))
   }
   // /trace as a reply works in any topic, so it comes before the topic rules.
   if (m.kind === 'text' && isTraceCommand(m.text, m.forwarded)) return settleAfter(router, m, 'command', { reason: 'trace' }, traceCommand(router, m))
@@ -184,7 +184,7 @@ async function handleInbound(router: Router, m: Inbound, replay: boolean): Promi
     m.kind = 'text'
   }
   if (m.kind === 'unsupported') {
-    return settleAfter(router, m, 'refused', { reason: 'unsupported_kind' }, say(router, `Can't forward ${m.label ?? 'this kind of message'}. Send it as text or a file.`, m.messageId, inboundTarget(router, m)))
+    return settleAfter(router, m, 'refused', { reason: 'unsupported_kind' }, sayMustSee(router, `Can't forward ${m.label ?? 'this kind of message'}. Send it as text or a file.`, m.messageId, inboundTarget(router, m)))
   }
   // A message in a folder topic goes to a session of that folder as it is (no prefixes, no routing). Only the approval
   // verdict, `/new` and the answer to a pending question still apply in a topic.
@@ -199,7 +199,7 @@ async function handleInbound(router: Router, m: Inbound, replay: boolean): Promi
       // A message that came in during a lock is never a verdict, whatever its text is by now and however it came to it.
       if (m.lockedIn) return settleAfter(router, m, 'refused', { reason: 'permission' }, say(router, 'This came in while the bot was locked, so it is not used as an answer to a permission request. Use the buttons of the request.', m.messageId, inboundTarget(router, m)))
       const refusal = permissionRefusal(v.behavior, pending)
-      if (refusal) return settleAfter(router, m, 'refused', { reason: 'permission' }, say(router, refusal, m.messageId, inboundTarget(router, m)))
+      if (refusal) return settleAfter(router, m, 'refused', { reason: 'permission' }, sayMustSee(router, refusal, m.messageId, inboundTarget(router, m)))
       return settleStep(router, m, `command:/${v.behavior}`, 'command', { reason: 'permission' }, () => resolvePermission(router, v.requestId, v.behavior))
     }
   }
@@ -268,7 +268,7 @@ async function handleInbound(router: Router, m: Inbound, replay: boolean): Promi
   })
   switch (route.type) {
     case 'error':
-      return settleAfter(router, m, 'refused', { reason: 'error' }, say(router, route.text, m.messageId))
+      return settleAfter(router, m, 'refused', { reason: 'error' }, sayMustSee(router, route.text, m.messageId))
     case 'command':
       return settleStep(router, m, `command:/${route.cmd}`, 'command', { reason: route.cmd }, () => runCommand(router, route.cmd, m, now, route.arg))
     case 'session':
@@ -587,7 +587,7 @@ async function keepwarmInGeneral(router: Router, m: Inbound, arg: string): Promi
 async function keepwarmRequested(router: Router, s: Session, arg: string, m: Inbound): Promise<void> {
   const to = inboundTarget(router, m)
   const cmd = parseKeepwarmCommand(arg)
-  if (cmd.kind === 'refuse') return say(router, cmd.text, m.messageId, to)
+  if (cmd.kind === 'refuse') return sayMustSee(router, cmd.text, m.messageId, to)
   const tmux = router.tmuxBySession.get(s.key)
   if (s.agent !== 'claude') return say(router, `${s.name} is not a Claude session, so keep-warm does not apply.`, m.messageId, to)
   if (tmux === undefined) return say(router, `${s.name} is not in a terminal stolik can reach, so keep-warm cannot be set.`, m.messageId, to)

@@ -122,6 +122,11 @@ export type NewOutbox = {
   format: 'markdown' | null
   level: NotifyLevel
   buttons?: number | null
+  // Which outbox mode wrote the row. Only a row written by 'durable' is ever sent from the store: a 'shadow' row stands
+  // beside a send the old path made. Absent: not known, and so not sent.
+  writer?: 'shadow' | 'durable' | null
+  // The kind of the message as the session gave it (the chat log names it). Absent for a notice.
+  kind?: 'response' | 'requested' | 'proactive' | null
   parts: NewOutboxPart[]
 }
 
@@ -138,10 +143,15 @@ export type OutboxPart = {
   error: string | null
   // An earlier send of this part may have arrived. It stays set, so the next send can say so.
   mayRepeat: boolean
+  // The visible id of the part: three symbols the owner sees in the label of the message (`[name-id-mark]`). Made by
+  // enqueue, different from every part of the last seven days. Null for a part a build before schema 2 wrote.
+  mark: string | null
 }
 
-export type OutboxRow = Omit<NewOutbox, 'parts' | 'buttons'> & {
+export type OutboxRow = Omit<NewOutbox, 'parts' | 'buttons' | 'writer' | 'kind'> & {
   id: number
+  writer: 'shadow' | 'durable' | null
+  kind: 'response' | 'requested' | 'proactive' | null
   buttons: number | null
   state: OutboxState
   attempts: number
@@ -217,7 +227,10 @@ export interface MessagesStore {
   due(now: number, olderThanMs: number): InboxRow[]
   // The outbox. enqueue writes the row and its parts in one transaction; `joined` means an open or recently sent row of
   // the same session, idem key and turn was found, and nothing new was written.
-  enqueue(msg: NewOutbox, now: number): { id: number; joined: boolean }
+  // `carryFrom`: a failed row of the same message (same idem key) whose progress the new row takes over in the same
+  // write: a part that was sent there is sent here, with its message id; a part that may have arrived keeps that mark
+  // and its visible id. Parts are matched by place and content.
+  enqueue(msg: NewOutbox, now: number, opts?: { carryFrom?: number }): { id: number; joined: boolean }
   // From 'pending' or 'unknown'. A part with mayRepeat goes out with the repeat label.
   partStart(outboxId: number, seq: number, now: number): void
   partDone(outboxId: number, seq: number, messageId: MessageId, now: number): void
@@ -230,6 +243,18 @@ export interface MessagesStore {
   // Open rows that are due (no next try, or next try reached), oldest first, with their parts.
   outboxOpen(now: number): OutboxRow[]
   outboxGet(id: number): OutboxRow | null
+  // The rows of one turn of a session, oldest first. The session is named by its key alone (SessionRef.key): its other
+  // fields can change inside a turn (the backend session id arrives with a hook).
+  outboxOfTurn(sessionKey: string, turn: number): OutboxRow[]
+  // The highest turn number a row of that session has, 0 when it has none.
+  outboxLastTurn(sessionKey: string): number
+  // Whether a button of kind 'outbox' was ever made for this row: the owner was asked about it.
+  outboxAsked(id: number): boolean
+  // The ids of the failed answers a 'durable' writer left since `since` that the owner was never asked about.
+  outboxUnasked(since: number): number[]
+  // Ends, as dropped, the open rows a 'shadow' writer left: the old path sent them or reported them, and no start may
+  // send them again. Returns the number of rows ended.
+  endShadowRows(now: number): number
   // Parts in 'sending' become 'unknown' and their rows 'pending'. Returns the number of parts changed.
   markUnknownAfterCrash(now: number): number
   button(b: NewButton, now: number): number

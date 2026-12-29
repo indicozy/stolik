@@ -30,7 +30,9 @@ export type UpdateDeps = {
 }
 
 type Busy = { prompts: number; asks: number; spawns: number; outbound: number; inbound: number }
-type Seen = { build: string; pid: number; ready: boolean; schema: number | null; busy: Busy | null }
+// quiet and why: the router's own word on whether a restart cuts something off (status `quiet` and `busyWhy`). null from
+// a router that does not report them yet: the counts in busy decide alone then, as before.
+type Seen = { build: string; pid: number; ready: boolean; schema: number | null; busy: Busy | null; quiet: boolean | null; why: string }
 
 const QUIET_POLLS = 2
 const POLL_MS = 2000
@@ -241,13 +243,20 @@ async function waitQuiet(args: UpdateArgs, deps: UpdateDeps): Promise<Quiet> {
   const end = deps.now() + args.waitMin * 60_000
   let quiet = 0
   let last: Seen | null = first
+  let said = ''
   for (;;) {
-    quiet = busyTotal(last) === 0 ? quiet + 1 : 0
+    // A router that says it is not quiet is waited for, whatever the counts say. The counts still hold the update too:
+    // they know of open prompts and asks, whose buttons a restart kills.
+    const reason = last !== null && last.quiet === false ? last.why || 'the router says it is busy' : ''
+    quiet = busyTotal(last) === 0 && reason === '' ? quiet + 1 : 0
     if (quiet >= QUIET_POLLS) return { ok: true, seen: last }
     if (deps.now() >= end) {
-      deps.err(`the router is still busy after ${args.waitMin} min: ${describe(last)}. Nothing was changed. Try again later, or run: stolik update --now`)
+      const open = reason === '' ? describe(last) : busyTotal(last) === 0 ? reason : `${reason}; ${describe(last)}`
+      deps.err(`the router is still busy after ${args.waitMin} min: ${open}. Nothing was changed. Try again later, or run: stolik update --now`)
       return { ok: false, code: 3 }
     }
+    if (reason !== '' && reason !== said) deps.out(`waiting: ${reason}`)
+    said = reason
     await deps.sleep(POLL_MS)
     last = seen(await deps.status())
   }
@@ -346,6 +355,8 @@ function seen(reply: Record<string, unknown> | null): Seen | null {
     pid: num(reply.pid),
     ready: reply.ready === true,
     schema: typeof reply.schema === 'number' ? reply.schema : null,
+    quiet: typeof reply.quiet === 'boolean' ? reply.quiet : null,
+    why: typeof reply.busyWhy === 'string' ? reply.busyWhy : '',
     busy: busy === null
       ? null
       : { prompts: num(busy.prompts), asks: num(busy.asks), spawns: num(busy.spawns), outbound: num(busy.outbound), inbound: num(busy.inbound) },

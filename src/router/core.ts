@@ -15,7 +15,7 @@ import type { LogsTopic } from './logs-topic.ts'
 import type { ForensicsRequest } from './forensics.ts'
 import type { DebugExtras } from './handlers/debug.ts'
 import { resolveProfiles, type ResolvedProfiles } from '../brain/profiles.ts'
-import { MsgMap, Registry, RateLimiter, loadMsgMap, type MsgEntry, type Session } from './state.ts'
+import { IN_TURN_IDLE_MS, MsgMap, Registry, RateLimiter, loadMsgMap, type MsgEntry, type Session } from './state.ts'
 import { RoutePendingStore, type RouterAutoStart } from '../brain/route.ts'
 import {
   SWEEP_MS, type PendingAsk, type PendingOc, type PendingPerm, type PendingResume, type RecentPerm, type RoutePending, type SpawnQueue,
@@ -25,6 +25,7 @@ import { onCallback } from './handlers/callbacks.ts'
 import { onInbound } from './handlers/inbound.ts'
 import { logSocketDrop } from './outcome.ts'
 import type { Intake } from './intake.ts'
+import { resumeAtStart, startOutbox, stopOutbox, type OutboxMode } from './outbox.ts'
 import { handleOrReplay, replayAtStart } from './replay.ts'
 import { onChatEvent } from './handlers/group.ts'
 import { announceBoot, stripStaleKeyboards, sweep } from './handlers/timers.ts'
@@ -145,6 +146,8 @@ export type RouterDeps = {
   statusButton?: boolean
   // The message store's intake (config inbox). Undefined: messages are not stored.
   intake?: Intake
+  // How answers go out (config outbox). Default 'memory'. Without a message store it counts as 'memory'.
+  outbox?: OutboxMode
   // How many router-started sessions may run at once (config maxSpawnedSessions). Default 12.
   maxSpawnedSessions?: number
   // The resolved profiles (config, see brain/profiles.ts). Absent: the built-in claude and opencode profiles from claudeModel.
@@ -156,6 +159,31 @@ export type RouterDeps = {
   build?: string | null
   schema?: number | null
   outboundPending?: () => number
+}
+
+// Whether a restart now would cut nothing off, in every mode: no message from the chat is half handled (an inbox row in
+// `received`, `prepared` or `routed`), no part of an answer is on its way, no session is being started, and no session
+// is in the middle of a turn the owner started from the phone. `why` names the first thing that is open.
+export function isQuiet(router: Router): { quiet: boolean; why: string } {
+  const busy = (why: string): { quiet: boolean; why: string } => ({ quiet: false, why })
+  const count = (n: number, one: string, many: string): string => (n === 1 ? one : `${n} ${many}`)
+  const store = router.intake?.messages
+  if (store) {
+    try {
+      const inbound = store.open().filter((r) => r.state === 'received' || r.state === 'prepared' || r.state === 'routed').length
+      if (inbound > 0) return busy(count(inbound, 'a message from the chat is being handled', 'messages from the chat are being handled'))
+      const sending = store.outboxOpen(Number.MAX_SAFE_INTEGER).filter((r) => r.parts.some((p) => p.state === 'sending')).length
+      if (sending > 0) return busy(count(sending, 'an answer is being sent', 'answers are being sent'))
+    } catch (e) {
+      // A store that cannot be read is not called quiet.
+      return busy(`the message store could not be read: ${errMsg(e)}`)
+    }
+  }
+  if (router.spawns.size > 0) return busy(count(router.spawns.size, 'a session is starting', 'sessions are starting'))
+  const now = router.clock.now()
+  const turn = router.registry.list().find((s) => s.inTurn && now - s.lastActive < IN_TURN_IDLE_MS && s.pendingTg !== null)
+  if (turn) return busy(`${turn.name} is working on a message from the phone`)
+  return { quiet: true, why: '' }
 }
 
 export class Router {
@@ -216,6 +244,8 @@ export class Router {
   // Whether answers get the [📊 Status] button, and the message that carries it per session (see handlers/status-button.ts).
   readonly statusButton: boolean
   readonly intake: Intake | undefined
+  // How answers go out: 'memory' (as ever), 'shadow' (also written to the message store) or 'durable' (sent from it).
+  readonly outbox: OutboxMode
   readonly statusButtons = new Map<SessionKey, MessageId>()
   // The cap on router-started sessions running at once (see RouterDeps.maxSpawnedSessions).
   readonly maxSpawnedSessions: number
@@ -376,6 +406,8 @@ export class Router {
     this.idleCloseMinutes = deps.idleCloseMinutes ?? 60
     this.statusButton = deps.statusButton ?? true
     this.intake = deps.intake
+    this.outbox = deps.intake ? (deps.outbox ?? 'memory') : 'memory'
+    if (this.outbox !== (deps.outbox ?? 'memory')) this.logger.log(`outbox "${deps.outbox}" needs the message store (inbox); answers go out as with "memory"`)
     this.maxSpawnedSessions = deps.maxSpawnedSessions ?? 12
   }
 
@@ -433,8 +465,12 @@ export class Router {
       this.ready = true
       this.chat.setCommands?.(BOT_COMMANDS)
       runTraced(newTraceId(), () => announceBoot(this))
+      // The answers the router before left in the outbox go on now that the chat is there (config outbox "durable").
+      void runTraced(newTraceId(), () => resumeAtStart(this)).catch((e: unknown) => this.logger.log(`outbox resume failed: ${errMsg(e)}`))
     })
     this.chat.onAccessError?.((reason) => runTraced(newTraceId(), () => onAccessLost(this, reason)))
+    // Rows a shadow outbox left open are ended, in every mode (the old path sent them).
+    startOutbox(this)
     // Stale keyboards from the last run are stripped (their handlers are gone). The new ones are saved as they come.
     stripStaleKeyboards(this)
     this.chat.onLiveButtons?.((list) => {
@@ -535,6 +571,7 @@ export class Router {
   // store. The caller releases the router lock after this resolves (shutdownRouter).
   async stop(budgetMs = 10_000): Promise<void> {
     this.stopping = true
+    stopOutbox(this)
     const deadline = this.clock.now() + Math.floor(budgetMs / 2)
     saveNow(this)
     // From here on an addon's exit is an intended stop, not a crash (see AddonHost.beginStop).

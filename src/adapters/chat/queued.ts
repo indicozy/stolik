@@ -10,7 +10,7 @@
 // (chat-layout.ts), and a text over the app's maxChars goes out as chunks. A reply to the owner that fails for good gets
 // one plain notice in the same chat.
 
-import { chatErrorOf, type Capabilities, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type ChatPort, type ChatId, type MessageId, type ThreadId } from '../../brain/chat-types.ts'
+import { chatErrorOf, chunkHook, type ChunkHooks, type FileSource, type Capabilities, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type ChatPort, type ChatId, type MessageId, type ThreadId } from '../../brain/chat-types.ts'
 import type { Rows } from '../../router/state.ts'
 import { ChunkSendError, type OutboundQueue, type OutboundQueues } from '../../brain/outbound-queue.ts'
 import { TEXT_MARGIN, cutToFit, layoutButtonRows, measureOf, splitToFit, type Fit } from '../../brain/chat-layout.ts'
@@ -19,7 +19,7 @@ import { reopenFences } from '../../markdown.ts'
 // Reactions that end a message's life: they are never dropped by the queue (see react).
 const TERMINAL_REACTIONS: ReadonlySet<ReactKind> = new Set<ReactKind>(['done', 'approved', 'denied', 'expired', 'cancelled'])
 
-type SendOpts = { replyTo?: MessageId; perm?: PermKeyboard; rows?: Rows; silent?: boolean; priority?: Priority; quiet?: boolean; session?: string; format?: 'markdown' } & SendTarget
+type SendOpts = { replyTo?: MessageId; perm?: PermKeyboard; rows?: Rows; silent?: boolean; priority?: Priority; quiet?: boolean; session?: string; format?: 'markdown'; noRetry?: boolean } & SendTarget
 
 export class QueuedChat implements ChatPort {
   readonly capabilities: Capabilities
@@ -57,7 +57,8 @@ export class QueuedChat implements ChatPort {
   // The texts and rows as the app takes them. Rows are laid out, and a row the app cannot show is said in the text (one
   // line at the end), never dropped silently. A text the app would not take whole is split into pieces that each fit;
   // a Markdown piece keeps its code fences closed (reopenFences). Texts that fit are passed through unchanged.
-  private expand(texts: readonly string[], format: 'markdown' | undefined, rows: Rows | undefined): { texts: string[]; rows: Rows | undefined } {
+  // `from[i]` is the index, in the texts passed in, of the text piece i came from.
+  private expand(texts: readonly string[], format: 'markdown' | undefined, rows: Rows | undefined): { texts: string[]; rows: Rows | undefined; from: number[] } {
     let laidRows: Rows | undefined
     const src = [...texts]
     if (rows) {
@@ -72,17 +73,18 @@ export class QueuedChat implements ChatPort {
     }
     const fit = this.fitOf(format)
     const out: string[] = []
-    for (const t of src) {
-      if (measureOf(t, fit) <= fit.max) {
-        out.push(t)
-        continue
+    const from: number[] = []
+    src.forEach((t, index) => {
+      if (measureOf(t, fit) <= fit.max) out.push(t)
+      else {
+        const parts = splitToFit(t, fit.max - TEXT_MARGIN, fit)
+        const reopened = format === 'markdown' ? reopenFences(parts) : parts
+        // A reopened fence adds characters: a piece that now measures over is split again.
+        for (const p of reopened) out.push(...(measureOf(p, fit) <= fit.max ? [p] : splitToFit(p, fit.max - TEXT_MARGIN, fit)))
       }
-      const parts = splitToFit(t, fit.max - TEXT_MARGIN, fit)
-      const reopened = format === 'markdown' ? reopenFences(parts) : parts
-      // A reopened fence adds characters: a piece that now measures over is split again.
-      for (const p of reopened) out.push(...(measureOf(p, fit) <= fit.max ? [p] : splitToFit(p, fit.max - TEXT_MARGIN, fit)))
-    }
-    return { texts: out, rows: laidRows }
+      while (from.length < out.length) from.push(index)
+    })
+    return { texts: out, rows: laidRows, from }
   }
 
   // A reply to the owner's message that failed for good (a ChatError, after the queue's own retries): one plain notice
@@ -119,9 +121,9 @@ export class QueuedChat implements ChatPort {
   private run<T>(
     target: SendTarget,
     fn: () => Promise<T>,
-    opts: { priority?: Priority; lane?: 'text' | 'files'; droppable?: boolean; session?: string; message?: MessageId } = {},
+    opts: { priority?: Priority; lane?: 'text' | 'files'; droppable?: boolean; session?: string; message?: MessageId; noRetry?: boolean } = {},
   ): Promise<T> {
-    return this.queue(target, opts.lane).submit(fn, { priority: opts.priority ?? 'normal', droppable: opts.droppable, session: opts.session }).catch((e: unknown) => {
+    return this.queue(target, opts.lane).submit(fn, { priority: opts.priority ?? 'normal', droppable: opts.droppable, session: opts.session, ...(opts.noRetry ? { noRetry: true } : {}) }).catch((e: unknown) => {
       this.noteFailure(target, e, opts.message)
       throw e
     })
@@ -138,15 +140,15 @@ export class QueuedChat implements ChatPort {
   }
 
   sendText(text: string, opts: SendOpts = {}): Promise<MessageId> {
-    const { priority, session, rows: rawRows, ...rest } = opts
+    const { priority, session, rows: rawRows, noRetry, ...rest } = opts
     const e = this.expand([text], opts.format, rawRows)
     if (e.texts.length > 1) {
       // One id back, as for a single message: the first chunk's. The target carries no replyTo or rows (sendPieces places them).
       const { replyTo: _replyTo, ...target } = rest
-      return this.sendPieces(e.texts, { target, priority, session, replyTo: opts.replyTo, rows: e.rows }).then((ids) => ids[0])
+      return this.sendPieces(e.texts, { target, priority, session, replyTo: opts.replyTo, rows: e.rows, noRetry }).then((ids) => ids[0])
     }
     const laid = e.rows ? { ...rest, rows: e.rows } : rest
-    return this.run(rest, () => this.inner.sendText(e.texts[0] ?? text, laid), { priority, session }).catch((err: unknown) => {
+    return this.run(rest, () => this.inner.sendText(e.texts[0] ?? text, laid), { priority, session, noRetry }).catch((err: unknown) => {
       this.noteReplyFailure(rest, opts.replyTo, err)
       throw err
     })
@@ -154,10 +156,11 @@ export class QueuedChat implements ChatPort {
 
   // The texts in order, as one queue entry (see sendPieces). Texts over the app's limit are split (a safety net: the
   // router already fits its texts). Rows go on the last piece.
-  async sendChunks(texts: readonly string[], opts: { silent?: boolean; priority?: Priority; replyTo?: MessageId; rows?: Rows; session?: string; format?: 'markdown' } & SendTarget = {}): Promise<MessageId[]> {
-    const { priority, session, replyTo, rows: rawRows, ...common } = opts
+  async sendChunks(texts: readonly string[], opts: { silent?: boolean; priority?: Priority; replyTo?: MessageId; rows?: Rows; session?: string; format?: 'markdown'; noRetry?: boolean } & SendTarget & ChunkHooks = {}): Promise<MessageId[]> {
+    const { priority, session, replyTo, rows: rawRows, onChunkStart, onChunkSent, noRetry, ...common } = opts
     const e = this.expand(texts, opts.format, rawRows)
-    return this.sendPieces(e.texts, { target: common, priority, session, replyTo, rows: e.rows })
+    const hooks = onChunkStart || onChunkSent ? { from: e.from, onChunkStart, onChunkSent } : undefined
+    return this.sendPieces(e.texts, { target: common, priority, session, replyTo, rows: e.rows, hooks, noRetry })
   }
 
   // One queue entry for the whole group: nothing else in this chat's queue goes out between the chunks, except an urgent
@@ -165,27 +168,46 @@ export class QueuedChat implements ChatPort {
   // The first piece answers replyTo; the last carries the rows. The pieces are already laid out (see expand).
   private async sendPieces(
     texts: readonly string[],
-    o: { target: SendTarget & { silent?: boolean; format?: 'markdown' }; priority?: Priority; session?: string; replyTo?: MessageId; rows?: Rows },
+    o: {
+      target: SendTarget & { silent?: boolean; format?: 'markdown' }; priority?: Priority; session?: string; replyTo?: MessageId; rows?: Rows
+      // The caller's chunk callbacks, with the caller's index of each piece (see expand).
+      hooks?: ChunkHooks & { from: readonly number[] }
+      noRetry?: boolean
+    },
   ): Promise<MessageId[]> {
-    const { target: common, priority, session, replyTo, rows } = o
+    const { target: common, priority, session, replyTo, rows, hooks } = o
     const target: SendTarget = common
     const last = texts.length - 1
     let failed = false
+    const started = new Set<number>()
+    // The first piece of each caller's text that is through: its id is the one reported for the text.
+    const firstId = new Map<number, MessageId>()
     const runs = texts.map((text, i) => async (): Promise<MessageId> => {
       if (failed) throw new Error('not sent: an earlier chunk failed')
       try {
-        return await this.inner.sendText(text, {
+        const index = hooks?.from[i]
+        // Started once per text, right before its first piece really goes out (a retry of the piece does not start it again).
+        if (hooks && index !== undefined && hooks.from[i - 1] !== index && !started.has(index)) {
+          started.add(index)
+          chunkHook(hooks.onChunkStart && (() => hooks.onChunkStart?.(index)))
+        }
+        const id = await this.inner.sendText(text, {
           ...common,
           ...(i === 0 && replyTo !== undefined ? { replyTo } : {}),
           ...(i === last && rows ? { rows } : {}),
         })
+        if (hooks && index !== undefined) {
+          if (!firstId.has(index)) firstId.set(index, id)
+          if (hooks.from[i + 1] !== index) chunkHook(hooks.onChunkSent && (() => hooks.onChunkSent?.(index, firstId.get(index) ?? id)))
+        }
+        return id
       } catch (e) {
         failed = true
         this.noteFailure(target, e)
         throw e
       }
     })
-    const settled = await Promise.allSettled(this.queue(target).submitGroup(runs, { priority: priority ?? 'normal', session }))
+    const settled = await Promise.allSettled(this.queue(target).submitGroup(runs, { priority: priority ?? 'normal', session, ...(o.noRetry ? { noRetry: true } : {}) }))
     const sentIds: MessageId[] = []
     for (const r of settled) {
       if (r.status === 'fulfilled') sentIds.push(r.value)
@@ -197,8 +219,16 @@ export class QueuedChat implements ChatPort {
     return sentIds
   }
 
-  sendFile(path: string, asPhoto: boolean, target?: SendTarget & { silent?: boolean }): Promise<MessageId> {
-    return this.run(target ?? {}, () => this.inner.sendFile(path, asPhoto, target), { lane: 'files', session: target?.session })
+  sendFile(path: string, asPhoto: boolean, given?: SendTarget & { silent?: boolean; noRetry?: boolean } & FileSource): Promise<MessageId> {
+    // `noRetry` is for the queue and is not passed on. Without it the target goes to the port as it was given.
+    const noRetry = given?.noRetry === true
+    const target = given && 'noRetry' in given ? (({ noRetry: _noRetry, ...rest }) => rest)(given) : given
+    if (target?.load === undefined) return this.run(target ?? {}, () => this.inner.sendFile(path, asPhoto, target), { lane: 'files', session: target?.session, noRetry })
+    // The bytes are loaded here, inside what the queue runs: after the wait in the queue and anew on each of its retries.
+    // They are handed to the port for that one try and kept nowhere. A throw of `load` is no ChatError, and the queue
+    // retries only those.
+    const { load, ...rest } = target
+    return this.run(rest, async () => this.inner.sendFile(path, asPhoto, { ...rest, content: load() }), { lane: 'files', session: rest.session, noRetry })
   }
 
   setHome(groupId: ChatId | null): void {

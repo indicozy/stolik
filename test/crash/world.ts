@@ -44,6 +44,11 @@ export type ParentMsg = {
   burst: boolean
   // The mode of the message store in this start: 'on' when it is left out.
   inbox?: 'on' | 'keep'
+  // The outbox scenarios. `outbox`: the router's outbox mode (absent: 'memory'); with it the child also lets the outbox go
+  // on at its start, as the connected chat does. `answer`: the folder's session answers with this text once the updates
+  // are handed in.
+  outbox?: 'memory' | 'shadow' | 'durable'
+  answer?: string
 }
 export type ChildMsg = { t: 'hello' } | { t: 'settled' }
 

@@ -12,6 +12,7 @@ import { isAbsolute } from 'node:path'
 import { SOCKET_PATH } from '../../config.ts'
 import { LEVEL_ERROR, LEVELS, parseLevel } from '../../brain/notify-level.ts'
 import { LineConn } from './ipc.ts'
+import { replyResultText } from './protocol.ts'
 import { findClaudePid } from '../../claudepid.ts'
 import { channelCapabilities } from './capabilities.ts'
 import { READ_MESSAGE_TOOL, readMessageTool } from './read-message.ts'
@@ -235,12 +236,8 @@ async function handleReply(args: Record<string, unknown>): Promise<ToolResult> {
     }
   })
 
-  if (!result.ok) return toolResult(`error: ${result.error ?? 'unknown error'}`, true)
-  if (!result.delivered) {
-    return toolResult('not sent: user is at the desk (proactive messages are only delivered when away)')
-  }
-  if (result.messageIds && result.messageIds.length > 0) return toolResult(`sent ${result.messageIds.map((id) => `#${id}`).join(', ')}`)
-  return toolResult('sent')
+  const shown = replyResultText(result)
+  return toolResult(shown.text, shown.isError)
 }
 
 // The router answers at once; it closes the session a moment later, so this tool call can still return.

@@ -6,6 +6,7 @@ import type { PlatformPort } from '../../ports.ts'
 import { x11IdleMs, x11Locked } from './linux-x11.ts'
 import { logindIdleMs, logindState, lookupGraphicalSession, resolveGraphicalSession } from './linux-logind.ts'
 import { Presence } from './presence.ts'
+import { readChecked } from './read-checked.ts'
 import { readResourceMode } from './resource-mode.ts'
 import {
   childPids,
@@ -141,6 +142,7 @@ export function createPlatform(
         return null
       }
     },
+    readChecked,
     pinCpus(cpus) {
       // macOS has no taskset: no pinning there (plan P4).
       if (mac) return

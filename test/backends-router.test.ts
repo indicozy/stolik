@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import type { AcquireResult, Backends } from '../src/router/backends.ts'
 import { resolveProfiles } from '../src/brain/profiles.ts'
 import { NULL_PID_TTL_MS } from '../src/brain/sessions.ts'
-import { releaseSessionBackend } from '../src/router/spawn.ts'
+import { releaseSessionBackend, resumeEnded } from '../src/router/spawn.ts'
 import { sweep } from '../src/router/handlers/timers.ts'
 import { tgChat, tgMsg, tgThread } from '../src/adapters/chat/tg-ids.ts'
 import { newTopic } from '../src/brain/topics.ts'
@@ -128,6 +128,29 @@ test('a refusal sends the reason and the hint to the default profile, and starts
   assert.deepEqual(h.chat.texts(), ['gpu is busy.\nSend /new @claude to use claude instead.'])
   assert.deepEqual(opencodeAgent.startedSessions, [])
   assert.deepEqual(h.agent.startedSessions, [])
+})
+
+// A resume has no message in its start queue: the refusal must still be said (it is the only answer the owner gets).
+test('a resume whose backend refuses says the reason, and the session can be resumed again', async () => {
+  const backends = new FakeBackends()
+  backends.result = { ok: false, reason: 'gpu is busy.' }
+  const profiles = resolveProfiles({
+    defaultAgent: 'claude',
+    backends: { gpu: BACKEND },
+    profiles: { 'pi-local': { engine: 'pi', model: 'qwen', backend: 'gpu', pi: { baseUrl: 'http://127.0.0.1:9/v1', contextWindow: 32768, maxTokens: 4096, apiKeyEnv: null, autoResume: false } } },
+  })
+  const piAgent = new FakeAgent()
+  const h = harness({ piAgent, profiles, backends: backends.asBackends() })
+  await h.router.start()
+  h.agent.trusted.add(STOLIK)
+  h.platform.dirs.add(STOLIK)
+  h.platform.files.set('/state/p1.json', { isFile: true, size: 10 })
+  await resumeEnded(h.router, { id: 'p1', path: '/state/p1.json', cwd: STOLIK, title: 'old work', lastActive: 0, state: 'ended', engine: 'pi' } as never)
+  await flush()
+  assert.deepEqual(h.chat.texts(), ['gpu is busy.\nSend /new @claude to use claude instead.'])
+  assert.equal(h.router.resumingIds.size, 0)
+  assert.equal(h.router.spawns.size, 0)
+  assert.deepEqual(piAgent.startedSessions, [])
 })
 
 test('a failed spawn gives the backend slot back once', async () => {

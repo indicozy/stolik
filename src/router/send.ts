@@ -1,6 +1,6 @@
 // Router outbound: sends to Telegram through each session's outbound ledger, file rules, the message map and its save.
 import { labelOf } from '../brain/sessions.ts'
-import { isAbsolute } from 'node:path'
+import { basename, isAbsolute } from 'node:path'
 import { tmpdir } from 'node:os'
 import { legacyEnvFile, notifyEnvFile, secretsFilePaths } from '../config.ts'
 import type { Kind } from '../adapters/channel/protocol.ts'
@@ -18,6 +18,8 @@ import { ChunkSendError } from '../brain/outbound-queue.ts'
 import { DEFAULT_LEVEL, type NotifyLevel } from '../brain/notify-level.ts'
 import { inTopic, outKindFor, sendTarget } from './topics.ts'
 import { contextStamp } from '../brain/msgmap.ts'
+import { MARK_ROOM } from '../brain/outbox-label.ts'
+import { attachOutbox, openShadow, sayDurable, sendAnswerDurable, type Shadow } from './outbox.ts'
 
 // Realpaths of the secrets files the router reads (the resolved secrets file and the legacy one). A file that does not
 // exist has no realpath, so its path is used as given.
@@ -58,12 +60,13 @@ function sessionRoot(router: Router, s: Session): string | null {
 }
 
 // The file rules for one file: the refuse rules, then in strict mode (config outboundFiles) the folder roots: the session's
-// folder, the attachments folder and the temp folder, all by realpath.
-function fileVerdict(router: Router, s: Session, written: string, real: string): { ok: true } | { ok: false; reason: string } {
+// folder, the attachments folder and the temp folder, all by realpath. Without a session (an outbox row whose session is
+// not registered) there is no session root: the rules are never wider for a session that is only a name on disk.
+function fileVerdict(router: Router, s: Session | null, written: string, real: string): { ok: true } | { ok: false; reason: string } {
   const verdict = fileAllowed(real, router.home, secretFilesOf(router), outboundPlaces(router, written))
   if (!verdict.ok || router.outboundFiles !== 'strict') return verdict
   return strictRootAllowed(real, {
-    session: sessionRoot(router, s),
+    session: s ? sessionRoot(router, s) : null,
     inbox: resolvedOr(router, router.inboxDir),
     temp: resolvedOr(router, tmpdir()),
   })
@@ -76,24 +79,77 @@ export function resolveOutboundFiles(router: Router, files: string[], s: Session
     if (!isAbsolute(f)) return { error: `refused: not an absolute path` }
     const real = router.platform.realpath(f)
     if (!real) return { error: 'refused: file not found' }
-    const st = router.platform.fileInfo(real)
-    if (!st) return { error: 'refused: file not found' }
-    if (!st.isFile) return { error: 'refused: not a regular file' }
-    const cap = router.chat.capabilities.files.maxUploadBytes
-    if (st.size > cap) {
-      // Telegram's wording is unchanged; another app's notice names its own limit.
-      const mb = Math.round(cap / (1024 * 1024))
-      const app = router.chat.capabilities.displayName
-      return { error: `refused: larger than ${mb} MB${app === 'Telegram' ? '' : ` (the ${app} upload limit)`}` }
-    }
-    const verdict = fileVerdict(router, s, f, real)
-    if (!verdict.ok) {
-      router.audit.event({ event: 'refused_file', reason: verdict.reason })
-      return { error: verdict.reason }
-    }
+    const refusal = outboundFileRefusal(router, s, f, real)
+    if (refusal !== null) return { error: refusal }
     paths.push(real)
   }
   return { paths }
+}
+
+// The checks of one file at its realpath: a regular file, under the upload limit, allowed by the file rules of the
+// config as it is now. Null when it may be sent, else the reason; a refusal by the rules is audited. `s` null: no session.
+function outboundFileRefusal(router: Router, s: Session | null, written: string, real: string): string | null {
+  const st = router.platform.fileInfo(real)
+  if (!st) return 'refused: file not found'
+  return factsRefusal(router, st) ?? rulesRefusal(router, s, written, real)
+}
+
+// A regular file under the chat's upload limit, or the reason it is not.
+function factsRefusal(router: Router, st: { isFile: boolean; size: number }): string | null {
+  if (!st.isFile) return 'refused: not a regular file'
+  return st.size > router.chat.capabilities.files.maxUploadBytes ? tooLarge(router) : null
+}
+
+function tooLarge(router: Router): string {
+  // Telegram's wording is unchanged; another app's notice names its own limit.
+  const mb = Math.round(router.chat.capabilities.files.maxUploadBytes / (1024 * 1024))
+  const app = router.chat.capabilities.displayName
+  return `refused: larger than ${mb} MB${app === 'Telegram' ? '' : ` (the ${app} upload limit)`}`
+}
+
+// The file rules, with the audit line of a refusal.
+function rulesRefusal(router: Router, s: Session | null, written: string, real: string): string | null {
+  const verdict = fileVerdict(router, s, written, real)
+  if (verdict.ok) return null
+  router.audit.event({ event: 'refused_file', reason: verdict.reason })
+  return verdict.reason
+}
+
+// A file that failed its checks at the moment of its send. It was not sent, and another try would be refused the same
+// way: the part fails for good.
+export class FileRefused extends Error {
+  constructor(reason: string) {
+    super(reason)
+    this.name = 'FileRefused'
+  }
+}
+
+export const FILE_CHANGED = 'refused: the file is not the one the answer named'
+
+// The bytes of a file an outbox row names, read at the moment of the send: the row can be much older than its send (a
+// retry, a restart), and its path may lead somewhere else by now. The file is opened once and read through that
+// descriptor (PlatformPort.readChecked), so what is checked is what goes out, whatever happens to the path afterwards.
+// The checks are those of resolveOutboundFiles, on the opened file: a regular file under the limit; the stored path, a
+// realpath when it was stored, is still its own realpath and still names the opened file; today's file rules allow it.
+// Throws FileRefused. `s` null: the row's session is not registered, so no session folder widens the rules.
+export function readCheckedFile(router: Router, s: Session | null, stored: string): { data: Uint8Array; name: string } {
+  const changed = (): string => {
+    router.audit.event({ event: 'refused_file', reason: FILE_CHANGED })
+    return FILE_CHANGED
+  }
+  const res = router.platform.readChecked(stored, router.chat.capabilities.files.maxUploadBytes, (f) => {
+    const facts = factsRefusal(router, f)
+    if (facts !== null) return facts
+    if (f.real !== stored || !f.same) return changed()
+    return rulesRefusal(router, s, stored, f.real)
+  })
+  if (res.ok) return { data: res.data, name: basename(stored) }
+  if (res.why === 'refused') throw new FileRefused(res.reason)
+  if (res.why === 'not-found') throw new FileRefused('refused: file not found')
+  if (res.why === 'link') throw new FileRefused(changed())
+  if (res.why === 'not-regular') throw new FileRefused('refused: not a regular file')
+  if (res.why === 'grew') throw new FileRefused(tooLarge(router))
+  throw new FileRefused(`refused: the file could not be read (${res.reason})`)
 }
 
 // The backend every session-bound chat line names (design §4.11).
@@ -108,7 +164,7 @@ export const SESSION_BACKEND = 'claude-code'
 // rows are read back before the first Stop-forward or requested-dedupe check; this call also covers the first send.
 // The prune timer is started by the router at start (core.ts), not here.
 export function attachLedger(router: Router, s: Session): void {
-  s.outbound.attach(router.store, s.key, (msg) => router.logger.log(msg))
+  s.outbound.attach(router.store, s.key, (msg) => router.logger.log(msg), attachOutbox(router, s))
 }
 
 // Returns whether the message was a duplicate of one just sent (nothing was sent then; see DUPLICATE_WINDOW_MS).
@@ -122,9 +178,13 @@ export async function sendForSession(
   source: OutboundSource,
   format: SessionFormat = 'markdown',
   level: NotifyLevel = DEFAULT_LEVEL,
-): Promise<{ deduped: boolean; messageIds: MessageId[] }> {
+): Promise<{ deduped: boolean; messageIds: MessageId[]; queued?: boolean }> {
   attachLedger(router, s)
-  const texts = text.trim() ? formatForSession(labelOf(s), text, router.secrets, format, textLimit(router.chat)) : []
+  if (router.outbox === 'durable') return sendAnswerDurable(router, s, text, kind, paths, source, format, level)
+  // "shadow": this path sends, and the outbox row is written beside it. Room is left in every chunk for the visible id.
+  const shadow = router.outbox === 'shadow'
+  const texts = text.trim() ? formatForSession(labelOf(s), text, router.secrets, format, textLimit(router.chat) - (shadow ? MARK_ROOM : 0)) : []
+  const beside = shadow ? openShadow(router, s, text, kind, paths, source, format, level, texts.length) : undefined
   const parts: Part[] = [
     ...(texts.length > 0 ? [{ kind: 'text', value: texts[0], chunks: texts } as Part] : []),
     ...paths.map((value): Part => ({ kind: 'file', value, photo: isImagePath(value) })),
@@ -138,16 +198,18 @@ export async function sendForSession(
     source,
     parts,
     now: router.clock.now(),
-    deliver: async (part) => {
+    deliver: async (part, index) => {
       try {
         if (part.kind === 'text') {
-          const r = await inTopic(router, s, to, (t) => sendChunkPart(router, s, kind, source, text, part, t, format, level))
+          const r = await inTopic(router, s, to, (t) => sendChunkPart(router, s, kind, source, text, part, t, format, level, beside))
           to = r.to
           return r.value
         }
+        beside?.fileStart(index)
         const r = await inTopic(router, s, to, async (t) => ({ id: await router.chat.sendFile(part.value, part.photo === true, { ...t, level }), t }))
         to = r.to
         const id = r.value.id
+        beside?.fileDone(index, id)
         recordMsg(router, s, id, to.thread ?? null)
         logOutgoing(router, {
           kind,
@@ -162,10 +224,12 @@ export async function sendForSession(
         return id
       } catch (e) {
         if (part.optional) router.logger.debug(`image attach failed for ${part.value}: ${errMsg(e)}`)
+        beside?.failed(e)
         throw e
       }
     },
   })
+  beside?.close(res.ok)
   if (!res.ok) throw new Error(res.error ?? 'send failed')
   if (res.messageIds.length > 0) markSent(s, kind, router.clock.now())
   return { deduped: res.deduped && res.messageIds.length > 0, messageIds: res.messageIds }
@@ -173,7 +237,7 @@ export async function sendForSession(
 
 // The message an answer quotes: the session's pending Telegram message, when this text is the session's answer to it
 // (a response or the end-of-turn text), it is in the same topic, and no answer has quoted it yet. Undefined otherwise.
-function quotedMessage(s: Session, kind: Kind, source: OutboundSource, to: SendTarget): MessageId | undefined {
+export function quotedMessage(s: Session, kind: Kind, source: OutboundSource, to: SendTarget): MessageId | undefined {
   const pending = s.pendingTg
   if (!pending || pending.replied || kind !== 'response') return undefined
   if (source !== 'reply' && source !== 'hook') return undefined
@@ -184,13 +248,16 @@ function quotedMessage(s: Session, kind: Kind, source: OutboundSource, to: SendT
 // The text chunks of one message as one group. A partly sent group keeps only its unsent chunks in the part (the
 // ledger stores that object, so a retry sends the rest). Returns the message ids of all chunks. The first chunk quotes the
 // pending message when quotedMessage says so; once it has gone out, that message counts as answered.
-async function sendChunkPart(router: Router, s: Session, kind: Kind, source: OutboundSource, text: string, part: Part, to: SendTarget, format: SessionFormat, level: NotifyLevel): Promise<MessageId[]> {
+// `beside` (config outbox "shadow"): the chunks go to the chat with their visible ids, and each one is recorded as it goes.
+// The chat log, the audit line and the unsent rest keep the chunks as they are without the ids.
+async function sendChunkPart(router: Router, s: Session, kind: Kind, source: OutboundSource, text: string, part: Part, to: SendTarget, format: SessionFormat, level: NotifyLevel, beside?: Shadow): Promise<MessageId[]> {
   const chunks = part.chunks ?? [part.value]
+  const marked = beside?.texts(chunks)
   const quote = quotedMessage(s, kind, source, to)
   const sendTo: SendTarget & { replyTo?: MessageId; format?: 'markdown'; level?: NotifyLevel } = { ...to, ...(quote === undefined ? {} : { replyTo: quote }), ...(format === 'markdown' ? { format: 'markdown' as const } : {}), level }
   let ids: MessageId[]
   try {
-    ids = await router.chat.sendChunks(chunks, sendTo)
+    ids = await (marked ? router.chat.sendChunks(marked.texts, { ...sendTo, ...marked.hooks }) : router.chat.sendChunks(chunks, sendTo))
   } catch (e) {
     if (e instanceof ChunkSendError) {
       if (quote !== undefined && e.sentIds.length > 0 && s.pendingTg) s.pendingTg.replied = true
@@ -259,8 +326,26 @@ export function recordMsg(router: Router, s: Session, messageId: MessageId, thre
 
 // A plain message. General (or the owner's DM) unless `to` names a topic: replies to a message pass its thread.
 // `level` is the message's notification level (default: it pings).
-export async function say(router: Router, text: string, replyTo?: MessageId, to: SendTarget = {}, rows?: Rows, level: NotifyLevel = DEFAULT_LEVEL): Promise<void> {
+// `klass` 'must-see' (a refusal, a waiting line, a start that failed): with config outbox "durable" the text goes through
+// the outbox and is tried again while the chat is down. A message with buttons is always sent directly.
+export async function say(
+  router: Router, text: string, replyTo?: MessageId, to: SendTarget = {}, rows?: Rows, level: NotifyLevel = DEFAULT_LEVEL,
+  klass: 'must-see' | 'best-effort' = 'best-effort',
+): Promise<void> {
+  if (klass === 'must-see' && !rows && router.outbox === 'durable') {
+    try {
+      return await sayDurable(router, text, replyTo, to, level)
+    } catch (e) {
+      // The store refused the row: the direct send is what is left.
+      router.logger.log(`outbox: notice not stored: ${errMsg(e)}`)
+    }
+  }
   await sayChecked(router, text, replyTo, to, rows, level)
+}
+
+// say for what the owner must see (see say, `klass`).
+export function sayMustSee(router: Router, text: string, replyTo?: MessageId, to: SendTarget = {}, level: NotifyLevel = DEFAULT_LEVEL): Promise<void> {
+  return say(router, text, replyTo, to, undefined, level, 'must-see')
 }
 
 // Like say, and true when the text went out. A notice that did not go out is not counted as told.

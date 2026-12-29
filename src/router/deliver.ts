@@ -18,7 +18,7 @@ import { WAIT_DOWNLOAD, WAIT_HELD, WAIT_NOT_CONNECTED, WAIT_TRANSCRIPTION } from
 import { keepFailed } from './keep.ts'
 import { askOwner } from './handlers/late.ts'
 import { flowOf, noteProblem, sessionRef, settle, settleNotDelivered } from './outcome.ts'
-import { SESSION_BACKEND, say, traceInbound } from './send.ts'
+import { SESSION_BACKEND, say, sayMustSee, traceInbound } from './send.ts'
 import { inboundTarget, sendTarget } from './topics.ts'
 import { MAX_INBOUND_BYTES, notConnected, metaSafe, type Prepared } from './shared.ts'
 import { FORWARD_PREFIX, markInbound, sanitizeFileName, pushHistory, turnBusy, type Session } from './state.ts'
@@ -27,6 +27,7 @@ import { advance, track } from './reactions.ts'
 import type { MessageId } from '../brain/chat-types.ts'
 import { contextStamp } from '../brain/msgmap.ts'
 import { chatId, labelOf } from '../brain/sessions.ts'
+import { labelPrefixLength } from '../brain/outbox-label.ts'
 
 // The message id in the channel protocol meta: Telegram's own number ("tg:123" gives "123"), and the old negative number
 // for an e2e id (ringNum in the Telegram adapter). An id of another platform has no number: the id string itself.
@@ -168,7 +169,7 @@ async function download(router: Router, fileRef: string | undefined, dest: strin
 async function failedDownload(router: Router, m: Inbound, e: unknown): Promise<void> {
   emit('warn', 'download', `download failed: ${errMsg(e)}`)
   noteProblem(m, 'download failed')
-  await say(router, `download failed: ${errMsg(e)}`, m.messageId, inboundTarget(router, m))
+  await sayMustSee(router, `download failed: ${errMsg(e)}`, m.messageId, inboundTarget(router, m))
 }
 
 // An album (several files sent as one message): every file is downloaded; the body names them all.
@@ -233,7 +234,7 @@ export async function mediaBody(router: Router, m: Inbound, routed: string, meta
         kept = await keepFailed(router, m, WAIT_TRANSCRIPTION, `Could not transcribe: ${errMsg(e)}.`)
         if (kept) return null
         noteProblem(m, 'transcription failed')
-        await say(router, `transcription failed: ${errMsg(e)}`, m.messageId, inboundTarget(router, m))
+        await sayMustSee(router, `transcription failed: ${errMsg(e)}`, m.messageId, inboundTarget(router, m))
         return null
       } finally {
         // The transcript is all that goes on; the note path downloads the file again if it needs it.
@@ -294,8 +295,10 @@ function isOwnReply(router: Router, s: Session, m: Inbound): boolean {
 // `[name] ` ones, which messages sent before keep), cut to SHORT_QUOTE_MAX.
 function shortQuoteText(text: string, own: Pick<Session, 'name' | 'backendSessionId'>): string {
   const dotted = own.backendSessionId ? [`[${own.name}·${chatId(own.backendSessionId)}] `] : []
+  // With the outbox on, the label also carries the id of the message (`[label-x7q] `): it is not part of the quote.
+  const marked = labelPrefixLength(text, [labelOf(own), ...(own.backendSessionId ? [`${own.name}·${chatId(own.backendSessionId)}`] : []), own.name])
   const prefix = [`[${labelOf(own)}] `, ...dotted, `[${own.name}] `].find((p) => text.startsWith(p)) ?? ''
-  const body = text.slice(prefix.length)
+  const body = text.slice(Math.max(marked, prefix.length))
   const chars = Array.from(body)
   return chars.length > SHORT_QUOTE_MAX ? `${chars.slice(0, SHORT_QUOTE_MAX).join('')}…` : body
 }

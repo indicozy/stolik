@@ -109,7 +109,9 @@ const KEYBOARD_STRIP_MAX = 100
 // The message ids of the live late buttons. A failed read is logged, and then every keyboard is stripped as before.
 function liveLateIds(router: Router): Set<string> {
   try {
-    const ids = (router.intake?.messages.liveButtons('late') ?? []).flatMap((b) => (b.messageId === null ? [] : [String(b.messageId)]))
+    const messages = router.intake?.messages
+    // The buttons of an answer that was not sent (outbox-button.ts) work after a restart as well.
+    const ids = [...(messages?.liveButtons('late') ?? []), ...(messages?.liveButtons('outbox') ?? [])].flatMap((b) => (b.messageId === null ? [] : [String(b.messageId)]))
     return new Set(ids)
   } catch (e) {
     router.logger.log(`live late buttons not read: ${errMsg(e)}`)

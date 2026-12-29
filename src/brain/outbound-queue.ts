@@ -95,6 +95,8 @@ type Task = {
   // 429 retries and transient retries used so far.
   attempts: number
   transient: number
+  // The caller tries again by itself (the outbox): a failed run is given back at once. A 429 still pauses the queue.
+  noRetry: boolean
 }
 
 // The tasks of one message (one task for a plain send). Dispatched in order.
@@ -138,7 +140,7 @@ class Lane {
   }
 }
 
-export type SubmitOpts = { priority?: Priority; droppable?: boolean; session?: string }
+export type SubmitOpts = { priority?: Priority; droppable?: boolean; session?: string; noRetry?: boolean }
 
 // A serial, rate-limited, two-class queue. `submit` returns the task's result; a droppable task resolves to undefined
 // without running when the queue is behind (busy, has waiting work, or is paused) or when no token is free.
@@ -188,13 +190,13 @@ export class OutboundQueue {
       return Promise.reject(new Error('outbound queue is full'))
     }
     return new Promise<T>((resolve, reject) => {
-      this.lanes[priority].push({ tasks: [this.task(run, resolve as (v: unknown) => void, reject, droppable)], session })
+      this.lanes[priority].push({ tasks: [this.task(run, resolve as (v: unknown) => void, reject, droppable, opts.noRetry === true)], session })
       this.pump()
     })
   }
 
   // Queues the tasks of one message as a group: dispatched back to back, in order. Returns one promise per task.
-  submitGroup<T>(runs: Array<() => Promise<T>>, opts: { priority?: Priority; session?: string } = {}): Promise<T>[] {
+  submitGroup<T>(runs: Array<() => Promise<T>>, opts: { priority?: Priority; session?: string; noRetry?: boolean } = {}): Promise<T>[] {
     if (runs.length === 0) return []
     const priority = opts.priority ?? 'normal'
     const session = opts.session ?? ''
@@ -206,7 +208,7 @@ export class OutboundQueue {
         res = a as (v: unknown) => void
         rej = b
       })
-      return { p, task: this.task(run, res, rej, false) }
+      return { p, task: this.task(run, res, rej, false, opts.noRetry === true) }
     })
     this.lanes[priority].push({ tasks: parts.map((x) => x.task), session })
     this.pump()
@@ -218,8 +220,9 @@ export class OutboundQueue {
     resolve: (v: unknown) => void,
     reject: (e: unknown) => void,
     droppable: boolean,
+    noRetry = false,
   ): Task {
-    return { run, resolve, reject, droppable, attempts: 0, transient: 0 }
+    return { run, resolve, reject, droppable, attempts: 0, transient: 0, noRetry }
   }
 
   private openTasks(): number {
@@ -300,7 +303,12 @@ export class OutboundQueue {
       (err: unknown) => {
         this.busy = false
         const ra = retryAfterMsOf(err)
-        if (ra !== null && task.attempts < MAX_RETRIES_AFTER_429 && !this.stopping) {
+        if (task.noRetry) {
+          // The pause the chat asked for holds for everything else; this task goes back to its caller, which tries again.
+          if (ra !== null) this.shared.until = Math.max(this.shared.until, this.clock.now() + ra)
+          this.finishHead(lane, group)
+          task.reject(err)
+        } else if (ra !== null && task.attempts < MAX_RETRIES_AFTER_429 && !this.stopping) {
           // Stay at the head: the retry goes first in its group, after the pause.
           task.attempts++
           this.shared.until = Math.max(this.shared.until, this.clock.now() + ra)

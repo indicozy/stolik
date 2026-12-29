@@ -7,7 +7,7 @@ import { isOwnerUser, permissionButtons, redact, type Btn, type Rows } from '../
 import { isE2eCallbackId, isE2eFileId, isE2eId, e2eNum, SYNTHETIC_ID_BASE, type E2e } from '../../router/e2e.ts'
 import { debug, log, errMsg } from '../../router/log.ts'
 import { mdToTelegramHtml } from '../../markdown.ts'
-import { ChatError, type Capabilities, type ChatErrorKind, type ChatEvent, type ChatRef, type ButtonPress, type IntakeFn, type Inbound, type AlbumItem, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type ChatPort, type ChatId, type MessageId, type ThreadId, type UserId } from '../../brain/chat-types.ts'
+import { ChatError, chunkHook, type ChunkHooks, type FileSource, type Capabilities, type ChatErrorKind, type ChatEvent, type ChatRef, type ButtonPress, type IntakeFn, type Inbound, type AlbumItem, type PermKeyboard, type Priority, type ReactKind, type SendTarget, type ChatPort, type ChatId, type MessageId, type ThreadId, type UserId } from '../../brain/chat-types.ts'
 import { TG_PREFIX, isTgId, tgChat, tgGroupLink, tgMsg, tgNum, tgThread, tgUser } from './tg-ids.ts'
 import { ChunkSendError, RATE_CAPACITY, RATE_PER_MINUTE } from '../../brain/outbound-queue.ts'
 import type { Verdict } from '../../brain/pairing.ts'
@@ -628,19 +628,20 @@ export class Telegram implements ChatPort {
   // ChunkSendError listing the chunks already sent.
   async sendChunks(
     texts: readonly string[],
-    opts: { silent?: boolean; priority?: Priority; replyTo?: MessageId; rows?: Rows; format?: 'markdown' } & SendTarget = {},
+    opts: { silent?: boolean; priority?: Priority; replyTo?: MessageId; rows?: Rows; format?: 'markdown' } & SendTarget & ChunkHooks = {},
   ): Promise<MessageId[]> {
-    const { priority: _priority, replyTo, rows, ...rest } = opts
+    const { priority: _priority, replyTo, rows, onChunkStart, onChunkSent, ...rest } = opts
     const ids: MessageId[] = []
     for (let i = 0; i < texts.length; i++) {
       try {
-        ids.push(
-          await this.sendText(texts[i], {
-            ...rest,
-            ...(i === 0 && replyTo !== undefined ? { replyTo } : {}),
-            ...(i === texts.length - 1 && rows ? { rows } : {}),
-          }),
-        )
+        chunkHook(onChunkStart && (() => onChunkStart(i)))
+        const id = await this.sendText(texts[i], {
+          ...rest,
+          ...(i === 0 && replyTo !== undefined ? { replyTo } : {}),
+          ...(i === texts.length - 1 && rows ? { rows } : {}),
+        })
+        ids.push(id)
+        chunkHook(onChunkSent && (() => onChunkSent(i, id)))
       } catch (e) {
         throw new ChunkSendError(e, ids)
       }
@@ -655,11 +656,14 @@ export class Telegram implements ChatPort {
 
   // A photo goes as a photo when Telegram takes it that way; a large image, a GIF, or a photo Telegram refuses goes as
   // a document. Uploads use the longer-bounded client.
-  async sendFile(path: string, asPhoto: boolean, target: SendTarget & { silent?: boolean } = {}): Promise<MessageId> {
-    const input = new InputFile(path)
+  async sendFile(path: string, asPhoto: boolean, target: SendTarget & { silent?: boolean } & FileSource = {}): Promise<MessageId> {
+    // Bytes the caller checked (from the queue, or loaded here when no queue is around this port): they are what goes
+    // up, as a photo and as the document after a refused photo, and the path is not opened. Without them: the path.
+    const content = target.content ?? target.load?.()
+    const input = content ? new InputFile(content.data, content.name) : new InputFile(path)
     const extra = { message_thread_id: threadNum(target.thread), disable_notification: target.silent ? true : undefined }
     const chat = this.chatFor(target)
-    const size = (await stat(path)).size
+    const size = content ? content.data.byteLength : (await stat(path)).size
     let msg: { message_id: number }
     const asDocument = (): ReturnType<Api['sendDocument']> => boundary(this.uploads.sendDocument(chat, input, extra))
     if (!asPhoto || size > PHOTO_MAX_BYTES || /\.gif$/i.test(path)) {
