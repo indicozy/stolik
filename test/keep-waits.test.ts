@@ -66,10 +66,13 @@ class GateAddons implements AddonsPort {
 
 async function run(s: MessagesStore, opts: { mode?: IntakeMode; harness?: Partial<HarnessOpts>; transcript?: () => Promise<string> } = {}) {
   let now = (): number => 0
-  const intake = makeIntake(s, { now: () => now(), log: storeLog, notice: () => {}, alert: () => {}, fatal: () => {} }, opts.mode ?? 'keep')
+  let locked = (): boolean => false
+  const intake = makeIntake(s, { now: () => now(), log: storeLog, notice: () => {}, alert: () => {}, fatal: () => {}, locked: () => locked() }, opts.mode ?? 'keep')
   const ml = { transcribe: opts.transcript ?? (async () => ''), close: () => {} }
   const h = harness({ intake, ml, ...opts.harness })
   now = () => h.clock.now()
+  // As app.ts does: the lock of the router, and the stored one before the router has started.
+  locked = () => h.router.locked || (opts.harness?.store?.isLocked() ?? false)
   h.platform.dirs.add(PROJ)
   h.agent.trusted.add(PROJ)
   // Each update has its own key, as in the real chat: two edits of one message are two updates.
@@ -491,6 +494,76 @@ test('an edit between the tap on the locked question and the hand-over: the appr
   const askedAbout = said(h, 'the edit was not put into it') === 1
   assert.ok(corrected || askedAbout, JSON.stringify([got(h), h.chat.texts()]))
   assert.ok(!got(h).includes('B') || corrected)
+})
+
+// The mark is written with the row, so a message of a lock is known as one however late it is handled.
+type Fn = { inboundFn: (m: unknown) => Promise<void> }
+
+test('a message of the lock that the router died on before it handled it, started again unlocked: asked, not delivered; Send now delivers it once', async () => {
+  const s = newStore()
+  const first = await run(s)
+  setLocked(first.router, true, 'test')
+  ;(first.chat as unknown as Fn).inboundFn = async () => {}
+  await text(first, 'hello', 10)
+  assert.equal(row(s, 10)?.state, 'received')
+
+  const h = await run(s)
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS + 2 * SWEEP_MS)
+  assert.deepEqual(got(h), [], 'not delivered by itself')
+  assert.equal(row(s, 10)?.reason, 'locked')
+  assert.equal(lockedAsks(h).length, 1, JSON.stringify(h.chat.texts()))
+  await tap(h, sendNowOf(lockedAsks(h)[0]))
+  await pass(h, 3 * SWEEP_MS)
+  assert.deepEqual(got(h), ['hello'])
+  assert.equal(lockedAsks(h).length, 1)
+})
+
+test('a message of the lock that is still in the queue at the unlock: asked, not delivered; Send now delivers it once', async () => {
+  const s = newStore()
+  const h = await run(s)
+  await connect(h)
+  setLocked(h.router, true, 'test')
+  const chat = h.chat as unknown as Fn
+  const inboundFn = chat.inboundFn
+  let open: () => void = () => {}
+  const held = new Promise<void>(r => { open = r })
+  chat.inboundFn = async m => { await held; return inboundFn(m) }
+  const sent = text(h, 'hello', 10)
+  await flush()
+  chat.inboundFn = inboundFn
+  setLocked(h.router, false, 'test')
+  await flush()
+  open()
+  await sent
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h), [], 'not delivered by itself')
+  assert.equal(row(s, 10)?.reason, 'locked')
+  assert.equal(lockedAsks(h).length, 1, JSON.stringify(h.chat.texts()))
+  await tap(h, sendNowOf(lockedAsks(h)[0]))
+  await pass(h, 3 * SWEEP_MS)
+  assert.deepEqual(got(h), ['hello'])
+})
+
+test('a verdict of the lock that is handled only after the unlock answers nothing and is not kept', async () => {
+  const s = newStore()
+  const h = await withRequest(s)
+  setLocked(h.router, true, 'test')
+  const chat = h.chat as unknown as Fn
+  const inboundFn = chat.inboundFn
+  let open: () => void = () => {}
+  const held = new Promise<void>(r => { open = r })
+  chat.inboundFn = async m => { await held; return inboundFn(m) }
+  const sent = text(h, 'yes abcde', 10)
+  await flush()
+  chat.inboundFn = inboundFn
+  setLocked(h.router, false, 'test')
+  open()
+  await sent
+  await pass(h, 2 * SWEEP_MS)
+  assert.ok(h.router.pending.get('abcde'), 'the request is not answered')
+  assert.equal(row(s, 10)?.state, 'refused')
+  assert.equal(lockedAsks(h).length, 0)
 })
 
 test('a permission verdict typed while locked is refused as today and never replayed', async () => {

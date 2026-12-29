@@ -145,12 +145,13 @@ function openMessageIntake(
   secrets: string[],
   say: (text: string) => void,
   fatal: (reason: string) => void,
+  locked: () => boolean,
 ): Intake | undefined {
   try {
     const store = openIntake(mode, STATE_DIR, { redact: (s) => redact(s, secrets) })
     if (store === null) return undefined
     for (const n of store.notices) say(n)
-    const intake = makeIntake(store, { now: () => Date.now(), log, notice: say, alert: logWarn, fatal }, mode)
+    const intake = makeIntake(store, { now: () => Date.now(), log, notice: say, alert: logWarn, fatal, locked }, mode)
     if (!intake.replays) intake.endOldRows()
     return intake
   } catch (e) {
@@ -334,7 +335,17 @@ export async function buildRouter(cfg: Config, fatal: (reason: string) => void =
         release: (key) => desk.detach(key),
       }
     : undefined
-  const intake = openMessageIntake(tg.inbox, secrets, (text) => void chat.sendText(text).catch((e: unknown) => log(`send failed: ${errMsg(e)}`)), fatal)
+  // Whether the router is locked, for the mark of a message that comes in during a lock: the router's own state once it
+  // runs, and the stored one before that. An error counts as locked: the stricter side.
+  let lockOf: (() => boolean) | null = null
+  const lockedNow = (): boolean => {
+    try {
+      return (lockOf?.() ?? false) || store.isLocked()
+    } catch {
+      return true
+    }
+  }
+  const intake = openMessageIntake(tg.inbox, secrets, (text) => void chat.sendText(text).catch((e: unknown) => log(`send failed: ${errMsg(e)}`)), fatal, lockedNow)
   // On the port itself: the wrappers only carry what goes out.
   if (intake) port.setIntake?.(intake.intake)
   const router: Router = new Router({
@@ -430,6 +441,7 @@ export async function buildRouter(cfg: Config, fatal: (reason: string) => void =
     // The tmux session of a claude pid, for a session that registered after a router restart (see handlers/socket.ts).
     tmuxOfPid: (pid) => tmuxSessionOfPid(pid),
   })
+  lockOf = () => router.locked
   // Pairing (plan 0e): the adapter hands private texts from non-owners to the pairing control; a confirmed sender becomes
   // the owner here and in the adapter, with no restart.
   const pairing = new PairingControl(STATE_DIR, (userId) => {

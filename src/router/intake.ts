@@ -27,6 +27,8 @@ export type IntakeDeps = {
   alert: (text: string) => void
   // Stops the router at once: an update that could not be stored must not be confirmed to the chat app. Called once.
   fatal: (reason: string) => void
+  // Mode "keep": whether the router is locked now. Must be right also before the router has started.
+  locked?: () => boolean
 }
 
 export type Intake = {
@@ -178,8 +180,13 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
     return 'drop'
   }
 
-  function intake(item: IntakeItem): 'handle' | 'drop' {
+  function intake(given: IntakeItem): 'handle' | 'drop' {
     if (broken) return 'drop'
+    // Mode "keep": a message that comes in while the router is locked is marked in the row's first write, so it is known
+    // as one of a lock however late it is handled, also after a kill (handlers/inbound.ts).
+    const item: IntakeItem = mode === 'keep' && given.kind !== 'press' && deps.locked?.() === true
+      ? { ...given, inbound: { ...given.inbound, lockedIn: true } }
+      : given
     const key = item.intakeKey
     let v: IntakeVerdict
     try {

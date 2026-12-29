@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 // The dispatcher of mode "keep" (config inbox): a message whose session cannot take it now waits in the message store, and
 // goes on when the session can take it. One place decides which session a kept message may go to, and in which order.
 //  - A row goes only to the session its target names (findSession), with the rights it was meant for (rightsFit).
@@ -6,6 +5,7 @@ import { createHash } from 'node:crypto'
 //  - Within 10 minutes of its receipt a row goes by itself. After that the owner is asked once (Send now / Drop).
 // A row has one owner: wake takes only rows that wait for a reason in WAKES. A row that waits for its start belongs to the
 // start's queue (spawn.ts) or, after a restart, to its job in replay.ts.
+import { createHash } from 'node:crypto'
 import type { Inbound } from '../brain/chat-types.ts'
 import { isOwnerUser } from '../brain/approvals.ts'
 import { AUTO_DELIVER_MS, mayAutoDeliver } from '../brain/inbox.ts'

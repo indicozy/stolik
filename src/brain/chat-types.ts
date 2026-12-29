@@ -153,10 +153,10 @@ export type Inbound = {
   album?: AlbumItem[]
   // Where the message came from. Required: an adapter always says it.
   chat: ChatRef
-  // The intake rows this update is part of, set by the adapter when the intake handled it. An album has one per file.
   // Mode "keep": the message came in while the router was locked. Kept with the row, so it holds over a restart: such a
-  // message never acts as a permission verdict.
+  // message is not handled before the owner sent it on, and it never acts as a permission verdict.
   lockedIn?: true
+  // The intake rows this update is part of, set by the adapter when the intake handled it. An album has one per file.
   intakeKeys?: string[]
 }
 

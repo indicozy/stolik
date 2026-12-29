@@ -40,7 +40,7 @@ import { MODEL_RE, PROFILE_NAME_RE } from '../../config.ts'
 import { helpText, INBOUND_RATE_LIMIT, INBOUND_RATE_WINDOW_MS, formatList, permissionRefusal, permissionVerdict, resolveMsgRef, resolveProject, chunkText, textLimit, routeInbound, isCommandText, isOwnerUser, liveSummary, type ReplyRef } from '../state.ts'
 import { currentTrace, isTraceCommand } from '../../brain/observe.ts'
 import { errMsg, log } from '../log.ts'
-import { canReceiveNow, findSession, noteQuotaAsked, rightsFit, wake } from '../dispatch.ts'
+import { askLocked, canReceiveNow, findSession, noteQuotaAsked, rightsFit, wake } from '../dispatch.ts'
 import { WAIT_CHOICE, WAIT_LOCKED, WAIT_QUOTA, WAIT_RATE } from '../intake.ts'
 import { keepRow } from '../keep.ts'
 import { olderGoesOn } from '../replay.ts'
@@ -116,6 +116,17 @@ function wakeAfterRate(router: Router): void {
 }
 
 async function handleInbound(router: Router, m: Inbound, replay: boolean): Promise<void> {
+  // Mode "keep": a message that came in during a lock (marked in its row at intake) and that the owner has not sent on is
+  // never handled as a normal message, new or replayed, locked or not: it waits as locked and the owner is asked about it.
+  // This covers one that is handled only after the unlock, and one the router died on.
+  const own = router.intake?.keeps ? router.intake.messages.get(router.intake.rowOf(m.intakeKeys ?? []) ?? -1) : null
+  if (own && (own.payload as Inbound).lockedIn) m.lockedIn = true
+  if (own && m.lockedIn && !own.lateOk && !router.locked) {
+    const verdict = (m.kind === 'text' || m.kind === 'edited') && !m.forwarded && permissionVerdict(m.text) !== null
+    if (verdict || keepRow(router, m, WAIT_LOCKED) === null) return settle(router, m, 'refused', { reason: 'locked' })
+    void askLocked(router).catch((e: unknown) => router.logger.log(`locked messages not asked about: ${errMsg(e)}`))
+    return
+  }
   if (router.locked) {
     // Mode "keep": the owner's message waits for the unlock (the sender was checked before this). Else it is refused.
     // It is never sent on by itself: after the unlock the owner is asked about it (askLocked in dispatch.ts). An approval
