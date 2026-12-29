@@ -248,6 +248,10 @@ export interface MessagesStore {
   outboxOfTurn(sessionKey: string, turn: number): OutboxRow[]
   // The highest turn number a row of that session has, 0 when it has none.
   outboxLastTurn(sessionKey: string): number
+  // Whether a button of kind 'outbox' was ever made for this row: the owner was asked about it.
+  outboxAsked(id: number): boolean
+  // The ids of the failed answers a 'durable' writer left since `since` that the owner was never asked about.
+  outboxUnasked(since: number): number[]
   // Ends, as dropped, the open rows a 'shadow' writer left: the old path sent them or reported them, and no start may
   // send them again. Returns the number of rows ended.
   endShadowRows(now: number): number

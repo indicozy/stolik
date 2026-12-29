@@ -15,7 +15,7 @@ import { isResumeId, PI_STATE_ID_RE, type ResumeItem } from '../brain/resume.ts'
 import { deliver, prepare, send } from './deliver.ts'
 import { errMsg } from './log.ts'
 import { runTraced, warnOrLog } from '../brain/observe.ts'
-import { say, sayStatus } from './send.ts'
+import { say, sayMustSee, sayStatus } from './send.ts'
 import { inboundTarget } from './topics.ts'
 import { dropTopicNext, SPAWN_TIMEOUT_MS, type Prepared, type SpawnQueue } from './shared.ts'
 import { flowOf, logStart, settle, settleNotDelivered } from './outcome.ts'
@@ -139,24 +139,24 @@ export async function spawnFor(
   }
   if (!router.agent.isTrusted(real)) {
     settle(router, m, 'refused', { reason: 'not trusted' })
-    await say(router, `${project} hasn't been trusted yet — open it once at the desk to trust it`, m.messageId, inboundTarget(router, m))
+    await sayMustSee(router, `${project} hasn't been trusted yet — open it once at the desk to trust it`, m.messageId, inboundTarget(router, m))
     return null
   }
   if (runningSpawns(router) >= router.maxSpawnedSessions) {
     settle(router, m, 'refused', { reason: 'session cap' })
-    await say(router, `Not starting ${project}: ${router.maxSpawnedSessions} router-started sessions are already running.`, m.messageId, inboundTarget(router, m))
+    await sayMustSee(router, `Not starting ${project}: ${router.maxSpawnedSessions} router-started sessions are already running.`, m.messageId, inboundTarget(router, m))
     return null
   }
   const profileName = start.profile ?? autoStartProfile(router)
   const profile = router.profiles.profiles.get(profileName)
   if (!profile) {
     settle(router, m, 'refused', { reason: 'no profile' })
-    await say(router, `No profile named ${profileName}.`, m.messageId, inboundTarget(router, m))
+    await sayMustSee(router, `No profile named ${profileName}.`, m.messageId, inboundTarget(router, m))
     return null
   }
   if (!router.hasAgent(profile.engine)) {
     settle(router, m, 'refused', { reason: 'engine' })
-    await say(router, `The ${profile.engine} engine is not available yet.`, m.messageId, inboundTarget(router, m))
+    await sayMustSee(router, `The ${profile.engine} engine is not available yet.`, m.messageId, inboundTarget(router, m))
     return null
   }
   // The queue entry is set before the start (no await in between), so a second message for this folder joins it
@@ -214,7 +214,7 @@ async function admitBackend(router: Router, backend: string, q: SpawnQueue, repl
   const lost = extra === 0 ? '' : extra === 1 ? ' A queued message wasn\'t delivered.' : ` ${extra} queued messages weren't delivered.`
   const def = router.profiles.defaultName
   const hint = def === q.profile ? '' : `\nSend /new @${def} to use ${def} instead.`
-  await say(router, `${result.reason}${lost}${hint}`, replyTo, to)
+  await sayMustSee(router, `${result.reason}${lost}${hint}`, replyTo, to)
   return false
 }
 
@@ -277,7 +277,7 @@ async function failSpawn(
   const n = q.items.length
   const lost = n === 0 ? '' : n === 1 ? " The message wasn't delivered." : ` ${n} messages weren't delivered.`
   const first = q.items[0]?.m
-  await say(router, `${label} didn't start: ${reason}.${lost}${note}${where}`, first?.messageId, first ? inboundTarget(router, first) : {})
+  await sayMustSee(router, `${label} didn't start: ${reason}.${lost}${note}${where}`, first?.messageId, first ? inboundTarget(router, first) : {})
 }
 
 // The command line a start of this queue used (the backend builds it; empty when it has none to show).

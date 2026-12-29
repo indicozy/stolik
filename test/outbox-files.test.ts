@@ -53,7 +53,7 @@ function fileRow(key: string, over: Partial<NewOutbox> = {}): NewOutbox {
   return {
     idemKey: 'k', bodyKey: 'b', source: 'reply', klass: 'answer', turn: 0, inboxId: null, target: {}, replyTo: null, format: null, level: 'default',
     session: { agent: 'claude', name: 'proj', cwd: PROJ, backendSessionId: null, spawnToken: null, key },
-    parts: [{ kind: 'file', path: FILE }], ...over,
+    writer: 'durable', parts: [{ kind: 'file', path: FILE }], ...over,
   }
 }
 
@@ -63,7 +63,7 @@ test('a file swapped for a link to a refused file between the write and the send
   betweenTextAndFile(h, () => h.platform.links.set(FILE, SECRET))
   h.agent.receive(conn, { t: 'reply', reqId: 'r1', text: 'here it is', kind: 'response', files: [FILE] })
   await flush()
-  assert.equal(h.chat.sent.length, 1, 'the text went out')
+  assert.deepEqual(h.chat.sent.map((m) => m.text.replace(/-...\]/, ']')), ['[proj] here it is', `An answer from proj could not be sent: ${FILE_CHANGED}.`], 'the text went out, and the owner is told of the rest')
   assert.deepEqual(h.chat.files, [], 'the file did not')
   assert.equal(result(conn)?.error, FILE_CHANGED)
   assert.deepEqual(refusals(h), [FILE_CHANGED])
@@ -109,6 +109,11 @@ test('strict mode: with no live session a file in the old session folder is refu
     await flush()
     await resumeAtStart(h.router)
     await flush()
+    // With no session the row waits a minute for it (test/outbox-fixes.test.ts), and is judged without it after that.
+    for (let i = 0; !live && i < 13; i++) {
+      h.clock.advance(5000)
+      await flush()
+    }
     assert.equal(h.chat.files.length, live ? 1 : 0, live ? 'the session root allows it' : 'the stored folder is not taken as a root')
     assert.equal(store.outboxGet(1)?.state, live ? 'sent' : 'failed')
     assert.equal(refusals(h).length, live ? 0 : 1)

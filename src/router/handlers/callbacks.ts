@@ -19,6 +19,7 @@ import { parseVoiceCallback } from '../voice-echo.ts'
 import { onVoiceCallback } from '../voice.ts'
 import { onRetiredCd, onStatusButton, parseRetiredCd, parseStatusButton } from './status-button.ts'
 import { onLateCallback, parseLateCallback } from './late.ts'
+import { onOutboxCallback, parseOutboxCallback } from './outbox-button.ts'
 import { onIdleKeepOpen, parseIdleKeepCallback } from '../close.ts'
 
 export async function onCallback(router: Router, cb: ButtonPress): Promise<void> {
@@ -62,6 +63,8 @@ export async function onCallback(router: Router, cb: ButtonPress): Promise<void>
   if (st !== null) return onStatusButton(router, cb, st)
   // The retired [Done, close] button: its taps close nothing.
   if (parseRetiredCd(cb.data)) return onRetiredCd(router, cb)
+  const ob = parseOutboxCallback(cb.data)
+  if (ob) return onOutboxCallback(router, cb, ob)
   const late = parseLateCallback(cb.data)
   if (late) return onLateCallback(router, cb, late)
   const parsed = parseCallbackData(cb.data)

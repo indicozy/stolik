@@ -7,6 +7,7 @@ import { onAsk, dropAsk, endAsk, noteAskMessage, onAskResolved } from './ask.ts'
 import { errMsg } from '../log.ts'
 import { outboundKeys } from '../outbound.ts'
 import { resolveOutboundFiles, sendForSession, recordMsg } from '../send.ts'
+import { OutboxFailed, QUEUED_TEXT } from '../outbox.ts'
 import { wireNum } from '../deliver.ts'
 import { parseLevel, LEVEL_ERROR } from '../../brain/notify-level.ts'
 import { ANSWERED_AT_DESK_TEXT, answeredAtDesk, callKey, previewMatches, type CallKey } from '../../brain/posttool.ts'
@@ -23,6 +24,7 @@ import { notifyCrash } from './resume.ts'
 import { detachedSession, markNotification, markPrompt, markStop, notificationText, permissionPromptText, permissionRedacted, firstViewComplete, chatFit, shouldDeliverReply, stopForwardText, SPAWN_FLUSH_DELAY_MS, validSessionId, type PermissionDetails, type Session } from '../state.ts'
 import type { RecentPerm } from '../shared.ts'
 import type { Router } from '../core.ts'
+import { isQuiet } from '../core.ts'
 import { UNKNOWN_AWAY_NOTE } from '../../brain/away.ts'
 
 // A reply longer than this is cut, with a notice. The Telegram chunker would split it anyway; this bounds the work (finding 13).
@@ -190,7 +192,7 @@ function onCloseSession(router: Router, conn: SocketConn, msg: ChClose): void {
 }
 
 export async function onReply(router: Router, conn: SocketConn, msg: ChReply): Promise<void> {
-  const reply = (r: { ok: boolean; delivered: boolean; error?: string; messageIds?: string[] }) =>
+  const reply = (r: { ok: boolean; delivered: boolean; error?: string; messageIds?: string[]; queued?: boolean }) =>
     conn.send({ t: 'reply_result', reqId: msg.reqId, ...r })
   const s = router.connSession.get(conn)
   if (!s) return reply({ ok: false, delivered: false, error: 'channel not registered with the router' })
@@ -208,6 +210,9 @@ export async function onReply(router: Router, conn: SocketConn, msg: ChReply): P
     if ('error' in out) return reply({ ok: false, delivered: false, error: out.error })
     const sent = await sendForSession(router, s, text, kind, out.paths, 'reply', 'markdown', level)
     if (sent.deduped) return reply({ ok: false, delivered: false, error: 'not sent: an identical message was already sent in this turn' })
+    // Stored and not through yet (config outbox "durable", the chat is down): it goes out by itself. A channel that does
+    // not know `queued` reads this as sent, which keeps the session from sending it again.
+    if (sent.queued) return reply({ ok: true, delivered: true, queued: true })
     if (kind === 'response') noteAnswer(router, s, sent.messageIds)
     reply({ ok: true, delivered: true, messageIds: sent.messageIds.map(wireNum) })
   } catch (e) {
@@ -368,10 +373,13 @@ export async function onTurnEnded(
   let forwarded = false
   if (text) {
     try {
+      // An answer the outbox holds for a later try counts as forwarded.
       noteAnswer(router, s, (await sendForSession(router, s, text, 'response', [], 'hook')).messageIds)
       forwarded = true
     } catch (e) {
-      router.logger.log(`stop forward failed: ${errMsg(e)}`)
+      // A row that failed for good is stored, and the owner has a notice with Try again under it.
+      if (e instanceof OutboxFailed) forwarded = true
+      else router.logger.log(`stop forward failed: ${errMsg(e)}`)
     }
   }
   markStop(s, forwarded, now)
@@ -491,7 +499,12 @@ export async function onNotify(router: Router, conn: SocketConn, msg: NotifyMsg)
       if (s.outbound.hasSentBody(outboundKeys('requested', text, out.paths).bodyKey, now, 'reply')) {
         router.audit.event({ event: 'outbound_dedup', session: s.name, kind: 'requested' })
       } else {
-        await sendForSession(router, s, text, 'requested', out.paths, 'notify', msg.plain === true ? 'plain' : 'markdown', level)
+        const sent = await sendForSession(router, s, text, 'requested', out.paths, 'notify', msg.plain === true ? 'plain' : 'markdown', level)
+        if (sent.queued) {
+          // tg-notify reports this and stops: it sends directly only when the router gave no answer at all.
+          conn.send({ t: 'ok', delivered: false, error: QUEUED_TEXT })
+          return
+        }
       }
       conn.send({ t: 'ok', delivered: true })
     }
@@ -514,9 +527,13 @@ export function onCtl(router: Router, conn: SocketConn, msg: { cmd?: unknown; us
 }
 
 // What `status` adds to the reply. busy counts what a restart would cut off: permission prompts and asks (their buttons
-// die), starts in progress, sends queued or in flight, and inbound messages still being handled.
+// die), starts in progress, sends queued or in flight, and inbound messages still being handled. quiet and busyWhy are
+// the router's own answer to "may I be restarted now" (core.ts isQuiet).
 export function statusFields(router: Router): Record<string, unknown> {
+  const { quiet, why } = isQuiet(router)
   return {
+    quiet,
+    busyWhy: why,
     build: router.build,
     pid: process.pid,
     ready: router.ready,

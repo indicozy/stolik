@@ -774,6 +774,15 @@ class Messages implements MessagesStore {
     return Number(r?.n ?? 0)
   }
 
+  outboxAsked(id: number): boolean {
+    return this.db.prepare("SELECT 1 FROM buttons WHERE kind = 'outbox' AND outbox_id = ? LIMIT 1").get(id) !== undefined
+  }
+
+  outboxUnasked(since: number): number[] {
+    return this.db.prepare(`SELECT id FROM outbox o WHERE state = 'failed' AND writer = 'durable' AND klass = 'answer' AND settled_at >= ?
+        AND NOT EXISTS (SELECT 1 FROM buttons b WHERE b.kind = 'outbox' AND b.outbox_id = o.id) ORDER BY id`).all(since).map((r) => Number(r.id))
+  }
+
   endShadowRows(now: number): number {
     return this.write(now, () => Number(this.db.prepare(
       "UPDATE outbox SET state = 'dropped', settled_at = ?, next_try_at = NULL WHERE settled_at IS NULL AND writer = 'shadow'").run(now).changes))

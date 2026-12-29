@@ -288,3 +288,57 @@ test('a signal ends the update only before the router is stopped: from the stop 
   assert.deepEqual(held, [['build', false], ['stop', true], ['start', true]])
   assert.equal(process.listenerCount('SIGINT'), base, 'released at the end')
 })
+
+// ---------- the router's own word: status `quiet` and `busyWhy` ----------
+
+// The world's status with the fields of a router that knows isQuiet: not quiet for the first `polls` answers.
+function saysBusy(w: ReturnType<typeof world>, polls: number, why = 'proj is working on a message from the phone'): UpdateDeps {
+  let n = 0
+  return {
+    ...w.deps,
+    status: async () => {
+      const r = await w.deps.status()
+      if (r === null) return null
+      const busy = n++ < polls
+      return { ...r, quiet: !busy, busyWhy: busy ? why : '' }
+    },
+  }
+}
+
+test('update: a router that says it is not quiet is waited for, though its counts are zero; the reason is printed once', async () => {
+  const w = world()
+  const code = await runUpdate(base, saysBusy(w, 3))
+  assert.equal(code, 0, w.err.join('\n'))
+  assert.deepEqual(w.calls, ['stop', 'start'])
+  assert.deepEqual(w.out.filter((l) => l.startsWith('waiting')), ['waiting: proj is working on a message from the phone'])
+})
+
+test('update: when the wait ends it stops as before, with the reason, and names --now', async () => {
+  const w = world()
+  const code = await runUpdate({ ...base, waitMin: 5 }, saysBusy(w, Number.POSITIVE_INFINITY))
+  assert.equal(code, 3)
+  assert.deepEqual(w.calls, [], 'the unit is not stopped')
+  assert.equal(w.liveBuild(), OLD)
+  assert.equal(w.has('dist.next'), false)
+  assert.deepEqual(w.err.filter((l) => /still busy/.test(l)), [
+    'the router is still busy after 5 min: proj is working on a message from the phone. Nothing was changed. Try again later, or run: stolik update --now',
+  ])
+})
+
+test('update: a status reply without `quiet` (the router of before) is judged by its counts alone, as before', async () => {
+  const w = world({ busy: [1, 1, 0, 0] })
+  const code = await runUpdate(base, w.deps)
+  assert.equal(code, 0, w.err.join('\n'))
+  assert.deepEqual(w.out.filter((l) => l.startsWith('waiting')), [])
+  const forever = world({ busyForever: true })
+  assert.equal(await runUpdate({ ...base, waitMin: 1 }, forever.deps), 3)
+  assert.deepEqual(forever.err.filter((l) => /still busy/.test(l)), [
+    'the router is still busy after 1 min: 1 prompt, 0 asks, 0 spawns, 0 outbound messages, 0 inbound messages. Nothing was changed. Try again later, or run: stolik update --now',
+  ])
+})
+
+test('update: quiet by its own word and busy by the counts still waits (an open prompt)', async () => {
+  const w = world({ busy: [1, 0, 0] })
+  assert.equal(await runUpdate(base, saysBusy(w, 0)), 0)
+  assert.deepEqual(w.calls, ['stop', 'start'])
+})

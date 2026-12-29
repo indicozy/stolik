@@ -19,7 +19,7 @@ import { DEFAULT_LEVEL, type NotifyLevel } from '../brain/notify-level.ts'
 import { inTopic, outKindFor, sendTarget } from './topics.ts'
 import { contextStamp } from '../brain/msgmap.ts'
 import { MARK_ROOM } from '../brain/outbox-label.ts'
-import { attachOutbox, openShadow, sendAnswerDurable, type Shadow } from './outbox.ts'
+import { attachOutbox, openShadow, sayDurable, sendAnswerDurable, type Shadow } from './outbox.ts'
 
 // Realpaths of the secrets files the router reads (the resolved secrets file and the legacy one). A file that does not
 // exist has no realpath, so its path is used as given.
@@ -178,7 +178,7 @@ export async function sendForSession(
   source: OutboundSource,
   format: SessionFormat = 'markdown',
   level: NotifyLevel = DEFAULT_LEVEL,
-): Promise<{ deduped: boolean; messageIds: MessageId[] }> {
+): Promise<{ deduped: boolean; messageIds: MessageId[]; queued?: boolean }> {
   attachLedger(router, s)
   if (router.outbox === 'durable') return sendAnswerDurable(router, s, text, kind, paths, source, format, level)
   // "shadow": this path sends, and the outbox row is written beside it. Room is left in every chunk for the visible id.
@@ -326,8 +326,26 @@ export function recordMsg(router: Router, s: Session, messageId: MessageId, thre
 
 // A plain message. General (or the owner's DM) unless `to` names a topic: replies to a message pass its thread.
 // `level` is the message's notification level (default: it pings).
-export async function say(router: Router, text: string, replyTo?: MessageId, to: SendTarget = {}, rows?: Rows, level: NotifyLevel = DEFAULT_LEVEL): Promise<void> {
+// `klass` 'must-see' (a refusal, a waiting line, a start that failed): with config outbox "durable" the text goes through
+// the outbox and is tried again while the chat is down. A message with buttons is always sent directly.
+export async function say(
+  router: Router, text: string, replyTo?: MessageId, to: SendTarget = {}, rows?: Rows, level: NotifyLevel = DEFAULT_LEVEL,
+  klass: 'must-see' | 'best-effort' = 'best-effort',
+): Promise<void> {
+  if (klass === 'must-see' && !rows && router.outbox === 'durable') {
+    try {
+      return await sayDurable(router, text, replyTo, to, level)
+    } catch (e) {
+      // The store refused the row: the direct send is what is left.
+      router.logger.log(`outbox: notice not stored: ${errMsg(e)}`)
+    }
+  }
   await sayChecked(router, text, replyTo, to, rows, level)
+}
+
+// say for what the owner must see (see say, `klass`).
+export function sayMustSee(router: Router, text: string, replyTo?: MessageId, to: SendTarget = {}, level: NotifyLevel = DEFAULT_LEVEL): Promise<void> {
+  return say(router, text, replyTo, to, undefined, level, 'must-see')
 }
 
 // Like say, and true when the text went out. A notice that did not go out is not counted as told.

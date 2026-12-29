@@ -15,7 +15,8 @@ export type ChPermReq = { t: 'permission_request'; request_id: string; tool_name
 // router -> channel server
 export type RtRegistered = { t: 'registered'; name: string }
 // messageIds: the ids of the messages sent, in the wire form the channel shows (wireNum), in order. Absent when nothing was sent.
-export type RtReplyResult = { t: 'reply_result'; reqId: string; ok: boolean; delivered: boolean; error?: string; messageIds?: string[] }
+// `queued`: the router holds the message and sends it by itself when the chat is back (config outbox "durable").
+export type RtReplyResult = { t: 'reply_result'; reqId: string; ok: boolean; delivered: boolean; error?: string; messageIds?: string[]; queued?: boolean }
 export type RtCloseResult = { t: 'close_result'; reqId: string; ok: boolean; error?: string }
 export type RtInbound = { t: 'inbound'; content: string; meta: Record<string, string> }
 export type RtPermission = { t: 'permission'; request_id: string; behavior: 'allow' | 'deny' }
@@ -35,3 +36,15 @@ export type AskMsg = { t: 'ask'; claudePid: number | null; cwd: string; tool_nam
 export type AskResolvedMsg = { t: 'ask_resolved'; raceId: string; verdict: string }
 export type AskDecision = { behavior: 'allow'; updatedInput: unknown } | { behavior: 'deny'; message: string }
 export type AskResult = { t: 'ask_result'; decision?: AskDecision }
+
+// What the session reads when the router has stored a message and could not send it yet.
+export const QUEUED_TEXT = 'queued: the chat is not reachable now; it will be sent by itself. Do not send it again.'
+
+// The result of the `reply` tool as the session reads it.
+export function replyResultText(result: RtReplyResult): { text: string; isError: boolean } {
+  if (!result.ok) return { text: `error: ${result.error ?? 'unknown error'}`, isError: true }
+  if (!result.delivered) return { text: 'not sent: user is at the desk (proactive messages are only delivered when away)', isError: false }
+  if (result.queued) return { text: QUEUED_TEXT, isError: false }
+  if (result.messageIds && result.messageIds.length > 0) return { text: `sent ${result.messageIds.map((id) => `#${id}`).join(', ')}`, isError: false }
+  return { text: 'sent', isError: false }
+}

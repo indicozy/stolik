@@ -13,19 +13,21 @@ const MARK = `[${CHAT_ID_ALPHABET}]{3}`
 // The text that goes to the chat: `[label] text` becomes `[label-mark] text`, with the repeat note after the label when
 // an earlier send may have arrived. `heads` are the labels the body may start with (`[name-id]`, `[name]`). A body with
 // none of them (a notice) shows no mark; a repeat is still said, at its start.
-export function wireText(body: string, heads: readonly string[], mark: string | null, repeat: boolean): string {
+// `delayedMin`: the message goes out that many minutes late, and says so first ("(delayed 5 min)").
+export function wireText(body: string, heads: readonly string[], mark: string | null, repeat: boolean, delayedMin: number | null = null): string {
+  const notes = `${delayedMin === null ? '' : `(delayed ${delayedMin} min) `}${repeat ? `${REPEAT_NOTE} ` : ''}`
   const head = heads.find((h) => body.startsWith(`[${h}]`))
-  if (head === undefined) return repeat ? `${REPEAT_NOTE} ${body}` : body
+  if (head === undefined) return `${notes}${body}`
   const rest = body.slice(head.length + 2)
-  return `[${head}${mark === null ? '' : `-${mark}`}]${repeat ? ` ${REPEAT_NOTE}` : ''}${rest}`
+  return `[${head}${mark === null ? '' : `-${mark}`}]${notes ? ` ${notes.trimEnd()}` : ''}${rest}`
 }
 
 // The length of what stands before the text in a message of a session with one of these labels: `[label] ` or
-// `[label-mark] `, and the repeat note when it follows. 0 when the text starts with none of them.
+// `[label-mark] `, and the notes of a delay and of a repeat when they follow. 0 when the text starts with none of them.
 export function labelPrefixLength(text: string, heads: readonly string[]): number {
   for (const h of heads) {
     if (!text.startsWith(`[${h}`)) continue
-    const m = new RegExp(`^(?:-${MARK})?\\] (?:\\(possible repeat\\) )?`).exec(text.slice(h.length + 1))
+    const m = new RegExp(`^(?:-${MARK})?\\] (?:\\(delayed \\d+ min\\) )?(?:\\(possible repeat\\) )?`).exec(text.slice(h.length + 1))
     if (m) return h.length + 1 + m[0].length
   }
   return 0

@@ -20,7 +20,7 @@ import { onInbound } from './handlers/inbound.ts'
 import { askOwner } from './handlers/late.ts'
 import { openInbound, settle, settleNotDelivered } from './outcome.ts'
 import { spawnFor } from './spawn.ts'
-import { say } from './send.ts'
+import { say, sayMustSee } from './send.ts'
 import { LOCK_TEXT, SPAWN_TIMEOUT_MS } from './shared.ts'
 import { hasDeliverableBody, SPAWN_FLUSH_DELAY_MS } from './state.ts'
 import { inboundTarget } from './topics.ts'
@@ -168,7 +168,7 @@ export async function handleOrReplay(router: Router, m: Inbound): Promise<void> 
     return goLate(router, m, job.row).catch((e: unknown) => {
       router.logger.log(`late message not sent: ${errMsg(e)}`)
       // The router's finally settles the row, so the owner is told under the message.
-      return say(router, `This could not be sent on: ${errMsg(e)}. Send it again.`, m.messageId, inboundTarget(router, m))
+      return sayMustSee(router, `This could not be sent on: ${errMsg(e)}. Send it again.`, m.messageId, inboundTarget(router, m))
     })
   }
   await until(router, () => router.clock.now() - state.startedAt >= SESSIONS_BACK_MS)
@@ -322,7 +322,7 @@ async function awaitStart(router: Router, state: State, m: Inbound, row: InboxRo
 // An error in an awaited or repeat job is logged and said under its message, as a late message's is.
 function jobFailed(router: Router, m: Inbound, e: unknown): Promise<void> {
   router.logger.log(`message not sent after the restart: ${errMsg(e)}`)
-  return say(router, `This could not be sent on: ${errMsg(e)}. Send it again.`, m.messageId, inboundTarget(router, m))
+  return sayMustSee(router, `This could not be sent on: ${errMsg(e)}. Send it again.`, m.messageId, inboundTarget(router, m))
 }
 
 // The row counts as asked once the message is out, so a restart in between tells the owner again rather than never.

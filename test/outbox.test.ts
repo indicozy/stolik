@@ -152,6 +152,19 @@ for (const mode of ['shadow', 'durable'] as const) {
     reply(x, 'r1', LONG)
     await flush()
     assert.equal(x.h.chat.sent.length, 1, 'the first chunk went out before the failure')
+    if (mode === 'durable') {
+      // The outbox tries again by itself, 2 s later: the reply is still waiting and gets the ids of every chunk.
+      assert.deepEqual([rowsOf(x.store)[0].state, resultOf(x.conn, 'r1')], ['pending', undefined])
+      x.h.chat.failChunkIndex = null
+      x.h.clock.advance(2000)
+      await flush()
+      const [row] = rowsOf(x.store)
+      assert.equal(row.state, 'sent')
+      assert.equal(resultOf(x.conn, 'r1')?.ok, true)
+      assert.equal(x.h.chat.sent.length, row.parts.length, 'every chunk exactly once')
+      assert.deepEqual(x.h.chat.sent.map((s) => MARKED.exec(s.text)?.[1]), row.parts.map((p) => p.mark))
+      return
+    }
     assert.match(resultOf(x.conn, 'r1')?.error ?? '', /chunk refused/)
     assert.equal(rowsOf(x.store)[0].state, 'failed')
     reply(x, 'r2', LONG)
@@ -266,6 +279,7 @@ test('durable: at start an unknown part goes out with the repeat note and the sa
         throw new Error('the router is gone')
       }
       a.store.outboxSettle = () => {}
+      a.store.outboxRetry = () => {}
       throw new Error('the router is gone')
     }
     return id
@@ -278,6 +292,7 @@ test('durable: at start an unknown part goes out with the repeat note and the sa
   const store = a.store
   delete (store as Partial<MessagesStore>).partDone
   delete (store as Partial<MessagesStore>).outboxSettle
+  delete (store as Partial<MessagesStore>).outboxRetry
   const b = await started('durable', store)
   assert.deepEqual(await resumeAtStart(b.h.router), { resumed: 1, asked: 0 })
   await flush()
@@ -300,12 +315,12 @@ test('durable: a row over 30 minutes old at start is not sent; it stays open and
   store.enqueue({
     idemKey: 'old', bodyKey: 'old', source: 'reply', klass: 'answer', turn: 0, inboxId: null, target: {}, replyTo: null, format: null, level: 'default',
     session: { agent: 'claude', name: 'proj', cwd: PROJ, backendSessionId: null, spawnToken: null, key: String(s.key) },
-    parts: [{ kind: 'text', body: '[proj] an old answer' }],
+    writer: 'durable', parts: [{ kind: 'text', body: '[proj] an old answer' }],
   }, at - OUTBOX_STALE_MS - 1)
   store.enqueue({
     idemKey: 'young', bodyKey: 'young', source: 'reply', klass: 'answer', turn: 0, inboxId: null, target: {}, replyTo: null, format: null, level: 'default',
     session: { agent: 'claude', name: 'proj', cwd: PROJ, backendSessionId: null, spawnToken: null, key: String(s.key) },
-    parts: [{ kind: 'text', body: '[proj] a young answer' }],
+    writer: 'durable', parts: [{ kind: 'text', body: '[proj] a young answer' }],
   }, at - OUTBOX_STALE_MS + 1000)
   const b = await started('durable', store)
   // An answer given before the chat is connected waits behind the rows of before in its conversation.
@@ -314,7 +329,8 @@ test('durable: a row over 30 minutes old at start is not sent; it stays open and
   assert.equal(b.h.chat.sent.length, 0)
   assert.deepEqual(await resumeAtStart(b.h.router), { resumed: 1, asked: 1 })
   await flush()
-  assert.deepEqual(b.h.chat.sent.map((m) => m.text.replace(/-...\]/, ']')), ['[proj] a young answer', '[proj] a new answer'])
+  // The old row is not sent: the owner is asked about it, with Send / Drop.
+  assert.deepEqual(b.h.chat.sent.map((m) => m.text.replace(/-...\]/, ']')), ['An answer from proj from before the restart was not sent (30 min old).', '[proj] (delayed 29 min) a young answer', '[proj] a new answer'])
   assert.deepEqual(rowsOf(store).map((r) => r.state), ['pending', 'sent', 'sent'])
   assert.equal(resultOf(b.conn, 'r1')?.ok, true)
 })
@@ -377,10 +393,11 @@ test('durable: a chunk whose send was cut off with no result is sent again, in t
   reply(x, 'r1', LONG)
   await flush()
   const [first] = rowsOf(x.store)
-  assert.deepEqual([first.state, first.parts.map((p) => p.state)], ['failed', ['sent', 'unknown', 'pending']])
-  reply(x, 'r2', LONG)
+  assert.deepEqual([first.state, first.parts.map((p) => p.state)], ['pending', ['sent', 'unknown', 'pending']])
+  // The outbox tries the row again by itself.
+  x.h.clock.advance(2000)
   await flush()
-  const second = rowsOf(x.store)[1]
+  const second = rowsOf(x.store)[0]
   assert.equal(second.state, 'sent')
   assert.deepEqual(second.parts.map((p) => p.mark).slice(0, 2), first.parts.map((p) => p.mark).slice(0, 2), 'the ids of the parts that were tried stay')
   const texts = x.h.chat.sent.map((s) => s.text)
@@ -420,7 +437,7 @@ test('durable: when the chat says it is connected, the rows of before the restar
   store.enqueue({
     idemKey: 'k', bodyKey: 'b', source: 'reply', klass: 'answer', turn: 0, inboxId: null, target: {}, replyTo: null, format: null, level: 'default',
     session: { agent: 'claude', name: 'proj', cwd: PROJ, backendSessionId: null, spawnToken: null, key },
-    parts: [{ kind: 'text', body: '[proj] from before' }],
+    writer: 'durable', parts: [{ kind: 'text', body: '[proj] from before' }],
   }, a.h.clock.now())
   const b = setup('durable', store)
   let connected: () => void = () => {}

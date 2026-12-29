@@ -31,7 +31,7 @@ import { parseGeneral, type Prefix } from '../../brain/prefixes.ts'
 import { hasUserProfiles, profileByWord, profilesText } from '../../brain/profiles.ts'
 import { backendStates, backendsCommand } from './backends.ts'
 import { newChatLine } from '../../brain/chatlog.ts'
-import { say, sayStatus } from '../send.ts'
+import { say, sayMustSee, sayStatus } from '../send.ts'
 import { muteOf, setMute } from '../mute.ts'
 import { voiceRawTranscript } from '../voice.ts'
 import { LOCK_TEXT, type Prepared, type SpawnQueue } from '../shared.ts'
@@ -127,7 +127,7 @@ async function handleInbound(router: Router, m: Inbound, replay: boolean): Promi
   if (decision.action === 'use-group') {
     const link = router.chat.homeLink?.()
     const at = link ? `: ${link}` : ''
-    return settleAfter(router, m, 'refused', { reason: 'use_group' }, say(router, `Use the group${at}. Messages here are not routed.`, m.messageId, { dm: true }))
+    return settleAfter(router, m, 'refused', { reason: 'use_group' }, sayMustSee(router, `Use the group${at}. Messages here are not routed.`, m.messageId, { dm: true }))
   }
   // /trace as a reply works in any topic, so it comes before the topic rules.
   if (m.kind === 'text' && isTraceCommand(m.text, m.forwarded)) return settleAfter(router, m, 'command', { reason: 'trace' }, traceCommand(router, m))
@@ -135,7 +135,7 @@ async function handleInbound(router: Router, m: Inbound, replay: boolean): Promi
   // told once (no live session, or a media-only edit).
   if (m.kind === 'edited') return settleAfter(router, m, 'refused', { reason: 'edit' }, handleEdit(router, m))
   if (m.kind === 'unsupported') {
-    return settleAfter(router, m, 'refused', { reason: 'unsupported_kind' }, say(router, `Can't forward ${m.label ?? 'this kind of message'}. Send it as text or a file.`, m.messageId, inboundTarget(router, m)))
+    return settleAfter(router, m, 'refused', { reason: 'unsupported_kind' }, sayMustSee(router, `Can't forward ${m.label ?? 'this kind of message'}. Send it as text or a file.`, m.messageId, inboundTarget(router, m)))
   }
   // A message in a folder topic goes to a session of that folder as it is (no prefixes, no routing). Only the approval
   // verdict, `/new` and the answer to a pending question still apply in a topic.
@@ -148,7 +148,7 @@ async function handleInbound(router: Router, m: Inbound, replay: boolean): Promi
     if (v && pending) {
       if (!isOwnerUser(m.fromId, router.ownerId)) return
       const refusal = permissionRefusal(v.behavior, pending)
-      if (refusal) return settleAfter(router, m, 'refused', { reason: 'permission' }, say(router, refusal, m.messageId, inboundTarget(router, m)))
+      if (refusal) return settleAfter(router, m, 'refused', { reason: 'permission' }, sayMustSee(router, refusal, m.messageId, inboundTarget(router, m)))
       return settleStep(router, m, `command:/${v.behavior}`, 'command', { reason: 'permission' }, () => resolvePermission(router, v.requestId, v.behavior))
     }
   }
@@ -217,7 +217,7 @@ async function handleInbound(router: Router, m: Inbound, replay: boolean): Promi
   })
   switch (route.type) {
     case 'error':
-      return settleAfter(router, m, 'refused', { reason: 'error' }, say(router, route.text, m.messageId))
+      return settleAfter(router, m, 'refused', { reason: 'error' }, sayMustSee(router, route.text, m.messageId))
     case 'command':
       return settleStep(router, m, `command:/${route.cmd}`, 'command', { reason: route.cmd }, () => runCommand(router, route.cmd, m, now, route.arg))
     case 'session':
