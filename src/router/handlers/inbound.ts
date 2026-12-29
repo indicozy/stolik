@@ -522,7 +522,7 @@ async function keepwarmInGeneral(router: Router, m: Inbound, arg: string): Promi
 async function keepwarmRequested(router: Router, s: Session, arg: string, m: Inbound): Promise<void> {
   const to = inboundTarget(router, m)
   const cmd = parseKeepwarmCommand(arg)
-  if (cmd.kind === 'refuse') return say(router, cmd.text, m.messageId, to)
+  if (cmd.kind === 'refuse') return sayMustSee(router, cmd.text, m.messageId, to)
   const tmux = router.tmuxBySession.get(s.key)
   if (s.agent !== 'claude') return say(router, `${s.name} is not a Claude session, so keep-warm does not apply.`, m.messageId, to)
   if (tmux === undefined) return say(router, `${s.name} is not in a terminal stolik can reach, so keep-warm cannot be set.`, m.messageId, to)

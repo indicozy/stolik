@@ -341,21 +341,21 @@ export async function spawnTimeout(router: Router, real: string, armed: SpawnQue
 export async function resumeEnded(router: Router, it: ResumeItem, to: SendTarget = {}): Promise<void> {
   const title = it.title
   const engine: AgentKind = it.engine ?? 'claude'
-  if (engine === 'claude' && !isResumeId(it.id)) return say(router, `Can't resume ${title}: its session id is not valid.`, undefined, to)
-  if (engine === 'pi' && !PI_STATE_ID_RE.test(it.id)) return say(router, `Can't resume ${title}: its state id is not valid.`, undefined, to)
-  if (router.resumingIds.has(it.id)) return say(router, `${title} is already being resumed.`, undefined, to)
+  if (engine === 'claude' && !isResumeId(it.id)) return sayMustSee(router, `Can't resume ${title}: its session id is not valid.`, undefined, to)
+  if (engine === 'pi' && !PI_STATE_ID_RE.test(it.id)) return sayMustSee(router, `Can't resume ${title}: its state id is not valid.`, undefined, to)
+  if (router.resumingIds.has(it.id)) return sayMustSee(router, `${title} is already being resumed.`, undefined, to)
   if (router.platform.fileInfo(it.path) === null) {
-    return say(router, engine === 'pi' ? `Can't resume ${title}: its state is gone.` : `Can't resume ${title}: its transcript is gone.`, undefined, to)
+    return sayMustSee(router, engine === 'pi' ? `Can't resume ${title}: its state is gone.` : `Can't resume ${title}: its transcript is gone.`, undefined, to)
   }
   const real = router.platform.realpath(it.cwd)
-  if (real === null || !router.platform.isDirectory(real)) return say(router, `Can't resume ${title}: its folder ${it.cwd} no longer exists.`, undefined, to)
+  if (real === null || !router.platform.isDirectory(real)) return sayMustSee(router, `Can't resume ${title}: its folder ${it.cwd} no longer exists.`, undefined, to)
   const folder = basename(real)
   if (!router.agent.isTrusted(real)) {
-    return say(router, `${folder} hasn't been trusted yet — open it once at the desk to trust it`, undefined, to)
+    return sayMustSee(router, `${folder} hasn't been trusted yet — open it once at the desk to trust it`, undefined, to)
   }
-  if (router.spawns.has(real)) return say(router, `${folder} is still starting; try again in a moment.`, undefined, to)
+  if (router.spawns.has(real)) return sayMustSee(router, `${folder} is still starting; try again in a moment.`, undefined, to)
   if (runningSpawns(router) >= router.maxSpawnedSessions) {
-    return say(router, `Not resuming ${title}: ${router.maxSpawnedSessions} router-started sessions are already running.`, undefined, to)
+    return sayMustSee(router, `Not resuming ${title}: ${router.maxSpawnedSessions} router-started sessions are already running.`, undefined, to)
   }
   // The profile: Claude always uses 'claude'; pi uses the profile the state ran under when it is a pi one, else the first pi profile.
   let profile: ResolvedProfile | undefined
@@ -365,8 +365,8 @@ export async function resumeEnded(router: Router, it: ResumeItem, to: SendTarget
     const named = it.profile !== undefined ? router.profiles.profiles.get(it.profile) : undefined
     profile = named?.engine === 'pi' ? named : [...router.profiles.profiles.values()].find((p) => p.engine === 'pi')
   }
-  if (!profile) return say(router, `Can't resume ${title}: there is no ${engine} profile.`, undefined, to)
-  if (engine !== 'claude' && !router.hasAgent(engine)) return say(router, `Can't resume ${title}: the ${engine} engine is not available yet.`, undefined, to)
+  if (!profile) return sayMustSee(router, `Can't resume ${title}: there is no ${engine} profile.`, undefined, to)
+  if (engine !== 'claude' && !router.hasAgent(engine)) return sayMustSee(router, `Can't resume ${title}: the ${engine} engine is not available yet.`, undefined, to)
   // The transcript id and the queue entry are reserved before the start (no await in between), as spawnFor does. Both
   // are released when the session registers or the start fails (failSpawn, flushSpawn, admitBackend).
   router.resumingIds.add(it.id)

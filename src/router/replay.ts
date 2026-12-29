@@ -280,7 +280,7 @@ async function refusedNow(router: Router, m: Inbound): Promise<boolean> {
   }
   if (!router.locked) return false
   settle(router, m, 'refused', { reason: 'locked' })
-  await say(router, LOCK_TEXT, m.messageId, inboundTarget(router, m))
+  await sayMustSee(router, LOCK_TEXT, m.messageId, inboundTarget(router, m))
   return true
 }
 

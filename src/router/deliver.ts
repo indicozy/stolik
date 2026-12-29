@@ -15,7 +15,7 @@ import type { StoredFile } from '../brain/messages-types.ts'
 import { crashPoint } from './crashpoint.ts'
 import { WAIT_HELD } from './intake.ts'
 import { noteProblem, sessionRef, settle, settleNotDelivered } from './outcome.ts'
-import { SESSION_BACKEND, say, traceInbound } from './send.ts'
+import { SESSION_BACKEND, say, sayMustSee, traceInbound } from './send.ts'
 import { inboundTarget, sendTarget } from './topics.ts'
 import { MAX_INBOUND_BYTES, notConnected, metaSafe, type Prepared } from './shared.ts'
 import { FORWARD_PREFIX, markInbound, sanitizeFileName, pushHistory, turnBusy, type Session } from './state.ts'
@@ -149,7 +149,7 @@ async function download(router: Router, fileRef: string | undefined, dest: strin
 async function failedDownload(router: Router, m: Inbound, e: unknown): Promise<void> {
   emit('warn', 'download', `download failed: ${errMsg(e)}`)
   noteProblem(m, 'download failed')
-  await say(router, `download failed: ${errMsg(e)}`, m.messageId, inboundTarget(router, m))
+  await sayMustSee(router, `download failed: ${errMsg(e)}`, m.messageId, inboundTarget(router, m))
 }
 
 // An album (several files sent as one message): every file is downloaded; the body names them all.
@@ -203,7 +203,7 @@ export async function mediaBody(router: Router, m: Inbound, routed: string, meta
       } catch (e) {
         emit('warn', 'voice', `transcription failed: ${errMsg(e)}`)
         noteProblem(m, 'transcription failed')
-        await say(router, `transcription failed: ${errMsg(e)}`, m.messageId, inboundTarget(router, m))
+        await sayMustSee(router, `transcription failed: ${errMsg(e)}`, m.messageId, inboundTarget(router, m))
         return null
       } finally {
         // The transcript is all that goes on; the note path downloads the file again if it needs it.

@@ -14,8 +14,9 @@ export function parseOutboxCallback(data: string): OutboxTap | null {
 }
 
 // The caller (callbacks.ts) has checked the lock and the owner. A tap that is not live changes nothing.
-// Drop ends a row that is still open. Try again on a failed row writes a new row that takes over what the failed one
-// had sent; Send on an old row that is still open lets that row go.
+// Drop ends a row that is still open. Try again and Send write a new row that takes over what the old one had sent (an
+// old row that is still open is ended first). The new row is of now: it is tried for 30 minutes like any other, and a
+// router that dies after the tap finds it at its next start.
 export async function onOutboxCallback(router: Router, cb: ButtonPress, tap: OutboxTap): Promise<void> {
   const answer = (t?: string): Promise<void> => router.chat.ackButton(cb.pressId, t).catch(() => {})
   const store = router.intake?.messages
@@ -32,7 +33,7 @@ export async function onOutboxCallback(router: Router, cb: ButtonPress, tap: Out
         if (open) tx.outboxSettle(row.id, 'dropped', now)
         return
       }
-      if (open) return
+      if (open) tx.outboxSettle(row.id, 'failed', now)
       tx.enqueue(
         {
           idemKey: row.idemKey, bodyKey: row.bodyKey, source: row.source, klass: row.klass, session: row.session, turn: row.turn, inboxId: row.inboxId,

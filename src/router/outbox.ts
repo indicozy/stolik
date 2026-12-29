@@ -252,7 +252,11 @@ function recover(router: Router, st: State): void {
     if (n > 0) router.logger.log(`outbox: ${n} part(s) were on their way when the router stopped; they go out again as possible repeats`)
     for (const r of storeOf(router).outboxOpen(Number.MAX_SAFE_INTEGER)) {
       if (r.writer !== 'durable') st.held.add(r.id)
-      else if (now - r.createdAt > OUTBOX_STALE_MS) {
+      else if (now - r.createdAt > OUTBOX_STALE_MS && r.klass !== 'answer') {
+        // A notice that old says nothing true any more, and the owner is not asked about a notice.
+        storeOf(router).outboxSettle(r.id, 'dropped', now)
+        router.logger.log(`outbox: a notice of before the restart was too old to send and is dropped (row ${r.id})`)
+      } else if (now - r.createdAt > OUTBOX_STALE_MS) {
         st.held.add(r.id)
         st.stale.add(r.id)
       } else st.before.add(r.id)
@@ -613,7 +617,7 @@ async function askPending(router: Router, st: State): Promise<void> {
 }
 
 // After a tap on the buttons of a row (handlers/outbox-button.ts). Try again / Send: a held row goes on, and a new row
-// written for a failed one is found by the pump. Drop: the row is left alone for good.
+// written for the old one is found by the pump. Drop: the row is left alone for good.
 export function afterOutboxTap(router: Router, id: number, action: 'try' | 'drop'): void {
   const st = stateOf(router)
   st.stale.delete(id)

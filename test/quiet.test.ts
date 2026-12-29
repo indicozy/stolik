@@ -9,7 +9,7 @@ import { isQuiet } from '../src/router/core.ts'
 import { statusFields } from '../src/router/handlers/socket.ts'
 import { makeIntake } from '../src/router/intake.ts'
 import { IN_TURN_IDLE_MS } from '../src/router/state.ts'
-import { FakeConn, HOME, OWNER, flush, harness } from './helpers/fakes.ts'
+import { FakeConn, HOME, OWNER, flush, harness, textFrom } from './helpers/fakes.ts'
 
 const PROJ = `${HOME}/proj`
 
@@ -81,4 +81,12 @@ test('not quiet while a part of an answer is on its way; a row that waits for it
   assert.deepEqual(isQuiet(h.router), { quiet: false, why: 'an answer is being sent' })
   store.partDone(id, 0, '9' as MessageId, h.clock.now())
   assert.equal(isQuiet(h.router).quiet, true)
+})
+
+test('inbox "shadow" (the live config): a message that was handled leaves nothing open, so the router is quiet again', async () => {
+  const { h } = withStore()
+  await withSession(h)
+  await h.chat.inbound(textFrom('hello'))
+  await flush()
+  assert.deepEqual(isQuiet(h.router), { quiet: true, why: '' })
 })

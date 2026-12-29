@@ -97,10 +97,15 @@ test('fix 2: a session that is not back 60 s after the start: the file is judged
   const store = openMessages(':memory:', { next })
   const { h } = setup('durable', store, { outboundFiles: 'strict' })
   await h.router.start()
+  h.chat.group = '-1001' as never
+  h.router.groupId = '-1001' as never
   const file = store.enqueue(row({ parts: [{ kind: 'file', path: FILE }], target: { dm: true } }), h.clock.now()).id
+  const behind = store.enqueue(row({ idemKey: 'k2', target: { dm: true }, parts: [{ kind: 'text', body: '[proj] behind the file' }] }), h.clock.now()).id
+  const other = store.enqueue(row({ idemKey: 'k3', parts: [{ kind: 'text', body: '[proj] in the group' }] }), h.clock.now()).id
   await resumeAtStart(h.router)
   await pass(h, 59_000)
   assert.equal(store.outboxGet(file)?.settledAt, null)
+  assert.deepEqual([store.outboxGet(other)?.state, store.outboxGet(behind)?.state], ['sent', 'pending'], 'the group went on; the row behind the file waits with it')
   await pass(h, 62_000)
   assert.equal(store.outboxGet(file)?.state, 'failed')
   assert.equal(h.audit.events.filter((e) => e.event === 'refused_file').length, 1)

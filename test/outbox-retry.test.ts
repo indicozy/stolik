@@ -10,7 +10,8 @@ import { openMessages } from '../src/adapters/messages-sqlite.ts'
 import { QUEUED_TEXT, replyResultText } from '../src/adapters/channel/protocol.ts'
 import { ChatError, type MessageId } from '../src/brain/chat-types.ts'
 import { next } from '../src/brain/inbox.ts'
-import type { MessagesStore } from '../src/brain/messages-types.ts'
+import type { MessagesStore, NewOutbox } from '../src/brain/messages-types.ts'
+import { ChunkSendError } from '../src/brain/outbound-queue.ts'
 import { onTurnEnded } from '../src/router/handlers/socket.ts'
 import { stripStaleKeyboards } from '../src/router/handlers/timers.ts'
 import { makeIntake } from '../src/router/intake.ts'
@@ -326,6 +327,69 @@ test('the keyboards of live outbox buttons are kept at a start', async () => {
   stripStaleKeyboards(b.h.router)
   await flush()
   assert.deepEqual(JSON.parse(b.h.store.readLiveButtons()), [{ messageId: notice?.id, dm: true }])
+})
+
+test('an error the chat queue wraps for a chunk group is read through: a 4xx fails at once, a 429 waits', async () => {
+  const x = await started()
+  const sendChunks = x.h.chat.sendChunks.bind(x.h.chat)
+  let error: unknown = new ChunkSendError(new ChatError('other', 'Bad Request: chat not found', { status: 400 }), [])
+  let tries = 0
+  x.h.chat.sendChunks = async (texts, opts) => {
+    tries++
+    if (error) {
+      const e = error
+      error = null
+      throw e
+    }
+    return sendChunks(texts, opts)
+  }
+  x.h.agent.receive(x.conn, { t: 'reply', reqId: 'r1', text: 'one', kind: 'response' })
+  await pass(x.h, 120_000, 5000)
+  assert.deepEqual([x.store.outboxGet(1)?.state, tries], ['failed', 1], 'not tried again')
+  error = new ChunkSendError(new ChatError('rate-limited', 'Too Many Requests', { status: 429, retryAfterMs: 47_000 }), [])
+  tries = 0
+  x.h.agent.receive(x.conn, { t: 'reply', reqId: 'r2', text: 'two', kind: 'response' })
+  await pass(x.h, 46_000)
+  assert.deepEqual([x.store.outboxGet(2)?.state, tries], ['pending', 1])
+  await pass(x.h, 2000)
+  assert.deepEqual([x.store.outboxGet(2)?.state, tries], ['sent', 2])
+})
+
+const oldRow = (key: string, over: Partial<NewOutbox> = {}): NewOutbox => ({
+  idemKey: 'old', bodyKey: 'old', source: 'reply', klass: 'answer', turn: 0, inboxId: null, target: {}, replyTo: null, format: null, level: 'default',
+  session: { agent: 'claude', name: 'proj', cwd: PROJ, backendSessionId: null, spawnToken: null, key },
+  writer: 'durable', parts: [{ kind: 'text', body: '[proj] an old answer' }], ...over,
+})
+
+test('Send on a row too old to send unasked, with the chat down: it is tried again like any answer, and sent once', async () => {
+  const store = openMessages(':memory:', { next })
+  const a = await started(store)
+  const key = String(a.h.router.registry.list()[0].key)
+  store.enqueue(oldRow(key), a.h.clock.now() - OUTBOX_GIVE_UP_MS - 1)
+  const b = await started(store)
+  assert.deepEqual(await resumeAtStart(b.h.router), { resumed: 0, asked: 1 })
+  const notice = b.h.chat.sent.at(-1)
+  assert.deepEqual(notice?.opts?.rows?.[0]?.map((x) => x.text), ['Send', 'Drop'])
+  b.net.down = true
+  await b.h.chat.callback({ pressId: 'p1', from: OWNER, data: notice?.opts?.rows?.[0]?.[0]?.data ?? '', message: notice?.id as MessageId })
+  await pass(b.h, 30_000)
+  assert.deepEqual([store.outboxGet(1)?.state, store.outboxGet(2)?.state], ['failed', 'pending'], 'a new row that is tried again; the old one is over')
+  // A router that dies now finds the new row at its start: it is young, and goes out with no question.
+  b.net.down = false
+  await pass(b.h, 60_000)
+  assert.deepEqual(answers(b.h).map(bare), ['[proj] an old answer'])
+  assert.equal(store.outboxGet(2)?.state, 'sent')
+  assert.equal(b.h.chat.sent.filter((m) => m.opts?.rows).length, 1, 'no second question')
+})
+
+test('a notice too old at a start is dropped, with a line in the log; the owner is not asked about it', async () => {
+  const store = openMessages(':memory:', { next })
+  const a = await started(store)
+  store.enqueue(oldRow('x', { klass: 'notice', session: null, source: 'notice', parts: [{ kind: 'text', body: 'refused: an old refusal' }] }), a.h.clock.now() - OUTBOX_GIVE_UP_MS - 1)
+  const b = await started(store)
+  assert.deepEqual(await resumeAtStart(b.h.router), { resumed: 0, asked: 0 })
+  await pass(b.h, 5000)
+  assert.deepEqual([b.h.chat.sent.length, store.outboxGet(1)?.state], [0, 'dropped'])
 })
 
 test('the waits of the outbox', () => {
