@@ -281,7 +281,12 @@ test('the locked question shows the stored text as plain text, cut at 300 charac
   assert.match(asked[2]?.text ?? '', /see this/)
 })
 
-test('an edit that arrives after the locked question is shown changes the question in the same step, and the tap sends what it shows', async () => {
+// The tap is checked against what its question was built from: a message that changed since is not sent by an old button.
+const CHANGED = 'The message changed. Look at it again.'
+const lockedAsks = (h: H) => h.chat.sent.filter(m => m.text.includes(LOCKED_ASK))
+const sendNowOf = (m: { opts?: { rows?: Array<Array<{ data?: string }>> } } | undefined): string => m?.opts?.rows?.[0]?.[0]?.data ?? ''
+
+test('an edit after the locked question is shown: a tap on the old question sends nothing and asks again; the second tap sends the shown text once', async () => {
   const s = newStore()
   const h = await run(s)
   await connect(h)
@@ -289,37 +294,149 @@ test('an edit that arrives after the locked question is shown changes the questi
   await text(h, 'A', 10)
   setLocked(h.router, false, 'test')
   await pass(h, 1000)
-  const prompt = h.chat.sent.find(m => m.text.includes(LOCKED_ASK))
-  assert.ok(prompt)
   await edit(h, 'B', 10)
-  const shown = h.chat.edits.filter(e => e.messageId === prompt.id).at(-1)
-  assert.ok(shown, 'the question was changed')
-  assert.match(shown.text, /\nB\n/)
-  assert.match(shown.text, /edited/)
-  await tap(h, (prompt.opts?.rows ?? [])[0]?.[0]?.data ?? '')
+  const before = h.chat.answers.length
+  await tap(h, sendNowOf(lockedAsks(h)[0]))
+  await pass(h, 2 * SWEEP_MS)
+  assert.equal(h.chat.answers[before]?.text, CHANGED)
+  assert.deepEqual(got(h), [], 'nothing is sent by the old button')
+  assert.equal(lockedAsks(h).length, 2, 'asked again')
+  assert.match(lockedAsks(h)[1]?.text ?? '', /\nB\n/)
+  await tap(h, sendNowOf(lockedAsks(h)[1]))
   await pass(h, 2 * SWEEP_MS)
   assert.deepEqual(got(h), ['B'])
 })
 
-test('an edit after the locked question whose question cannot be changed is not put into the message: it is its own question', async () => {
-  const s = newStore()
+// The edit comes while the question is on its way to the chat: it shows the old text, and its button is not live yet.
+async function editWhileAsking(s: MessagesStore): Promise<H> {
   const h = await run(s)
   await connect(h)
   setLocked(h.router, true, 'test')
   await text(h, 'A', 10)
+  const sendText = h.chat.sendText.bind(h.chat)
+  let open: () => void = () => {}
+  const held = new Promise<void>(r => { open = r })
+  h.chat.sendText = async (t, o) => { if (t.includes(LOCKED_ASK)) await held; return sendText(t, o) }
   setLocked(h.router, false, 'test')
-  await pass(h, 1000)
-  const prompt = h.chat.sent.find(m => m.text.includes(LOCKED_ASK))
-  assert.ok(prompt)
-  const editRows = h.chat.editRows.bind(h.chat)
-  h.chat.editRows = async () => { throw new Error('message to edit not found') }
+  await flush()
   await edit(h, 'B', 10)
-  h.chat.editRows = editRows
-  assert.equal(row(s, 10)?.payload && 'text' in row(s, 10)!.payload ? (row(s, 10)!.payload as { text: string }).text : '', 'A', 'the stored text is what the question shows')
-  assert.equal(said(h, 'the edit was not put into it'), 1)
-  await tap(h, (prompt.opts?.rows ?? [])[0]?.[0]?.data ?? '')
+  open()
+  await pass(h, 1000)
+  h.chat.sendText = sendText
+  assert.equal(lockedAsks(h).length, 1)
+  assert.match(lockedAsks(h)[0]?.text ?? '', /\nA\n/, 'the question shows the old text')
+  return h
+}
+
+test('an edit while the locked question is being sent, then a tap: not sent, asked again, and the second tap sends the shown text once', async () => {
+  const s = newStore()
+  const h = await editWhileAsking(s)
+  const before = h.chat.answers.length
+  await tap(h, sendNowOf(lockedAsks(h)[0]))
   await pass(h, 2 * SWEEP_MS)
-  assert.deepEqual(got(h), ['A'])
+  assert.equal(h.chat.answers[before]?.text, CHANGED)
+  assert.deepEqual(got(h), [])
+  assert.equal(lockedAsks(h).length, 2)
+  assert.match(lockedAsks(h)[1]?.text ?? '', /\nB\n/)
+  await tap(h, sendNowOf(lockedAsks(h)[1]))
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h), ['B'])
+})
+
+test('an edit while the locked question is being sent, a restart, then a tap on the old question: not sent, asked again, the second tap sends the shown text once', async () => {
+  const s = newStore()
+  const first = await editWhileAsking(s)
+  const old = sendNowOf(lockedAsks(first)[0])
+  const h = await run(s)
+  await connect(h)
+  await pass(h, SESSIONS_BACK_MS + 2 * SWEEP_MS)
+  assert.equal(lockedAsks(h).length, 0, 'the old question is still the live one')
+  const before = h.chat.answers.length
+  await tap(h, old)
+  await pass(h, 2 * SWEEP_MS)
+  assert.equal(h.chat.answers[before]?.text, CHANGED)
+  assert.deepEqual(got(h), [])
+  assert.equal(lockedAsks(h).length, 1)
+  assert.match(lockedAsks(h)[0]?.text ?? '', /\nB\n/)
+  await tap(h, sendNowOf(lockedAsks(h)[0]))
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h), ['B'])
+})
+
+// A message that came in during a lock never answers a permission request, whatever its text is by now.
+async function withRequest(s: MessagesStore): Promise<H> {
+  const h = await run(s)
+  const conn = new FakeConn()
+  h.agent.receive(conn, { t: 'register', claudePid: 4242, cwd: PROJ })
+  await flush()
+  h.platform.away = true
+  h.agent.receive(conn, { t: 'permission_request', request_id: 'abcde', tool_name: 'Bash', description: 'run', input_preview: '{"command":"ls"}' })
+  await flush()
+  assert.ok(h.router.pending.get('abcde'), 'the request waits')
+  return h
+}
+// Taps Send now on every locked question there is, until none is new.
+async function sendAllOn(h: H): Promise<void> {
+  const done = new Set<string>()
+  for (let i = 0; i < 6; i++) {
+    const next = lockedAsks(h).map(sendNowOf).find(d => d !== '' && !done.has(d))
+    if (next === undefined) return
+    done.add(next)
+    await tap(h, next)
+    await pass(h, 2 * SWEEP_MS)
+  }
+}
+
+test('a verdict typed while locked answers no permission request, also after the unlock', async () => {
+  const s = newStore()
+  const h = await withRequest(s)
+  setLocked(h.router, true, 'test')
+  await text(h, 'yes abcde', 10)
+  assert.notEqual(row(s, 10)?.state, 'waiting', 'it is not kept')
+  setLocked(h.router, false, 'test')
+  await pass(h, 2 * SWEEP_MS)
+  await sendAllOn(h)
+  assert.ok(h.router.pending.get('abcde'), 'the request is not answered')
+})
+
+test('an edit to a verdict during the lock answers no permission request: the edit is not kept, and the message sent on is not a verdict', async () => {
+  const s = newStore()
+  const h = await withRequest(s)
+  setLocked(h.router, true, 'test')
+  await text(h, 'hello', 10)
+  await edit(h, 'yes abcde', 10)
+  assert.equal(s.open().filter(r => r.kind === 'edit').length, 0, 'the edit is not kept')
+  setLocked(h.router, false, 'test')
+  await pass(h, 2 * SWEEP_MS)
+  await sendAllOn(h)
+  assert.ok(h.router.pending.get('abcde'), 'the request is not answered')
+})
+
+test('an edit to a verdict after the locked question is shown answers no permission request, also over a restart', async () => {
+  const s = newStore()
+  const first = await withRequest(s)
+  setLocked(first.router, true, 'test')
+  await text(first, 'hello', 10)
+  setLocked(first.router, false, 'test')
+  await pass(first, 1000)
+  await edit(first, 'yes abcde', 10)
+  await sendAllOn(first)
+  assert.ok(first.router.pending.get('abcde'), 'the request is not answered')
+  assert.equal(said(first, 'is not used as an answer'), 1, JSON.stringify(first.chat.texts()))
+
+  // The same message in a new start, with its request open again.
+  const s2 = newStore()
+  const a = await run(s2)
+  setLocked(a.router, true, 'test')
+  await text(a, 'hello', 10)
+  setLocked(a.router, false, 'test')
+  await pass(a, 1000)
+  await edit(a, 'yes abcde', 10)
+  const h = await withRequest(s2)
+  await pass(h, SESSIONS_BACK_MS + 2 * SWEEP_MS)
+  for (const m of lockedAsks(a)) { await tap(h, sendNowOf(m)); await pass(h, 2 * SWEEP_MS) }
+  await sendAllOn(h)
+  assert.ok(h.router.pending.get('abcde'), 'the request is not answered')
 })
 
 test('a permission verdict typed while locked is refused as today and never replayed', async () => {

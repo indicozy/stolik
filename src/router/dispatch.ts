@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 // The dispatcher of mode "keep" (config inbox): a message whose session cannot take it now waits in the message store, and
 // goes on when the session can take it. One place decides which session a kept message may go to, and in which order.
 //  - A row goes only to the session its target names (findSession), with the rights it was meant for (rightsFit).
@@ -220,16 +221,23 @@ function kindLine(m: Inbound): string {
   return ` It is a file${m.fileName ? `: ${m.fileName}` : ` (${m.kind})`}.`
 }
 
+// What a question about a message was built from: its kind, text and files. A tap is taken only while the message still
+// has this content (handlers/late.ts).
+export function contentHash(row: InboxRow): string {
+  const m = row.payload as Inbound
+  const files = m.album && m.album.length > 0 ? m.album.map((f) => [f.kind, f.fileRef ?? '', f.fileName ?? '']) : [[m.kind, m.fileRef ?? '', m.fileName ?? '']]
+  return createHash('sha256').update(JSON.stringify([row.kind, m.kind, m.text ?? '', files])).digest('hex')
+}
+
 // The question about a message that came in while the router was locked. The message above it in the chat may have been
 // edited or deleted since, and Send now sends what is stored: so the question shows the stored content itself, as plain
 // text, cut to LOCKED_SHOWN_MAX characters with the number of the rest. `edited` says that an edit changed it.
-export function lockedPrompt(row: InboxRow, edited: 'no' | 'during' | 'after' = 'no'): string {
+export function lockedPrompt(row: InboxRow, edited: 'no' | 'during' = 'no'): string {
   const m = row.payload as Inbound
   const head = row.kind === 'edit'
     ? 'This edit of an earlier message came in while the bot was locked, so it was not handled.'
     : 'This came in while the bot was locked, so it was not handled.'
-  const changed = edited === 'during' ? ' It was edited during the lock; this is its newest text.'
-    : edited === 'after' ? ' It was edited after this question was first shown; this is its newest text.' : ''
+  const changed = edited === 'during' ? ' It was edited during the lock; this is its newest text.' : ''
   const chars = Array.from(m.text ?? '')
   const shown = chars.length === 0 ? '(no text)'
     : chars.length > LOCKED_SHOWN_MAX ? `${chars.slice(0, LOCKED_SHOWN_MAX).join('')}… (${chars.length - LOCKED_SHOWN_MAX} more characters)` : chars.join('')
@@ -252,7 +260,9 @@ export async function askLocked(router: Router): Promise<void> {
   const waits = (r: InboxRow | null): r is InboxRow => r !== null && r.state === 'waiting' && r.reason === 'locked' && r.kind !== 'press'
   const open = messages.open().filter(waits)
   for (const first of open) {
-    if (first.askedAt !== null || st.asking.has(first.id) || live.some((b) => b.inboxId === first.id)) continue
+    // One that has a live question is not asked again. One whose question ended without an answer (its content had
+    // changed at the tap) is.
+    if (st.asking.has(first.id) || live.some((b) => b.inboxId === first.id)) continue
     // Locked again while the earlier ones were asked: the rest waits for the next unlock.
     if (router.locked) return
     let row = messages.get(first.id)
@@ -260,7 +270,7 @@ export async function askLocked(router: Router): Promise<void> {
     const now = router.clock.now()
     // The edits of the same chat message that wait for the lock too, oldest first, as they are now.
     const edits = open
-      .filter((e) => e.kind === 'edit' && e.id !== first.id && e.askedAt === null && e.chatId === first.chatId && e.messageId === first.messageId)
+      .filter((e) => e.kind === 'edit' && e.id !== first.id && !live.some((b) => b.inboxId === e.id) && e.chatId === first.chatId && e.messageId === first.messageId)
       .map((e) => messages.get(e.id))
       .filter(waits)
     let edited = false
@@ -277,7 +287,8 @@ export async function askLocked(router: Router): Promise<void> {
     }
     st.asking.add(row.id)
     try {
-      await askOwner(router, row, inboundOf(row), lockedPrompt(row, edited ? 'during' : 'no'))
+      // The question and the mark of its content come from the same read of the row.
+      await askOwner(router, row, inboundOf(row), lockedPrompt(row, edited ? 'during' : 'no'), { content: contentHash(row) })
     } finally {
       st.asking.delete(first.id)
     }

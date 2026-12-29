@@ -1,5 +1,6 @@
 // The buttons under a message that a restart left to the owner (replay.ts): Send now, Run again or Retry, and Drop. A tap
 // is taken once: the claim and the change of the message are one write, so a restart cannot take the tap twice.
+import { askLocked, contentHash } from '../dispatch.ts'
 import { randomBytes } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import type { ButtonPress, Inbound, MessageId } from '../../brain/chat-types.ts'
@@ -42,7 +43,7 @@ const CUT_OFF_TEXT = 'A restart cut off your answer to a question. It may or may
 // Tells the owner about a message that does not go on by itself, with its buttons. The button is recorded only after the
 // notice went out: a notice that failed is asked again at the next start.
 // A cut-off answer is not offered again: the owner is told, with no buttons, and the row ends as dropped.
-export async function askOwner(router: Router, row: InboxRow, m: Inbound, text: string, opts: { dropOnly?: boolean; label?: string; early?: boolean } = {}): Promise<void> {
+export async function askOwner(router: Router, row: InboxRow, m: Inbound, text: string, opts: { dropOnly?: boolean; label?: string; early?: boolean; content?: string } = {}): Promise<void> {
   const messages = router.intake?.messages
   if (!messages) return
   const cut = row.step !== null && ANSWER_STEPS.has(row.step)
@@ -72,31 +73,13 @@ export async function askOwner(router: Router, row: InboxRow, m: Inbound, text: 
     dm: to.dm === true,
     inboxId: row.id,
     outboxId: null,
-    payload: { rowId: row.id, text },
+    // `content`: what the question was built from (contentHash). Send now is taken only while the message still is that.
+    payload: { rowId: row.id, text, ...(opts.content !== undefined ? { content: opts.content } : {}) },
     expiresAt: now + ASK_EXPIRE_MS,
   }, now)
   // `early`: the buttons are shown while the message may still go on by itself (the quota may come back). The 10 minutes
   // of the owner's question start when the sweep finds it still waiting.
   if (!opts.early) router.intake?.noteAsked(row.id)
-}
-
-// Changes the text of the question that is shown for a row, with its buttons as they are. True when the chat took the
-// change: only then may what the buttons send be changed too. False without a live question, or when the edit failed.
-export async function refreshAsk(router: Router, rowId: number, text: string): Promise<boolean> {
-  const messages = router.intake?.messages
-  const b = messages?.liveButtons('late').find((x) => x.inboxId === rowId && x.messageId !== null)
-  if (!messages || !b || b.messageId === null) return false
-  const row = messages.get(rowId)
-  if (!row) return false
-  const rows: Rows = [[{ text: goLabel(row), data: `lt:${b.ref}:s` }, { text: 'Drop', data: `lt:${b.ref}:d` }]]
-  try {
-    await router.chat.editRows(b.messageId, text, rows)
-  } catch (e) {
-    router.logger.log(`question not changed: ${errMsg(e)}`)
-    return false
-  }
-  messages.updateButton(b.id, { ...(b.payload as object), text }, router.clock.now())
-  return true
 }
 
 // A tap on one of the buttons. A tap that is not live (taken, dropped, or ended) changes nothing.
@@ -109,7 +92,9 @@ export async function onLateCallback(router: Router, cb: ButtonPress, tap: LateT
   const id = b.inboxId
   const row = messages.get(id)
   if (!row) return answer('Already handled.')
-  const payload = b.payload as { rowId: number; text: string; routeId?: string }
+  const payload = b.payload as { rowId: number; text: string; routeId?: string; content?: string }
+  // The message is not what the question showed any more: nothing is sent, and the owner is asked again.
+  let changed = false
   const now = router.clock.now()
   let taken = false
   try {
@@ -119,6 +104,10 @@ export async function onLateCallback(router: Router, cb: ButtonPress, tap: LateT
         return
       }
       const cur = tx.get(id)
+      if (payload.content !== undefined && (!cur || contentHash(cur) !== payload.content)) {
+        changed = true
+        return
+      }
       tx.apply(id, { event: { t: 'send-now' }, set: { askedAt: null } }, now)
       if (cur?.step && !KEEP_STEP.test(cur.step)) tx.setStep(id, null, now)
     })
@@ -129,6 +118,12 @@ export async function onLateCallback(router: Router, cb: ButtonPress, tap: LateT
   if (!taken) {
     if (b.messageId !== null) void router.chat.editKeyboard?.(b.messageId, [], { dm: b.dm }).catch(() => {})
     return answer('Already handled.')
+  }
+  if (changed) {
+    messages.finishButton(b.id, 'changed', now)
+    answer('The message changed. Look at it again.')
+    if (b.messageId !== null) await router.chat.editRows(b.messageId, `${payload.text}\n\n→ The message changed since; see the new question`, []).catch(() => {})
+    return askLocked(router)
   }
   const mark = tap.action === 'drop' ? '→ Dropped' : row.reason === 'interrupted' ? '→ Run again' : '→ Sent on'
   messages.finishButton(b.id, tap.action === 'drop' ? 'dropped' : 'sent', now)

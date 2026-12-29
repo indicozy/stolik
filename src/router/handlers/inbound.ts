@@ -40,11 +40,11 @@ import { MODEL_RE, PROFILE_NAME_RE } from '../../config.ts'
 import { helpText, INBOUND_RATE_LIMIT, INBOUND_RATE_WINDOW_MS, formatList, permissionRefusal, permissionVerdict, resolveMsgRef, resolveProject, chunkText, textLimit, routeInbound, isCommandText, isOwnerUser, liveSummary, type ReplyRef } from '../state.ts'
 import { currentTrace, isTraceCommand } from '../../brain/observe.ts'
 import { errMsg, log } from '../log.ts'
-import { canReceiveNow, findSession, lockedPrompt, noteQuotaAsked, rightsFit, wake } from '../dispatch.ts'
+import { canReceiveNow, findSession, noteQuotaAsked, rightsFit, wake } from '../dispatch.ts'
 import { WAIT_CHOICE, WAIT_LOCKED, WAIT_QUOTA, WAIT_RATE } from '../intake.ts'
 import { keepRow } from '../keep.ts'
 import { olderGoesOn } from '../replay.ts'
-import { askOwner, refreshAsk } from './late.ts'
+import { askOwner } from './late.ts'
 import { pendingText } from '../../cli/chat.ts'
 import type { InboxRow, SessionRef, WaitReason } from '../../brain/messages-types.ts'
 import type { Router } from '../core.ts'
@@ -120,8 +120,14 @@ async function handleInbound(router: Router, m: Inbound, replay: boolean): Promi
     // Mode "keep": the owner's message waits for the unlock (the sender was checked before this). Else it is refused.
     // It is never sent on by itself: after the unlock the owner is asked about it (askLocked in dispatch.ts). An approval
     // typed during the lock is not kept at all: a verdict is never replayed.
-    const verdict = m.kind === 'text' && !m.forwarded && permissionVerdict(m.text) !== null
-    const kept = !verdict && keepRow(router, m, WAIT_LOCKED) !== null
+    const verdict = (m.kind === 'text' || m.kind === 'edited') && !m.forwarded && permissionVerdict(m.text) !== null
+    const row = verdict ? null : keepRow(router, m, WAIT_LOCKED)
+    const kept = row !== null
+    // The mark stays with the row, also over a restart: this message never acts as a permission verdict (see below).
+    if (row && !replay) {
+      m.lockedIn = true
+      router.intake?.messages.patch(row.id, { payload: { ...row.payload, lockedIn: true } }, router.clock.now())
+    }
     // A replay always says it under the message it is for; a new message says it once.
     if (replay || !router.lockNotified) {
       if (!replay) router.lockNotified = true
@@ -194,6 +200,8 @@ async function handleInbound(router: Router, m: Inbound, replay: boolean): Promi
     const pending = v ? router.pending.get(v.requestId) : undefined
     if (v && pending) {
       if (!isOwnerUser(m.fromId, router.ownerId)) return
+      // A message that came in during a lock is never a verdict, whatever its text is by now and however it came to it.
+      if (m.lockedIn) return settleAfter(router, m, 'refused', { reason: 'permission' }, say(router, 'This came in while the bot was locked, so it is not used as an answer to a permission request. Use the buttons of the request.', m.messageId, inboundTarget(router, m)))
       const refusal = permissionRefusal(v.behavior, pending)
       if (refusal) return settleAfter(router, m, 'refused', { reason: 'permission' }, say(router, refusal, m.messageId, inboundTarget(router, m)))
       return settleStep(router, m, `command:/${v.behavior}`, 'command', { reason: 'permission' }, () => resolvePermission(router, v.requestId, v.behavior))
@@ -721,8 +729,7 @@ const EDIT_NOT_APPLIED = 'The message this edit is for is already on its way, so
 // The waits in which a message has no copy outside its row, so an edit can change it there.
 // A message of a start (it waits for it, or the start failed) is not among them: its text was changed to what the session
 // gets, so the prefix the routing took off is not known any more.
-// Nor is one that came in while locked: the owner is asked about its stored text, so that text changes only together with
-// the question (see applyEdit).
+// One that waits for the lock has its own branch in applyEdit.
 const EDITABLE: ReadonlySet<WaitReason> = new Set<WaitReason>(['not-connected', 'backend-down', 'held', 'rate-limit', 'quota', 'transcription-failed', 'download-failed'])
 
 // Mode "keep": an edit, by the row of its original.
@@ -738,26 +745,20 @@ export async function applyEdit(router: Router, edit: InboxRow, m: Inbound): Pro
   const orig = edit.messageId === null ? null : messages.byMessage(edit.chatId, edit.messageId)
   if (orig) messages.patch(edit.id, { editOf: orig.id }, now)
   let why = EDIT_ENDED
+  // The mark of an edit that came in during a lock goes with its text.
+  const mark = m.lockedIn ? { lockedIn: true as const } : {}
   if (orig && orig.state === 'waiting' && orig.reason === 'locked' && 'text' in orig.payload) {
-    // What the owner approves must be what is sent. Not asked about yet: the question will show the new text. Asked
-    // about: the text changes only when the question was changed to show it, in the same step.
-    const next: InboxRow = { ...orig, payload: { ...orig.payload, text: m.text } }
-    const shown = orig.askedAt === null && !messages.liveButtons('late').some((b) => b.inboxId === orig.id)
-      ? true
-      : await refreshAsk(router, orig.id, lockedPrompt(next, 'after'))
-    const cur = messages.get(orig.id)
-    if (shown && cur && cur.state === 'waiting' && cur.reason === 'locked') {
-      messages.patch(orig.id, { payload: next.payload }, router.clock.now())
-      return settle(router, m, 'command', { reason: 'edit applied' })
-    }
-    why = EDIT_NOT_APPLIED
+    // The owner is asked about this message. A question that shows the old text is no way to send the new one: its tap is
+    // checked against what it showed, and the owner is asked again (onLateCallback).
+    messages.patch(orig.id, { payload: { ...orig.payload, text: m.text, ...mark } }, now)
+    return settle(router, m, 'command', { reason: 'edit applied' })
   } else if (orig && orig.state === 'waiting' && orig.reason !== null && 'text' in orig.payload) {
     const old = orig.payload.text
     const editable = EDITABLE.has(orig.reason) && orig.spawnToken === null
     const body = editable && orig.prepared !== null ? editedBody(old, m.text, orig.prepared.body) : null
     if (editable && (orig.prepared === null || body !== null)) {
       messages.patch(orig.id, {
-        payload: { ...orig.payload, text: m.text },
+        payload: { ...orig.payload, text: m.text, ...mark },
         ...(orig.prepared !== null && body !== null ? { prepared: { ...orig.prepared, body } } : {}),
       }, now)
       // A hold keeps its own copy of what the session gets.
