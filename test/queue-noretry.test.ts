@@ -84,3 +84,49 @@ test('noRetry is for the queue: the port inside does not get it; without it the 
   await tg.sendText('t', { silent: true, noRetry: true })
   assert.deepEqual([b.sent[0].opts, b.files[0].target, b.sent[1].opts], [{ silent: true }, { silent: true }, { silent: true }])
 })
+
+// ---------- a chunk group and the queue's own retry (no noRetry: the path of config outbox "memory") ----------
+
+// The n-th sendText of the port (from 1) is answered with `error`, once.
+class FailsAt extends FakeChat {
+  calls = 0
+  private readonly at: number
+  private readonly error: ChatError
+  constructor(at: number, error: ChatError) {
+    super()
+    this.at = at
+    this.error = error
+  }
+  override async sendText(text: string, opts?: Parameters<FakeChat['sendText']>[1]): Promise<MessageId> {
+    if (++this.calls === this.at) throw this.error
+    return super.sendText(text, opts)
+  }
+}
+
+for (const [name, error] of [
+  ['a 429', new ChatError('rate-limited', 'Too Many Requests', { status: 429, retryAfterMs: 3000 })],
+  ['a passing network error', new ChatError('other', 'timed out', { transient: true })],
+] as const) {
+  test(`a long answer: a chunk the queue tries again after ${name} goes out, and so does the rest, in order and once`, async () => {
+    const inner = new FailsAt(2, error)
+    const clock = new FakeQueueClock()
+    const tg = new QueuedChat(inner, '-1001', new OutboundQueues(clock))
+    const p = tg.sendChunks(['c1', 'c2', 'c3'])
+    p.catch(() => {})
+    await clock.advance(120_000)
+    assert.equal((await p).length, 3)
+    assert.deepEqual(inner.sent.map((s) => s.text), ['c1', 'c2', 'c3'])
+  })
+}
+
+test('a chunk that fails for good still stops the chunks behind it', async () => {
+  const inner = new FailsAt(2, new ChatError('other', 'Bad Request: chat not found', { status: 400 }))
+  const clock = new FakeQueueClock()
+  const tg = new QueuedChat(inner, '-1001', new OutboundQueues(clock))
+  const p = tg.sendChunks(['c1', 'c2', 'c3'])
+  const rejected = assert.rejects(p, (e: unknown) => e instanceof ChunkSendError && e.sentIds.length === 1 && /chat not found/.test(e.message))
+  await clock.advance(120_000)
+  await rejected
+  assert.deepEqual(inner.sent.map((s) => s.text), ['c1'])
+  assert.equal(inner.calls, 2, 'the third chunk was never given to the port')
+})

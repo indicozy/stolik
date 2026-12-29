@@ -149,7 +149,8 @@ export class QueuedChat implements ChatPort {
     }
     const laid = e.rows ? { ...rest, rows: e.rows } : rest
     return this.run(rest, () => this.inner.sendText(e.texts[0] ?? text, laid), { priority, session, noRetry }).catch((err: unknown) => {
-      this.noteReplyFailure(rest, opts.replyTo, err)
+      // A caller that tries again by itself (the outbox) reports its own failures: this try is not the end of the reply.
+      if (!noRetry) this.noteReplyFailure(rest, opts.replyTo, err)
       throw err
     })
   }
@@ -178,12 +179,15 @@ export class QueuedChat implements ChatPort {
     const { target: common, priority, session, replyTo, rows, hooks } = o
     const target: SendTarget = common
     const last = texts.length - 1
-    let failed = false
+    // The piece whose last try failed. The queue may try that piece again (after a 429 or a passing error): the try
+    // clears the mark. The pieces behind it are refused while it stands, so nothing overtakes a piece that is not through.
+    let failedAt: number | null = null
     const started = new Set<number>()
     // The first piece of each caller's text that is through: its id is the one reported for the text.
     const firstId = new Map<number, MessageId>()
     const runs = texts.map((text, i) => async (): Promise<MessageId> => {
-      if (failed) throw new Error('not sent: an earlier chunk failed')
+      if (failedAt !== null && i > failedAt) throw new Error('not sent: an earlier chunk failed')
+      failedAt = null
       try {
         const index = hooks?.from[i]
         // Started once per text, right before its first piece really goes out (a retry of the piece does not start it again).
@@ -202,7 +206,7 @@ export class QueuedChat implements ChatPort {
         }
         return id
       } catch (e) {
-        failed = true
+        failedAt = i
         this.noteFailure(target, e)
         throw e
       }
@@ -212,7 +216,7 @@ export class QueuedChat implements ChatPort {
     for (const r of settled) {
       if (r.status === 'fulfilled') sentIds.push(r.value)
       else {
-        this.noteReplyFailure(target, replyTo, r.reason)
+        if (!o.noRetry) this.noteReplyFailure(target, replyTo, r.reason)
         throw new ChunkSendError(r.reason, sentIds)
       }
     }

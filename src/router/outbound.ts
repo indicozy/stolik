@@ -103,6 +103,21 @@ export class OutboundLedger {
     this.view = view
   }
 
+  // Told the number of every new turn from now on, and the one reached now. The outbox keeps it in the message store: a
+  // turn that began with no send yet must still be a new turn after a restart, or its answers would be taken for those
+  // of the turn before.
+  onTurn(fn: (turn: number) => void): void {
+    this.turnSink = fn
+    fn(this.turn)
+  }
+
+  private turnSink: ((turn: number) => void) | null = null
+
+  private nextTurn(): void {
+    this.turn++
+    this.turnSink?.(this.turn)
+  }
+
   // What the store's rows of before say about a message (read once by attach): how many of its parts were sent, and
   // their message ids. Null when they say nothing.
   legacySent(key: string): { parts: number; messageIds: MessageId[] } | null {
@@ -146,7 +161,7 @@ export class OutboundLedger {
   private prune(now: number): void {
     if (this.graceUntil === null || now < this.graceUntil) return
     this.graceUntil = null
-    this.turn++
+    this.nextTurn()
     for (const [k, e] of this.entries) if (!e.running) this.entries.delete(k)
   }
 
@@ -279,7 +294,7 @@ export class OutboundLedger {
   // turn mark (the time is the wall clock; only the order of the rows matters to the read-back).
   clear(): void {
     this.graceUntil = null
-    this.turn++
+    this.nextTurn()
     for (const [k, e] of this.entries) if (!e.running) this.entries.delete(k)
     this.write({ key: '', bodyKey: '', source: TURN_MARK, at: Date.now(), messageIds: [] })
   }

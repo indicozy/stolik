@@ -4,9 +4,10 @@
 // part, so a router that dies in the middle sends the rest at its next start: a part that was through is not sent again,
 // and the one part that was on its way goes out with the note of a possible repeat.
 import { randomBytes } from 'node:crypto'
+import { basename } from 'node:path'
 import { ASK_EXPIRE_MS } from '../brain/inbox.ts'
 import { labelOf } from '../brain/sessions.ts'
-import { MARK_ROOM, wireText } from '../brain/outbox-label.ts'
+import { MARK_ROOM, REPEAT_NOTE, wireText } from '../brain/outbox-label.ts'
 import { ChatError, chatErrorOf, type ChunkHooks, type MessageId, type SendTarget } from '../brain/chat-types.ts'
 import type { MessagesStore, NewOutbox, OutboxPart, OutboxRow, SessionRef } from '../brain/messages-types.ts'
 import { DEFAULT_LEVEL, type NotifyLevel } from '../brain/notify-level.ts'
@@ -63,6 +64,14 @@ type State = {
   stale: Set<number>
   // Rows whose notice to the owner could not be shown yet.
   unasked: Set<number>
+  // The file parts (row:seq) whose line of a possible repeat went out.
+  saidRepeat: Set<string>
+  // Rows whose notice is on its way now, how often the notice of a row failed, and the rows it was given up for.
+  asking: Set<number>
+  noticeTries: Map<number, number>
+  gaveUp: Set<number>
+  // The answers a start with the outbox off found open and ended; the owner is told the number once (resumeAtStart).
+  left: number
   // Rows whose caller was told `queued`: what the caller would have done with the result is done when they are through.
   told: Set<number>
   // When this router looked at the rows of before (recover).
@@ -81,7 +90,7 @@ const states = new WeakMap<Router, State>()
 function stateOf(router: Router): State {
   let st = states.get(router)
   if (!st) {
-    st = { recovered: false, resumed: false, lanes: new Map(), held: new Set(), before: new Set(), stale: new Set(), unasked: new Set(), told: new Set(), startedAt: 0, timer: null, stopping: false, live: new Map(), waiters: new Map(), errors: new Map() }
+    st = { recovered: false, resumed: false, lanes: new Map(), held: new Set(), before: new Set(), stale: new Set(), unasked: new Set(), told: new Set(), saidRepeat: new Set(), asking: new Set(), noticeTries: new Map(), gaveUp: new Set(), left: 0, startedAt: 0, timer: null, stopping: false, live: new Map(), waiters: new Map(), errors: new Map() }
     states.set(router, st)
   }
   return st
@@ -160,11 +169,21 @@ export function attachOutbox(router: Router, s: Session): { readSince?: number }
   if (router.outbox === 'memory') return {}
   if (!attached.has(s)) {
     attached.add(s)
+    const key = String(s.key)
     try {
-      s.outbound.seedTurn(storeOf(router).outboxLastTurn(String(s.key)))
+      // The turn the session had reached: the one the last router wrote, or that of its last row when none was written.
+      s.outbound.seedTurn(Math.max(storeOf(router).outboxLastTurn(key), storeOf(router).outboxTurn(key)))
     } catch (e) {
       router.logger.log(`outbox read failed: ${errMsg(e)}`)
     }
+    // Every new turn is written down, so a router that starts in the middle of it knows it is not the turn before.
+    s.outbound.onTurn((turn) => {
+      try {
+        storeOf(router).setOutboxTurn(key, turn, router.clock.now())
+      } catch (e) {
+        router.logger.log(`outbox: the turn of ${s.name} was not written: ${errMsg(e)}`)
+      }
+    })
     if (router.outbox === 'durable') s.outbound.useOutbox(viewOf(router, String(s.key)))
   }
   return router.outbox === 'durable' ? { readSince: router.clock.now() - DUPLICATE_WINDOW_MS } : {}
@@ -277,6 +296,50 @@ export function startOutbox(router: Router): void {
   } catch (e) {
     router.logger.log(`outbox: shadow rows not ended: ${errMsg(e)}`)
   }
+  if (router.outbox === 'durable') return
+  // The outbox was "durable" before and is not now: nothing sends its open rows any more. They are ended, and the owner
+  // is told how many answers that were (resumeAtStart, when the chat is there).
+  try {
+    const now = router.clock.now()
+    const st = stateOf(router)
+    for (const r of store.outboxOpen(Number.MAX_SAFE_INTEGER)) {
+      if (r.writer !== 'durable') continue
+      store.outboxSettle(r.id, 'dropped', now)
+      if (r.klass === 'answer') st.left++
+    }
+    if (st.left > 0) router.logger.log(`outbox: ${st.left} answer(s) of before the restart were not sent and are ended: the outbox is off`)
+  } catch (e) {
+    router.logger.log(`outbox: open rows not ended: ${errMsg(e)}`)
+  }
+}
+
+const EXPIRED_TEXT = 'Not sent: nobody chose within 24 hours.'
+
+// A question nobody answered within 24 hours ends (handlers/timers.ts sweep, in every mode): the buttons go, and a row
+// that still waited for the answer is dropped.
+export function expireOutbox(router: Router, now: number): void {
+  const store = router.intake?.messages
+  if (!store) return
+  let live: ReturnType<MessagesStore['liveButtons']>
+  try {
+    live = store.liveButtons('outbox').filter((b) => b.expiresAt <= now)
+  } catch (e) {
+    router.logger.log(`outbox buttons not read for expiry: ${errMsg(e)}`)
+    return
+  }
+  const st = stateOf(router)
+  for (const b of live) {
+    try {
+      store.voidButton(b.id, now)
+      const row = b.outboxId === null ? null : store.outboxGet(b.outboxId)
+      if (row && row.settledAt === null && row.writer === 'durable' && st.held.has(row.id)) store.outboxSettle(row.id, 'dropped', now)
+      if (row) st.stale.delete(row.id)
+      const text = (b.payload as { text?: string } | null)?.text ?? ''
+      if (b.messageId !== null) void router.chat.editRows(b.messageId, `${text}\n\n${EXPIRED_TEXT}`, []).catch(() => {})
+    } catch (e) {
+      router.logger.log(`outbox button ${b.id} not ended: ${errMsg(e)}`)
+    }
+  }
 }
 
 // At a clean stop: nothing more is tried, and what is open stays open for the next start.
@@ -338,46 +401,58 @@ function arm(router: Router, st: State): void {
   }, Math.max(0, next - router.clock.now()))
 }
 
-// The lane takes itself out of the list in the same step in which it finds nothing left: a row written right after is
-// then seen by a pump that starts a new lane, not skipped for a lane that is already over.
+// The lane takes itself out of the list in the same step in which it finds nothing left to do (the `finally` runs with
+// the `return`, before anything else can): a row written right after is then seen by a pump that starts a new lane, not
+// skipped for a lane that is already over.
 async function runLane(router: Router, st: State, key: string): Promise<void> {
   try {
-    await laneRows(router, st, key)
+    // Not in the caller's step: the lane must be in the list (pump) before it can take itself out again.
+    await Promise.resolve()
+    for (;;) {
+      const row = nextOfLane(router, st, key)
+      if (!row) return
+      if (await sendOne(router, st, row)) return
+    }
   } finally {
     st.lanes.delete(key)
   }
 }
 
-async function laneRows(router: Router, st: State, key: string): Promise<void> {
-  for (;;) {
-    if (st.stopping) return
-    let row: OutboxRow | undefined
-    try {
-      row = openRows(router, st).find((r) => conversationOf(router, r) === key)
-    } catch (e) {
-      router.logger.log(`outbox read failed: ${errMsg(e)}`)
-    }
-    // A row of before waits for the chat; a row that waits for its next try holds back the rows behind it in this
-    // conversation, and only those.
-    if (!row || (st.before.has(row.id) && !st.resumed)) return
-    if (row.nextTryAt !== null && row.nextTryAt > router.clock.now()) return
-    const end = await sendRow(router, st, row)
-    if (end === 'waits') return
-    if (end === 'open') {
-      // Sent or failed with no record of it. It is left alone, so the lane cannot spin on it.
-      st.held.add(row.id)
-      router.logger.log(`outbox: row ${row.id} is still open after its send; it is left for the next start`)
-    }
-    const live = st.live.get(row.id)
-    st.live.delete(row.id)
-    if (end === 'sent' && live) {
-      markSent(live.s, live.kind, router.clock.now())
-      // The caller was told `queued` and is gone: the status button moves to this answer here.
-      if (st.told.delete(row.id) && live.kind === 'response') noteAnswer(router, live.s, resultOf(st, storeOf(router), row.id, false).messageIds)
-    }
-    if (end === 'failed') void askFailed(router, st, row.id)
-    wake(st, row.id)
+// The row the lane sends now, if any.
+function nextOfLane(router: Router, st: State, key: string): OutboxRow | null {
+  if (st.stopping) return null
+  let row: OutboxRow | undefined
+  try {
+    row = openRows(router, st).find((r) => conversationOf(router, r) === key)
+  } catch (e) {
+    router.logger.log(`outbox read failed: ${errMsg(e)}`)
   }
+  // A row of before waits for the chat; a row that waits for its next try holds back the rows behind it in this
+  // conversation, and only those.
+  if (!row || (st.before.has(row.id) && !st.resumed)) return null
+  if (row.nextTryAt !== null && row.nextTryAt > router.clock.now()) return null
+  return row
+}
+
+// One try of a row and what follows from its end. True when the row waits for its next try: the lane ends there.
+async function sendOne(router: Router, st: State, row: OutboxRow): Promise<boolean> {
+  const end = await sendRow(router, st, row)
+  if (end === 'waits') return true
+  if (end === 'open') {
+    // Sent or failed with no record of it. It is left alone, so the lane cannot spin on it.
+    st.held.add(row.id)
+    router.logger.log(`outbox: row ${row.id} is still open after its send; it is left for the next start`)
+  }
+  const live = st.live.get(row.id)
+  st.live.delete(row.id)
+  if (end === 'sent' && live) {
+    markSent(live.s, live.kind, router.clock.now())
+    // The caller was told `queued` and is gone: the status button moves to this answer here.
+    if (st.told.delete(row.id) && live.kind === 'response') noteAnswer(router, live.s, resultOf(st, storeOf(router), row.id, false).messageIds)
+  }
+  if (end === 'failed') void askFailed(router, st, row.id)
+  wake(st, row.id)
+  return false
 }
 
 function wake(st: State, id: number): void {
@@ -492,13 +567,25 @@ async function sendRow(router: Router, st: State, row: OutboxRow): Promise<'sent
           return readCheckedFile(router, cur, p.path ?? '')
         }
         try {
-          const id = await within((t) => {
+          const id = await within(async (t) => {
+            // An earlier upload of this file ended with no result: it may be in the chat already. The port has no caption
+            // to say so on the file itself, so a short line goes before it: once, however often the upload is tried after it.
+            const saidKey = `${row.id}:${p.seq}`
+            if (p.mayRepeat && !st.saidRepeat.has(saidKey)) {
+              const line = `${heads[0] ? `[${heads[0]}] ` : ''}${REPEAT_NOTE} ${basename(p.path ?? '')} may arrive twice: its first upload ended with no result.`
+              const lineId = await router.chat.sendText(line, { ...t, level: 'silent', noRetry: true })
+              st.saidRepeat.add(saidKey)
+              logOutgoing(router, { kind: 'notice', text: line, tg_message_id: lineId })
+            }
             start(p)
             return router.chat.sendFile(p.path ?? '', p.kind === 'photo', { ...t, level: row.level, load, noRetry: true })
           })
           record(p, id)
         } catch (e) {
-          if (!p.optional || e instanceof SessionNotBack || !(e instanceof FileRefused || isFinal(e))) throw e
+          // An optional image does not hold the answer back: it is left out when it was refused, when it was certainly not
+          // sent, and when a second upload ended with no result as the first did.
+          const skip = p.optional && !(e instanceof SessionNotBack) && (e instanceof FileRefused || isFinal(e) || isCertainlyNotSent(e) || p.mayRepeat)
+          if (!skip) throw e
           router.logger.debug(`image attach failed for ${p.path ?? ''}: ${errMsg(e)}`)
           flying.delete(p.seq)
           store.partSkip(row.id, p.seq, now())
@@ -537,6 +624,15 @@ function failedTry(router: Router, st: State, row: OutboxRow, flying: ReadonlySe
     if (e instanceof SessionNotBack) {
       store.outboxRetry(row.id, now + SESSION_RETRY_MS, error, now)
       return 'waits'
+    }
+    // A file whose upload ended with no result before, and now again (a slow upload that times out each time): a third
+    // upload could be the third copy in the chat. The owner decides.
+    const twice = known ? undefined : row.parts.find((p) => flying.has(p.seq) && p.kind !== 'text' && p.mayRepeat)
+    if (twice) {
+      st.errors.set(row.id, `the upload of ${basename(twice.path ?? '')} ended twice with no result; it may have arrived`)
+      store.outboxSettle(row.id, 'failed', now)
+      router.logger.log(`outbox: row ${row.id} failed: ${st.errors.get(row.id) ?? ''} (${error})`)
+      return 'failed'
     }
     if (isFinal(e) || now - row.createdAt >= OUTBOX_GIVE_UP_MS) {
       st.errors.set(row.id, error)
@@ -577,6 +673,23 @@ async function askAbout(router: Router, st: State, id: number): Promise<void> {
     st.unasked.delete(id)
     return
   }
+  // One question per row: a second caller that comes while the notice is on its way (the lane and a timer, or the
+  // start) leaves it to the first. The button, which is what says "asked", is written only after the send.
+  if (st.asking.has(id) || st.gaveUp.has(id)) return
+  st.asking.add(id)
+  try {
+    await askNow(router, st, row, open)
+  } finally {
+    st.asking.delete(id)
+  }
+}
+
+// How often the notice of a row is tried (once a minute) before it is given up until the next start.
+const NOTICE_TRIES = 10
+
+async function askNow(router: Router, st: State, row: OutboxRow, open: boolean): Promise<void> {
+  const store = storeOf(router)
+  const id = row.id
   const name = row.session?.name ?? 'a session'
   const minutes = Math.floor((router.clock.now() - row.createdAt) / 60_000)
   const text = open
@@ -584,18 +697,46 @@ async function askAbout(router: Router, st: State, id: number): Promise<void> {
     : `An answer from ${name} could not be sent: ${st.errors.get(id) ?? row.lastError ?? 'the send failed'}.`
   const ref = randomBytes(6).toString('hex')
   const rows: Rows = [[{ text: open ? 'Send' : 'Try again', data: `ob:${ref}:t` }, { text: 'Drop', data: `ob:${ref}:d` }]]
-  const { session: _session, ...to } = row.target
-  try {
-    const messageId = await router.chat.sendText(text, { ...to, rows })
+  const { session: _session, ...own } = row.target
+  // The row's own place first. When the chat refuses it there (the topic is gone), General, then the private chat.
+  const places: SendTarget[] = [own]
+  if (router.groupId !== null && own.dm !== true) {
+    if (own.thread !== undefined) places.push({})
+    places.push({ dm: true })
+  }
+  let last: unknown = null
+  for (const to of places) {
+    let messageId: MessageId
+    try {
+      messageId = await router.chat.sendText(text, { ...to, rows })
+    } catch (e) {
+      last = e
+      // With no known result the notice may be there: another place could show it twice.
+      if (!isCertainlyNotSent(e) && chatErrorOf(e)?.kind !== 'thread-closed') break
+      continue
+    }
     logOutgoing(router, { kind: 'notice', text, tg_message_id: messageId })
     st.errors.delete(id)
-    const now = router.clock.now()
-    store.button({ kind: 'outbox', ref, messageId, dm: to.dm === true, inboxId: null, outboxId: id, payload: { text }, expiresAt: now + ASK_EXPIRE_MS }, now)
+    st.noticeTries.delete(id)
     st.unasked.delete(id)
-  } catch (e) {
-    st.unasked.add(id)
-    router.logger.log(`outbox: the notice for row ${id} was not sent: ${errMsg(e)}`)
+    const now = router.clock.now()
+    try {
+      store.button({ kind: 'outbox', ref, messageId, dm: to.dm === true || router.groupId === null, inboxId: null, outboxId: id, payload: { text }, expiresAt: now + ASK_EXPIRE_MS }, now)
+    } catch (e) {
+      router.logger.log(`outbox: the buttons of the notice for row ${id} were not recorded: ${errMsg(e)}`)
+    }
+    return
   }
+  const tries = (st.noticeTries.get(id) ?? 0) + 1
+  st.noticeTries.set(id, tries)
+  if (tries >= NOTICE_TRIES) {
+    st.unasked.delete(id)
+    st.gaveUp.add(id)
+    router.logger.log(`outbox: the notice for row ${id} is given up after ${tries} tries (${errMsg(last)}); the next start asks again`)
+    return
+  }
+  st.unasked.add(id)
+  router.logger.log(`outbox: the notice for row ${id} was not sent: ${errMsg(last)}`)
 }
 
 async function askFailed(router: Router, st: State, id: number): Promise<void> {
@@ -867,7 +1008,24 @@ export function openShadow(router: Router, s: Session, text: string, kind: Kind,
 // After the chat is connected, once: what the router before left open goes on, oldest first. A row over 30 minutes old is
 // not sent by itself; it stays open and is counted in `asked`.
 export async function resumeAtStart(router: Router): Promise<{ resumed: number; asked: number }> {
-  if (router.outbox !== 'durable') return { resumed: 0, asked: 0 }
+  if (router.outbox !== 'durable') {
+    const off = states.get(router)
+    const n = off?.left ?? 0
+    if (off && n > 0) {
+      const text = n === 1
+        ? '1 answer written before the restart was not sent: the outbox is switched off now (config outbox). Ask the session for it again.'
+        : `${n} answers written before the restart were not sent: the outbox is switched off now (config outbox). Ask the sessions for them again.`
+      try {
+        const id = await router.chat.sendText(text, {})
+        // Counted down only now: a notice that did not go out is said when the chat connects the next time.
+        off.left -= n
+        logOutgoing(router, { kind: 'notice', text, tg_message_id: id })
+      } catch (e) {
+        router.logger.log(`send failed: ${errMsg(e)}`)
+      }
+    }
+    return { resumed: 0, asked: 0 }
+  }
   const st = stateOf(router)
   if (st.resumed) return { resumed: 0, asked: 0 }
   st.resumed = true

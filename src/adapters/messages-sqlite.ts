@@ -26,6 +26,8 @@ const SCHEMA_VERSION = 2
 const MIN_READER = 1
 // A part's mark differs from the marks of all parts written in this time.
 export const MARK_KEEP_MS = 7 * 24 * 60 * 60_000
+// How long the turn number of a session is kept after its last new turn (outbox_turns).
+const TURN_KEEP_MS = 30 * 24 * 60 * 60_000
 // Tries for a mark that no recent part has. After them the clash is taken: an id seen twice is better than no row.
 const MARK_TRIES = 40
 
@@ -157,6 +159,12 @@ CREATE TABLE IF NOT EXISTS outbox_parts (
   may_repeat  INTEGER NOT NULL DEFAULT 0,
   mark        TEXT,
   PRIMARY KEY (outbox_id, seq)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS outbox_parts_message ON outbox_parts (message_id) WHERE message_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS outbox_turns (
+  session_key TEXT    PRIMARY KEY,
+  turn        INTEGER NOT NULL,
+  at          INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS buttons (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -772,6 +780,24 @@ class Messages implements MessagesStore {
   outboxLastTurn(sessionKey: string): number {
     const r = this.db.prepare("SELECT MAX(turn) AS n FROM outbox WHERE json_extract(session, '$.key') = ?").get(sessionKey)
     return Number(r?.n ?? 0)
+  }
+
+  outboxBodyOf(messageId: MessageId): string | null {
+    const r = this.db.prepare("SELECT body FROM outbox_parts WHERE message_id = ? AND kind = 'text' ORDER BY outbox_id DESC LIMIT 1").get(messageId)
+    return r && typeof r.body === 'string' ? r.body : null
+  }
+
+  outboxTurn(sessionKey: string): number {
+    return Number(this.db.prepare('SELECT turn FROM outbox_turns WHERE session_key = ?').get(sessionKey)?.turn ?? 0)
+  }
+
+  setOutboxTurn(sessionKey: string, turn: number, now: number): void {
+    this.write(now, () => {
+      this.db.prepare(`INSERT INTO outbox_turns (session_key, turn, at) VALUES (?, ?, ?)
+          ON CONFLICT (session_key) DO UPDATE SET turn = MAX(turn, excluded.turn), at = excluded.at`).run(sessionKey, turn, now)
+      // A session that was not heard of for a month is gone.
+      this.db.prepare('DELETE FROM outbox_turns WHERE at < ?').run(now - TURN_KEEP_MS)
+    })
   }
 
   outboxAsked(id: number): boolean {

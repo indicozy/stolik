@@ -27,7 +27,6 @@ import { advance, track } from './reactions.ts'
 import type { MessageId } from '../brain/chat-types.ts'
 import { contextStamp } from '../brain/msgmap.ts'
 import { chatId, labelOf } from '../brain/sessions.ts'
-import { labelPrefixLength } from '../brain/outbox-label.ts'
 
 // The message id in the channel protocol meta: Telegram's own number ("tg:123" gives "123"), and the old negative number
 // for an e2e id (ringNum in the Telegram adapter). An id of another platform has no number: the id string itself.
@@ -291,22 +290,38 @@ function isOwnReply(router: Router, s: Session, m: Inbound): boolean {
   const e = router.msgMap.get(m.replyToId)
   return e !== undefined && e.key === s.key && e.ctx === contextStamp(s)
 }
+// The last two arguments of withReplyQuote for a message to this session. With config outbox "memory" the store is not
+// asked: the quote is made from the text in the chat, as ever.
+function ownQuote(router: Router, s: Session, m: Inbound): [Session | null, string | null] {
+  if (!isOwnReply(router, s, m)) return [null, null]
+  if (router.outbox === 'memory' || m.replyToId === null) return [s, null]
+  try {
+    return [s, router.intake?.messages.outboxBodyOf(m.replyToId) ?? null]
+  } catch (e) {
+    router.logger.log(`outbox read failed: ${errMsg(e)}`)
+    return [s, null]
+  }
+}
 // The short quote of the session's own message: its text without the `[label] ` prefix (or the older `[name·id] ` and
 // `[name] ` ones, which messages sent before keep), cut to SHORT_QUOTE_MAX.
 function shortQuoteText(text: string, own: Pick<Session, 'name' | 'backendSessionId'>): string {
   const dotted = own.backendSessionId ? [`[${own.name}·${chatId(own.backendSessionId)}] `] : []
-  // With the outbox on, the label also carries the id of the message (`[label-x7q] `): it is not part of the quote.
-  const marked = labelPrefixLength(text, [labelOf(own), ...(own.backendSessionId ? [`${own.name}·${chatId(own.backendSessionId)}`] : []), own.name])
   const prefix = [`[${labelOf(own)}] `, ...dotted, `[${own.name}] `].find((p) => text.startsWith(p)) ?? ''
-  const body = text.slice(Math.max(marked, prefix.length))
+  const body = text.slice(prefix.length)
   const chars = Array.from(body)
   return chars.length > SHORT_QUOTE_MAX ? `${chars.slice(0, SHORT_QUOTE_MAX).join('')}…` : body
 }
 // `linked` are lines from linkedLines (the home-chat links of the message), placed between the quote and the body.
 // `own` is the session when the message replies to its own message (isOwnReply): that quote is short.
-export function withReplyQuote(m: Inbound, body: string, linked: readonly string[] = [], own: Pick<Session, 'name' | 'backendSessionId'> | null = null): string {
+// `ownBody` is that message as the outbox stored it (ownBodyOf), when it did: the quote is taken from it, because the
+// text in the chat also carries a visible id and notes that the session never wrote.
+export function withReplyQuote(
+  m: Inbound, body: string, linked: readonly string[] = [], own: Pick<Session, 'name' | 'backendSessionId'> | null = null, ownBody: string | null = null,
+): string {
   const lines: string[] = []
-  if (own !== null && m.replyToId !== null && m.replyToText !== null && !m.replyQuoted) {
+  if (own !== null && m.replyToId !== null && ownBody !== null && !m.replyQuoted) {
+    lines.push(`[reply to #${wireNum(m.replyToId)} (your message): "${shortQuoteText(ownBody, own)}"]`)
+  } else if (own !== null && m.replyToId !== null && m.replyToText !== null && !m.replyQuoted) {
     lines.push(`[reply to #${wireNum(m.replyToId)} (your message): "${shortQuoteText(m.replyToText, own)}"]`)
   } else if (m.replyToText !== null) {
     const to = m.replyToId === null ? 'reply to' : `reply to #${wireNum(m.replyToId)}`
@@ -421,7 +436,7 @@ export async function send(router: Router, s: Session, m: Inbound, p: Prepared, 
   const now = router.clock.now()
   const busy = turnBusy(s, now)
   const meta = { ...p.meta, ts: new Date(now).toISOString() }
-  const content = (opts.repeat ? `${REPEAT_LINE}\n` : '') + (m.forwarded ? FORWARD_PREFIX : '') + withReplyQuote(m, p.body, linkedFor(router, m.text), isOwnReply(router, s, m) ? s : null)
+  const content = (opts.repeat ? `${REPEAT_LINE}\n` : '') + (m.forwarded ? FORWARD_PREFIX : '') + withReplyQuote(m, p.body, linkedFor(router, m.text), ...ownQuote(router, s, m))
   router.intake?.noteStep(m.intakeKeys ?? [], 'deliver', sessionRef(s))
   crashPoint('deliver:after-step')
   // The agent may hold no delivery for a session that is still starting: then the user is told, as for a lost connection.
