@@ -27,6 +27,8 @@ export type IntakeDeps = {
   alert: (text: string) => void
   // Stops the router at once: an update that could not be stored must not be confirmed to the chat app. Called once.
   fatal: (reason: string) => void
+  // Mode "keep": whether the router is locked now. Must be right also before the router has started.
+  locked?: () => boolean
 }
 
 export type Intake = {
@@ -53,6 +55,8 @@ export type Intake = {
   messages: MessagesStore
   // The whole album, kept on its first row before the rows of the other files end in it.
   noteAlbum: (keys: readonly string[], m: Inbound) => void
+  // Whether the message of these rows came in during a lock (lockMarked over its rows).
+  lockedIn: (keys: readonly string[]) => boolean
   noteWait: (id: number, reason: WaitReason) => void
   // The id of the row of an update that is being handled, or null.
   rowOf: (keys: readonly string[]) => number | null
@@ -144,6 +148,14 @@ function minimalOf(item: IntakeItem): IntakeItem {
   }
 }
 
+// The one rule for the mark of a lock (`lockedIn` of chat-types.ts) where rows are joined or merged, as for the files of an
+// album or a message and its edits: the joined message is one of a lock when ANY of its parts is. Every place that builds
+// one message from several rows or payloads asks here, so the mark cannot be lost on the way.
+export function lockMarked(parts: Iterable<unknown>): boolean {
+  for (const p of parts) if (typeof p === 'object' && p !== null && (p as { lockedIn?: unknown }).lockedIn === true) return true
+  return false
+}
+
 export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeMode = 'shadow'): Intake {
   // Intake key to row id, for the items that were handled and are not settled yet.
   const rows = new Map<string, number>()
@@ -151,6 +163,14 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
   const flowing = new Set<number>()
   // Set at the first disk problem: from then on nothing is handled.
   let broken = false
+
+  // A key leaves the map: its row is not being handled any more either. Every place that drops a key goes through here,
+  // so `flowing` cannot keep the id of a row that has ended.
+  function forget(key: string): void {
+    const id = rows.get(key)
+    if (id !== undefined) flowing.delete(id)
+    rows.delete(key)
+  }
 
   function diskFailure(key: string, e: unknown): 'drop' {
     deps.log(`intake: disk error on ${key}: ${reasonOf(e)}`)
@@ -178,8 +198,13 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
     return 'drop'
   }
 
-  function intake(item: IntakeItem): 'handle' | 'drop' {
+  function intake(given: IntakeItem): 'handle' | 'drop' {
     if (broken) return 'drop'
+    // Mode "keep": a message that comes in while the router is locked is marked in the row's first write, so it is known
+    // as one of a lock however late it is handled, also after a kill (handlers/inbound.ts).
+    const item: IntakeItem = mode === 'keep' && given.kind !== 'press' && deps.locked?.() === true
+      ? { ...given, inbound: { ...given.inbound, lockedIn: true } }
+      : given
     const key = item.intakeKey
     let v: IntakeVerdict
     try {
@@ -228,7 +253,7 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
       const other = rows.get(key)
       if (other === undefined) continue
       if (store.get(other)?.state === 'received') store.apply(other, { event: { t: 'merge', into: id } }, deps.now())
-      rows.delete(key)
+      forget(key)
     }
     return id
   }
@@ -334,7 +359,7 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
         endRow(id, 'refuse', f.reason ? `${outcome}: ${f.reason}` : outcome)
       }
       const state = store.get(id)?.state
-      if (state !== undefined && SETTLED.has(state) && keys[0] !== undefined) rows.delete(keys[0])
+      if (state !== undefined && SETTLED.has(state) && keys[0] !== undefined) forget(keys[0])
     })
   }
 
@@ -354,7 +379,8 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
     }
     // A routed row fails its start by way of the start it was to get: the state rules know no other way there.
     if (wait === 'start-failed' && store.get(id)?.state === 'routed') store.wait(id, 'starting', f.target?.name ?? null, now)
-    store.wait(id, wait, f.target?.name ?? null, now)
+    // The words of the failure's question are kept with the wait when the caller gives them (keepFailed).
+    store.wait(id, wait, f.detail ?? f.target?.name ?? null, now)
   }
 
   // The router is done with an update: a row that waits stays open with its reason, and any other row ends here.
@@ -367,7 +393,7 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
       const id = leadRow(keys)
       const row = id === null ? null : store.get(id)
       if (id === null || row === null || row.state === 'waiting') return
-      if (keys[0] !== undefined) rows.delete(keys[0])
+      if (keys[0] !== undefined) forget(keys[0])
       if (SETTLED.has(row.state)) return
       if (row.kind !== 'press') deps.log(`intake: ${keys[0]} ended without an outcome`)
       endRow(id, 'done', row.kind === 'press' ? 'tap' : 'none')
@@ -404,9 +430,21 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
     return out
   }
 
+  function lockedIn(keys: readonly string[]): boolean {
+    try {
+      return lockMarked(keys.map((k) => rows.get(k)).map((id) => (id === undefined ? null : store.get(id)?.payload)))
+    } catch (e) {
+      // Not readable: the stricter side.
+      deps.log(`intake: lock mark not read: ${reasonOf(e)}`)
+      return true
+    }
+  }
+
   function noteAlbum(keys: readonly string[], m: Inbound): void {
     guarded(keys, 'the album', () => {
       const id = keys[0] === undefined ? undefined : rows.get(keys[0])
+      // The joined message is the adapter's object: the mark of a lock is on the rows, so it is put on here.
+      if (lockedIn(keys) || lockMarked([m])) m.lockedIn = true
       if (id !== undefined) store.patch(id, { payload: m }, deps.now())
     })
   }
@@ -420,5 +458,5 @@ export function makeIntake(store: MessagesStore, deps: IntakeDeps, mode: IntakeM
   }
 
   const rowOf = (keys: readonly string[]): number | null => (keys[0] === undefined ? null : rows.get(keys[0]) ?? null)
-  return { replays: mode === 'on' || mode === 'keep', keeps: mode === 'keep', rowOf, busy: (id: number) => flowing.has(id), messages: store, recover, noteAlbum, noteWait, noteAsked, intake, notePrepared, noteStep, noteFiles, noteOutcome, settle, endOldRows, close: () => store.close() }
+  return { replays: mode === 'on' || mode === 'keep', keeps: mode === 'keep', rowOf, busy: (id: number) => flowing.has(id), messages: store, recover, noteAlbum, lockedIn, noteWait, noteAsked, intake, notePrepared, noteStep, noteFiles, noteOutcome, settle, endOldRows, close: () => store.close() }
 }

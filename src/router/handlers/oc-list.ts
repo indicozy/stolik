@@ -1,4 +1,5 @@
 // Router /oc: the opencode desk's recent sessions as buttons, and the tap that attaches one (T6).
+import { atTap, dropShown, endTap, HANDLED_TEXT, keepShown, placeShown, takeTap } from '../buttons.ts'
 import { tmpdir } from 'node:os'
 import { basename } from 'node:path'
 import type { ButtonPress } from '../../brain/chat-types.ts'
@@ -70,11 +71,17 @@ export async function sendOcList(router: Router, replyTo: MessageId, scope?: { c
   const id = newRouteId()
   putOc(router, id, items, now, scope?.to)
   const rows = items.map((it, i) => [{ text: ocLabel(it, now, router.registry.get(serviceKey(it.id)) !== undefined), data: ocCallbackData(id, i) }])
+  // Config `buttons` "durable": the list and its buttons as shown are kept as a row (buttons.ts).
+  const kept = router.ocLists.get(id)
+  if (kept) keepShown(router, 'oc', id, kept, rows.flat().map((b) => ({ label: b.text, data: b.data })), OC_PENDING_TTL_MS, OC_PENDING_CAP, kept.to ? { to: kept.to } : {})
   const to = scope ? scope.to : sendTarget(router, 'resume-picker')
   const text = 'Pick an opencode session to attach. Its messages come here from then on.'
   await router.chat
     .sendText(text, { rows, replyTo, ...to })
-    .then((msgId) => logOutgoing(router, { kind: 'oc', text, topic_id: to.thread ?? null, tg_message_id: msgId }))
+    .then((msgId) => {
+      placeShown(router, 'oc', id, msgId, to.dm === true)
+      logOutgoing(router, { kind: 'oc', text, topic_id: to.thread ?? null, tg_message_id: msgId })
+    })
     .catch((e) => router.logger.log(`send failed: ${errMsg(e)}`))
 }
 
@@ -93,12 +100,28 @@ export async function onOcCallback(router: Router, cb: ButtonPress, r: { pending
   const answer = (t?: string) => router.chat.ackButton(cb.pressId, t).catch(() => {})
   const desk = router.desk
   if (!desk) return answer('opencode desk sessions are off')
+  // Config `buttons` "durable": the list is read from its row, once, and the tap acts on what the keyboard showed.
+  const at = atTap<PendingOc>(router, 'oc', r.pendingId)
+  if (at.state === 'used') return answer(HANDLED_TEXT)
+  if (at.state === 'live') router.ocLists.set(r.pendingId, at.v)
+  else if (at.state === 'gone') router.ocLists.delete(r.pendingId)
   const p = router.ocLists.get(r.pendingId)
   const item = p?.items[r.idx]
   if (!p || !item || router.clock.now() - p.createdAt > OC_PENDING_TTL_MS) {
     router.ocLists.delete(r.pendingId)
+    dropShown(router, 'oc', r.pendingId)
     return answer('expired, send /oc again')
   }
+  // The tap is a claim there, so the attach runs once.
+  if (!takeTap(router, 'oc', r.pendingId, cb)) return answer(HANDLED_TEXT)
+  try {
+    return await ocTapped(router, desk, p, item, answer)
+  } finally {
+    endTap(router, 'oc', r.pendingId, 'done')
+  }
+}
+
+async function ocTapped(router: Router, desk: NonNullable<Router['desk']>, p: PendingOc, item: OcSessionInfo, answer: (t?: string) => Promise<void>): Promise<void> {
   const to = p.to ?? {}
   await answer()
   if (router.registry.get(serviceKey(item.id))) {

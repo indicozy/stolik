@@ -1,10 +1,11 @@
 // The buttons under a message that a restart left to the owner (replay.ts): Send now, Run again or Retry, and Drop. A tap
 // is taken once: the claim and the change of the message are one write, so a restart cannot take the tap twice.
+import { dropShown } from '../buttons.ts'
 import { askLocked, contentHash } from '../dispatch.ts'
 import { randomBytes } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import type { ButtonPress, Inbound, MessageId } from '../../brain/chat-types.ts'
-import { ASK_EXPIRE_MS } from '../../brain/inbox.ts'
+import { ASK_EXPIRE_MS, UNASKED_ENDS, UNASKED_EXPIRE_MS } from '../../brain/inbox.ts'
 import type { ButtonRow, InboxRow } from '../../brain/messages-types.ts'
 import type { Router } from '../core.ts'
 import { errMsg } from '../log.ts'
@@ -30,6 +31,8 @@ export function goLabel(row: InboxRow): string {
   if (row.reason === 'interrupted') return 'Run again'
   if (row.reason === 'start-failed' || row.reason === 'transcription-failed' || row.reason === 'download-failed') return 'Retry'
   if (row.reason === 'quota') return 'Start anyway'
+  // An edit that could not be put into its message or sent to its session.
+  if (row.kind === 'edit' && row.reason === 'needs-choice') return 'Send as a new message'
   return 'Send now'
 }
 
@@ -132,7 +135,10 @@ export async function onLateCallback(router: Router, cb: ButtonPress, tap: LateT
   if (tap.action === 'drop') {
     // The audio that was kept for a Retry goes with the message, and so do the route buttons shown for it.
     dropFiles(row)
-    if (payload.routeId !== undefined) router.routePending.delete(payload.routeId)
+    if (payload.routeId !== undefined) {
+      router.routePending.delete(payload.routeId)
+      dropShown(router, 'route', payload.routeId)
+    }
   }
   if (tap.action === 'send') goOnLate(router, row)
 }
@@ -174,7 +180,10 @@ export function expireLate(router: Router, now: number): void {
     return
   }
   for (const row of messages.open()) {
-    if (row.state !== 'waiting' || row.askedAt === null || now - row.askedAt < ASK_EXPIRE_MS) continue
+    // A row only a tap can end and whose question never went out (the chat refused it for two days) ends too, by the state rule (brain/inbox.ts): neither it
+    // nor its kept audio stays for ever.
+    const unasked = row.askedAt === null && row.reason !== null && UNASKED_ENDS.has(row.reason) && now - row.receivedAt >= UNASKED_EXPIRE_MS
+    if (row.state !== 'waiting' || (!unasked && (row.askedAt === null || now - row.askedAt < ASK_EXPIRE_MS))) continue
     try {
       messages.apply(row.id, { event: { t: 'expire' } }, now)
       dropFiles(row)

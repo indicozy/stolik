@@ -944,6 +944,8 @@ export function harness(opts: {
   queuedChat?: boolean
   // How answers go out (RouterDeps.outbox). It needs `intake`. Absent: 'memory'.
   outbox?: 'memory' | 'shadow' | 'durable'
+  // Config `buttons`: 'durable' keeps the entries behind buttons in the message store of `intake`.
+  buttons?: 'memory' | 'durable'
   // The speech-to-text port (RouterDeps.ml). Absent: a transcription that is always empty.
   ml?: Pick<MlPort, 'transcribe' | 'close'>
   // The router's state and attachments folders (RouterDeps.stateDir, inboxDir) and the outbound file mode (outboundFiles).
@@ -992,6 +994,7 @@ export function harness(opts: {
     statusButton: opts.statusButton,
     intake,
     outbox: opts.outbox,
+    buttons: opts.buttons,
     maxSpawnedSessions: opts.maxSpawnedSessions,
     socketPath: '/fake/router.sock',
     chat: opts.queuedChat ? new QueuedChat(chat, '111', new OutboundQueues(clock)) : chat,

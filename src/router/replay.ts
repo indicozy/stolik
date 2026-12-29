@@ -5,6 +5,7 @@
 //  - It was being given to a session: that session gets it again, marked as a possible repeat.
 //  - Its session was starting: it is given to that session when it registers.
 //  - Something had begun that must not run twice, or it is over 10 minutes old: the owner is told, nothing is sent.
+import { wasCutOffTap } from './buttons.ts'
 import type { AlbumItem, Inbound } from '../brain/chat-types.ts'
 import type { InboxRow, SessionRef } from '../brain/messages-types.ts'
 import type { Session } from '../brain/sessions.ts'
@@ -16,7 +17,7 @@ import { basename } from 'node:path'
 import type { Router } from './core.ts'
 import { keptLine, prepare, send } from './deliver.ts'
 import { findSession, inboundOf, rightsFit, wake } from './dispatch.ts'
-import { WAIT_LOCKED, WAIT_NOT_CONNECTED } from './intake.ts'
+import { WAIT_LOCKED, WAIT_NOT_CONNECTED, lockMarked } from './intake.ts'
 import { keepRow } from './keep.ts'
 import { errMsg } from './log.ts'
 import { onInbound } from './handlers/inbound.ts'
@@ -145,7 +146,7 @@ export function replayAtStart(router: Router): void {
   }
   // A message that waits for its start is handled by its own job, when the chat's queue reaches it. Its wait ends at the start's timeout.
   // Mode "keep": nothing is asked while the router is locked. The sweeps ask once it is unlocked (askAgain).
-  if (!(intake.keeps && router.locked)) for (const row of told) void tellOwner(router, row, whyOf(row, gap))
+  if (!(intake.keeps && router.locked)) for (const row of told) void tellOwner(router, row, keptWords(intake.messages, row) ?? whyOf(row, gap))
   const awaited = queue.filter((q) => q.job.how === 'awaited').length
   if (queue.length + told.length > 0) {
     router.logger.log(`after the restart: ${queue.length} message(s) handled again, ${awaited} waiting for a start, ${told.length} left to the owner`)
@@ -416,6 +417,8 @@ async function tellOwner(router: Router, row: InboxRow, text: string): Promise<v
   state?.telling.add(row.id)
   try {
     if ('pressId' in row.payload) {
+      // A tap that claimed a durable button gets its own line, with Do it again (buttons.ts).
+      if (wasCutOffTap(router, row.payload.pressId)) return
       await say(router, 'A restart cut off a button you tapped. Tap it again if nothing happened.')
       return
     }
@@ -426,7 +429,24 @@ async function tellOwner(router: Router, row: InboxRow, text: string): Promise<v
 }
 
 // The reasons of a notice that did not go out at the start: it is asked again at the sweeps, until it is out.
-const ASK_AGAIN: ReadonlySet<WaitReason> = new Set(['stale', 'interrupted', 'start-failed', 'not-connected'])
+const ASK_AGAIN: ReadonlySet<WaitReason> = new Set(['stale', 'interrupted', 'start-failed', 'not-connected', 'transcription-failed', 'download-failed'])
+
+// Whether a waiting row is one only a tap can end and so must have a question: the reasons above, and an edit that waits
+// for the owner's choice (a message that waits for a choice has its route buttons instead).
+function needsQuestion(row: InboxRow): boolean {
+  if (row.reason === null) return false
+  return ASK_AGAIN.has(row.reason) || (row.reason === 'needs-choice' && row.kind === 'edit')
+}
+
+// The words of the question a row was first asked with, kept with its wait (keepFailed, applyEdit). Null when none is kept:
+// then the words of a start apply (whyOf).
+function keptWords(messages: MessagesStore, row: InboxRow): string | null {
+  if (row.reason !== 'start-failed' && row.reason !== 'transcription-failed' && row.reason !== 'download-failed' && row.reason !== 'needs-choice') return null
+  const open = messages.waits(row.id).filter((w) => w.reason === row.reason).at(-1)
+  const words = open?.detail ?? null
+  // A detail that is a name and not a sentence (an older row) is not a question.
+  return words !== null && /\s/.test(words.trim()) ? words : null
+}
 
 // Called at every sweep. An open message whose notice did not go out is asked again. A row with a live late button is not.
 // A failure on one row is logged and the others go on.
@@ -444,11 +464,13 @@ export function askAgain(router: Router): void {
     return
   }
   for (const row of intake.messages.open()) {
-    if (row.state !== 'waiting' || row.askedAt !== null || row.reason === null || !ASK_AGAIN.has(row.reason)) continue
+    if (row.state !== 'waiting' || row.askedAt !== null || row.reason === null || !needsQuestion(row)) continue
+    // Still in its first handling: its own question is on the way.
+    if (intake.busy(row.id)) continue
     // Mode "keep": the sweep of the dispatcher asks about these, after 10 minutes (sweepWaiting).
     if (intake.keeps && DISPATCHED.has(row.reason)) continue
     if (live.some((b) => b.inboxId === row.id)) continue
-    tellOwner(router, row, whyOf(row, state.gap)).catch((e: unknown) => router.logger.log(`notice not asked again: ${errMsg(e)}`))
+    tellOwner(router, row, keptWords(intake.messages, row) ?? whyOf(row, state.gap)).catch((e: unknown) => router.logger.log(`notice not asked again: ${errMsg(e)}`))
   }
 }
 
@@ -468,6 +490,7 @@ function joinAlbums(rows: InboxRow[]): Array<{ id: number; m: Inbound }> {
       continue
     }
     lead.intakeKeys?.push(row.intakeKey)
+    if (lockMarked([lead, m])) lead.lockedIn = true
     if (lead.text === '') lead.text = m.text
     if (!lead.album?.some((i) => i.messageId === m.messageId)) lead.album?.push(albumItem(m))
   }

@@ -40,8 +40,8 @@ import { MODEL_RE, PROFILE_NAME_RE } from '../../config.ts'
 import { helpText, INBOUND_RATE_LIMIT, INBOUND_RATE_WINDOW_MS, formatList, permissionRefusal, permissionVerdict, resolveMsgRef, resolveProject, chunkText, textLimit, routeInbound, isCommandText, isOwnerUser, liveSummary, type ReplyRef } from '../state.ts'
 import { currentTrace, isTraceCommand } from '../../brain/observe.ts'
 import { errMsg, log } from '../log.ts'
-import { canReceiveNow, findSession, noteQuotaAsked, rightsFit, wake } from '../dispatch.ts'
-import { WAIT_CHOICE, WAIT_LOCKED, WAIT_QUOTA, WAIT_RATE } from '../intake.ts'
+import { askLocked, canReceiveNow, findSession, noteQuotaAsked, rightsFit, wake } from '../dispatch.ts'
+import { WAIT_CHOICE, WAIT_LOCKED, WAIT_QUOTA, WAIT_RATE, lockMarked } from '../intake.ts'
 import { keepRow } from '../keep.ts'
 import { olderGoesOn } from '../replay.ts'
 import { askOwner } from './late.ts'
@@ -116,6 +116,18 @@ function wakeAfterRate(router: Router): void {
 }
 
 async function handleInbound(router: Router, m: Inbound, replay: boolean): Promise<void> {
+  // Mode "keep": a message that came in during a lock (marked in its row at intake) and that the owner has not sent on is
+  // never handled as a normal message, new or replayed, locked or not: it waits as locked and the owner is asked about it.
+  // This covers one that is handled only after the unlock, and one the router died on.
+  const own = router.intake?.keeps ? router.intake.messages.get(router.intake.rowOf(m.intakeKeys ?? []) ?? -1) : null
+  // An album has a row per file, and one of a lock is enough.
+  if (own && (lockMarked([m, own.payload]) || router.intake?.lockedIn(m.intakeKeys ?? []))) m.lockedIn = true
+  if (own && m.lockedIn && !own.lateOk && !router.locked) {
+    const verdict = (m.kind === 'text' || m.kind === 'edited') && !m.forwarded && permissionVerdict(m.text) !== null
+    if (verdict || keepRow(router, m, WAIT_LOCKED) === null) return settle(router, m, 'refused', { reason: 'locked' })
+    void askLocked(router).catch((e: unknown) => router.logger.log(`locked messages not asked about: ${errMsg(e)}`))
+    return
+  }
   if (router.locked) {
     // Mode "keep": the owner's message waits for the unlock (the sender was checked before this). Else it is refused.
     // It is never sent on by itself: after the unlock the owner is asked about it (askLocked in dispatch.ts). An approval
@@ -742,7 +754,7 @@ export async function applyEdit(router: Router, edit: InboxRow, m: Inbound): Pro
   if (orig) messages.patch(edit.id, { editOf: orig.id }, now)
   let why = EDIT_ENDED
   // The mark of an edit that came in during a lock goes with its text.
-  const mark = m.lockedIn ? { lockedIn: true as const } : {}
+  const mark = lockMarked([m, orig?.payload]) ? { lockedIn: true as const } : {}
   if (orig && orig.state === 'waiting' && orig.reason === 'locked' && 'text' in orig.payload) {
     // The owner is asked about this message. A question that shows the old text is no way to send the new one: its tap is
     // checked against what it showed, and the owner is asked again (onLateCallback).
@@ -770,7 +782,8 @@ export async function applyEdit(router: Router, edit: InboxRow, m: Inbound): Pro
   } else if (orig && !['handed', 'refused', 'expired', 'dropped', 'done', 'merged'].includes(orig.state)) {
     why = EDIT_NOT_APPLIED
   }
-  const row = keepRow(router, m, WAIT_CHOICE)
+  // The text is kept with the wait, for the sweep that asks again when this question cannot be sent (askAgain).
+  const row = keepRow(router, m, WAIT_CHOICE, { detail: why })
   if (row) return askOwner(router, row, m, why, { label: 'Send as a new message' })
   return say(router, "This edit can't be delivered (its session is gone). Send it again as a new message.", m.messageId, inboundTarget(router, m))
 }

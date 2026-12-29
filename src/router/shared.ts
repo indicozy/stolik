@@ -1,4 +1,5 @@
 // Shared router types, constants and small helpers (moved out of core.ts; behaviour unchanged).
+import type { Rows } from './state.ts'
 import { randomBytes } from 'node:crypto'
 import type { Inbound, SendTarget } from '../brain/chat-types.ts'
 import type { ResumeItem } from '../brain/resume.ts'
@@ -142,6 +143,12 @@ export type RoutePending = {
   text: string
   // ask / moving / confirm: session buttons index into this list (confirm: the live sessions for Other…). Other modes: unused.
   candidates: Session[]
+  // Config `buttons` "durable": the inbox row of the message (null: it has none), and whether this entry was read back
+  // from its row after a restart (handlers/route.ts).
+  rowId?: number | null
+  fromRow?: boolean
+  // ask: rows that stand under the session buttons (the Drop of a message sent on late), kept for a redraw.
+  more?: Rows
   // delivered / moving: the session the message went to first.
   from?: Session
   // confirm: the session a name or the model preselected (a session confirm).

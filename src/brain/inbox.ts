@@ -4,6 +4,10 @@ import type { InboxEvent, InboxNext, InboxRow, InboxState, InboxStep, InboxView,
 
 export const AUTO_DELIVER_MS = 10 * 60_000
 export const ASK_EXPIRE_MS = 24 * 60 * 60_000
+// A row that waits for a failure (Retry / Drop) and whose question never went out ends this long after its receipt: neither
+// the row nor its kept audio stays for ever. No other row ends without having been asked about.
+export const UNASKED_EXPIRE_MS = 2 * ASK_EXPIRE_MS
+export const UNASKED_ENDS: ReadonlySet<WaitReason> = new Set<WaitReason>(['start-failed', 'transcription-failed', 'download-failed'])
 
 // Commands that only read: running them again at start changes nothing.
 export const READ_ONLY_COMMANDS: ReadonlySet<string> = new Set(['/list', '/help', '/usage', '/profiles'])
@@ -38,10 +42,18 @@ export function mayAutoDeliver(row: Pick<InboxRow, 'receivedAt' | 'lateOk' | 'as
 // What an open row becomes at start. A row that waits for the owner's tap keeps its own question. A row the owner sent on
 // (late_ok) has no age limit, but after a gap (another build ran in between) nothing goes on by itself.
 export function atRestart(
-  row: Pick<InboxRow, 'state' | 'reason' | 'step' | 'receivedAt' | 'kind' | 'lateOk'>,
+  row: Pick<InboxRow, 'state' | 'reason' | 'step' | 'receivedAt' | 'kind' | 'lateOk'> & { payload?: unknown },
   now: number,
   gap: boolean,
 ): 'replay' | 'redeliver-labelled' | 'await-spawn' | 'stale' | 'interrupted' | 'keep-waiting' {
+  // A message that came in during a lock (the mark in its payload) and that the owner has not sent on is chosen by that
+  // mark, whatever its age and also over a gap: it never becomes stale. It keeps waiting as locked, or it is handled again,
+  // which makes it wait as locked (handlers/inbound.ts). Either way the owner gets the question of the lock, with the
+  // stored content, and not the general one.
+  const p = row.payload
+  const marked = !row.lateOk && typeof p === 'object' && p !== null && (p as { lockedIn?: unknown }).lockedIn === true
+  if (marked && row.state === 'waiting' && row.reason === 'locked') return 'keep-waiting'
+  if (marked && row.state === 'received' && row.step === null) return 'replay'
   if (row.state === 'waiting' && row.reason !== null && OWNER_ENDS.has(row.reason)) return 'keep-waiting'
   const step = row.step
   if (step !== null) {
@@ -137,7 +149,12 @@ function transition(row: InboxView, e: InboxEvent, now: number): InboxStep {
     case 'merge':
       return (row.state === 'received' || row.state === 'waiting') && row.kind === 'message' ? to('merged') : refused(`${row.state} cannot be merged`)
     case 'expire':
-      if (row.state !== 'waiting' || row.askedAt === null) return refused('nothing was asked')
+      if (row.state !== 'waiting') return refused('nothing was asked')
+      if (row.askedAt === null) {
+        // Only a failure that a tap alone can end, and only when its question could not be sent for two days.
+        const failure = row.reason !== null && UNASKED_ENDS.has(row.reason)
+        return failure && now - row.receivedAt >= UNASKED_EXPIRE_MS ? to('expired') : refused('nothing was asked')
+      }
       return now - row.askedAt >= ASK_EXPIRE_MS ? to('expired') : refused('not 24 hours since the ask')
     case 'restart':
       return restart(row, e)

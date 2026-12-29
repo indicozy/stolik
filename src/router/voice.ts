@@ -45,11 +45,29 @@ export async function sendVoiceEcho(router: Router, m: Inbound, echo: VoiceEcho)
     .catch(() => {})
 }
 
+// How long the echo of a voice message can be shown again from the message store.
+export const ECHO_KEEP_MS = 7 * 24 * 60 * 60 * 1000
+
+// Config `buttons` "durable": the echo of a voice message of an earlier run, from the transcript its inbox row keeps, for
+// 7 days. Only a voice message of this chat that has a transcript.
+function storedEcho(router: Router, cb: ButtonPress, messageId: MessageId): VoiceEcho | null {
+  const messages = router.buttonRows
+  if (!messages) return null
+  try {
+    const row = messages.byMessage(cb.chat.id, messageId)
+    if (!row || row.transcriptRaw === null || row.transcriptRaw === '') return null
+    if (router.clock.now() - row.receivedAt > ECHO_KEEP_MS) return null
+    return { raw: row.transcriptRaw, clean: row.transcriptRaw, unpolished: false }
+  } catch {
+    return null
+  }
+}
+
 // The raw / clean toggle on an echo: edits the echo to show the other version and its button. `c.messageId` is the voice
 // message's id, as the echo's button carried it (see echoRows).
 export async function onVoiceCallback(router: Router, cb: ButtonPress, c: { messageId: MessageId; show: Shown }): Promise<void> {
   const answer = (t?: string) => router.chat.ackButton(cb.pressId, t).catch(() => {})
-  const echo = echoMap(router).get(c.messageId)
+  const echo = echoMap(router).get(c.messageId) ?? storedEcho(router, cb, c.messageId)
   if (!echo || cb.message === null) return answer('Expired.')
   await router.chat.editRows(cb.message, echoText(echo, c.show), echoRows(c.messageId, echo, c.show)).catch(() => {})
   return answer()
