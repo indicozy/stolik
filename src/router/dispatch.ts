@@ -205,28 +205,81 @@ function wakeRate(router: Router, messages: MessagesStore): void {
   }
 }
 
-const CAME_LOCKED = 'This came in while the bot was locked, so it was not handled. Use a button below to send it now, or drop it.'
+// At most this many characters of a message are shown in the question about it.
+export const LOCKED_SHOWN_MAX = 300
+
+// What kind of message it is, when it is more than text.
+function kindLine(m: Inbound): string {
+  if (m.album && m.album.length > 0) {
+    const names = m.album.map((f) => f.fileName).filter((n): n is string => n !== undefined)
+    return ` It is an album of ${m.album.length} files${names.length > 0 ? `: ${names.join(', ')}` : ''}.`
+  }
+  if (m.kind === 'voice') return ' It is a voice note.'
+  if (m.kind === 'photo') return ' It is a photo.'
+  if (m.kind === 'text' || m.kind === 'edited') return ''
+  return ` It is a file${m.fileName ? `: ${m.fileName}` : ` (${m.kind})`}.`
+}
+
+// The question about a message that came in while the router was locked. The message above it in the chat may have been
+// edited or deleted since, and Send now sends what is stored: so the question shows the stored content itself, as plain
+// text, cut to LOCKED_SHOWN_MAX characters with the number of the rest. `edited` says that an edit changed it.
+export function lockedPrompt(row: InboxRow, edited: 'no' | 'during' | 'after' = 'no'): string {
+  const m = row.payload as Inbound
+  const head = row.kind === 'edit'
+    ? 'This edit of an earlier message came in while the bot was locked, so it was not handled.'
+    : 'This came in while the bot was locked, so it was not handled.'
+  const changed = edited === 'during' ? ' It was edited during the lock; this is its newest text.'
+    : edited === 'after' ? ' It was edited after this question was first shown; this is its newest text.' : ''
+  const chars = Array.from(m.text ?? '')
+  const shown = chars.length === 0 ? '(no text)'
+    : chars.length > LOCKED_SHOWN_MAX ? `${chars.slice(0, LOCKED_SHOWN_MAX).join('')}… (${chars.length - LOCKED_SHOWN_MAX} more characters)` : chars.join('')
+  return `${head}${changed}${kindLine(m)}\n${shown}\nUse a button below to send it now, or drop it.`
+}
 
 // /lock means: ignore every message until the router is unlocked at the desk. Whoever wrote during the lock may not be the
 // owner, so a message that came in then is never sent on by itself, however young it is. Once the router is unlocked the
 // owner is asked about each one, once, oldest first (Send now / Drop). Nothing is shown while the lock holds. Called at
 // the unlock and at every sweep, which also covers a start after a restart.
+// A message and its edits that all came in during the lock are one question: the newest text is put into the message
+// (it is what the question shows and what Send now sends) and the edit rows end. Of several edits of a message that is not
+// itself asked about here, only the newest is asked about.
 export async function askLocked(router: Router): Promise<void> {
   const intake = router.intake
   if (!intake?.keeps || router.locked) return
   const st = stateOf(router)
   const messages = intake.messages
   const live = messages.liveButtons('late')
-  for (const row of messages.open()) {
-    if (row.state !== 'waiting' || row.reason !== 'locked' || row.askedAt !== null || row.kind === 'press') continue
-    if (st.asking.has(row.id) || live.some((b) => b.inboxId === row.id)) continue
+  const waits = (r: InboxRow | null): r is InboxRow => r !== null && r.state === 'waiting' && r.reason === 'locked' && r.kind !== 'press'
+  const open = messages.open().filter(waits)
+  for (const first of open) {
+    if (first.askedAt !== null || st.asking.has(first.id) || live.some((b) => b.inboxId === first.id)) continue
     // Locked again while the earlier ones were asked: the rest waits for the next unlock.
     if (router.locked) return
+    let row = messages.get(first.id)
+    if (!waits(row)) continue
+    const now = router.clock.now()
+    // The edits of the same chat message that wait for the lock too, oldest first, as they are now.
+    const edits = open
+      .filter((e) => e.kind === 'edit' && e.id !== first.id && e.askedAt === null && e.chatId === first.chatId && e.messageId === first.messageId)
+      .map((e) => messages.get(e.id))
+      .filter(waits)
+    let edited = false
+    if (row.kind === 'edit' && edits.some((e) => e.id > first.id)) {
+      messages.apply(row.id, { event: { t: 'drop' }, set: { outcome: 'replaced by a newer edit' } }, now)
+      continue
+    }
+    const newest = edits.at(-1)
+    if (row.kind === 'message' && newest && 'text' in row.payload && 'text' in newest.payload) {
+      // The text first, then the ends of the edit rows: a stop in between leaves the edits to be put in again.
+      row = messages.patch(row.id, { payload: { ...row.payload, text: newest.payload.text } }, now)
+      for (const e of edits) messages.apply(e.id, { event: { t: 'drop' }, set: { outcome: 'put into the message it edits' } }, now)
+      edited = true
+    }
     st.asking.add(row.id)
     try {
-      await askOwner(router, row, inboundOf(row), CAME_LOCKED)
+      await askOwner(router, row, inboundOf(row), lockedPrompt(row, edited ? 'during' : 'no'))
     } finally {
-      st.asking.delete(row.id)
+      st.asking.delete(first.id)
     }
   }
 }

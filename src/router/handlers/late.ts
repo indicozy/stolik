@@ -80,6 +80,25 @@ export async function askOwner(router: Router, row: InboxRow, m: Inbound, text: 
   if (!opts.early) router.intake?.noteAsked(row.id)
 }
 
+// Changes the text of the question that is shown for a row, with its buttons as they are. True when the chat took the
+// change: only then may what the buttons send be changed too. False without a live question, or when the edit failed.
+export async function refreshAsk(router: Router, rowId: number, text: string): Promise<boolean> {
+  const messages = router.intake?.messages
+  const b = messages?.liveButtons('late').find((x) => x.inboxId === rowId && x.messageId !== null)
+  if (!messages || !b || b.messageId === null) return false
+  const row = messages.get(rowId)
+  if (!row) return false
+  const rows: Rows = [[{ text: goLabel(row), data: `lt:${b.ref}:s` }, { text: 'Drop', data: `lt:${b.ref}:d` }]]
+  try {
+    await router.chat.editRows(b.messageId, text, rows)
+  } catch (e) {
+    router.logger.log(`question not changed: ${errMsg(e)}`)
+    return false
+  }
+  messages.updateButton(b.id, { ...(b.payload as object), text }, router.clock.now())
+  return true
+}
+
 // A tap on one of the buttons. A tap that is not live (taken, dropped, or ended) changes nothing.
 export async function onLateCallback(router: Router, cb: ButtonPress, tap: LateTap): Promise<void> {
   const answer = (t?: string) => router.chat.ackButton(cb.pressId, t).catch(() => {})

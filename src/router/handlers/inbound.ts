@@ -40,11 +40,11 @@ import { MODEL_RE, PROFILE_NAME_RE } from '../../config.ts'
 import { helpText, INBOUND_RATE_LIMIT, INBOUND_RATE_WINDOW_MS, formatList, permissionRefusal, permissionVerdict, resolveMsgRef, resolveProject, chunkText, textLimit, routeInbound, isCommandText, isOwnerUser, liveSummary, type ReplyRef } from '../state.ts'
 import { currentTrace, isTraceCommand } from '../../brain/observe.ts'
 import { errMsg, log } from '../log.ts'
-import { canReceiveNow, findSession, noteQuotaAsked, rightsFit, wake } from '../dispatch.ts'
+import { canReceiveNow, findSession, lockedPrompt, noteQuotaAsked, rightsFit, wake } from '../dispatch.ts'
 import { WAIT_CHOICE, WAIT_LOCKED, WAIT_QUOTA, WAIT_RATE } from '../intake.ts'
 import { keepRow } from '../keep.ts'
 import { olderGoesOn } from '../replay.ts'
-import { askOwner } from './late.ts'
+import { askOwner, refreshAsk } from './late.ts'
 import { pendingText } from '../../cli/chat.ts'
 import type { InboxRow, SessionRef, WaitReason } from '../../brain/messages-types.ts'
 import type { Router } from '../core.ts'
@@ -721,7 +721,9 @@ const EDIT_NOT_APPLIED = 'The message this edit is for is already on its way, so
 // The waits in which a message has no copy outside its row, so an edit can change it there.
 // A message of a start (it waits for it, or the start failed) is not among them: its text was changed to what the session
 // gets, so the prefix the routing took off is not known any more.
-const EDITABLE: ReadonlySet<WaitReason> = new Set<WaitReason>(['not-connected', 'backend-down', 'held', 'locked', 'rate-limit', 'quota', 'transcription-failed', 'download-failed'])
+// Nor is one that came in while locked: the owner is asked about its stored text, so that text changes only together with
+// the question (see applyEdit).
+const EDITABLE: ReadonlySet<WaitReason> = new Set<WaitReason>(['not-connected', 'backend-down', 'held', 'rate-limit', 'quota', 'transcription-failed', 'download-failed'])
 
 // Mode "keep": an edit, by the row of its original.
 //  - The original still waits: its text is replaced in place, in one write, and the session gets the new text once. A
@@ -736,7 +738,20 @@ export async function applyEdit(router: Router, edit: InboxRow, m: Inbound): Pro
   const orig = edit.messageId === null ? null : messages.byMessage(edit.chatId, edit.messageId)
   if (orig) messages.patch(edit.id, { editOf: orig.id }, now)
   let why = EDIT_ENDED
-  if (orig && orig.state === 'waiting' && orig.reason !== null && 'text' in orig.payload) {
+  if (orig && orig.state === 'waiting' && orig.reason === 'locked' && 'text' in orig.payload) {
+    // What the owner approves must be what is sent. Not asked about yet: the question will show the new text. Asked
+    // about: the text changes only when the question was changed to show it, in the same step.
+    const next: InboxRow = { ...orig, payload: { ...orig.payload, text: m.text } }
+    const shown = orig.askedAt === null && !messages.liveButtons('late').some((b) => b.inboxId === orig.id)
+      ? true
+      : await refreshAsk(router, orig.id, lockedPrompt(next, 'after'))
+    const cur = messages.get(orig.id)
+    if (shown && cur && cur.state === 'waiting' && cur.reason === 'locked') {
+      messages.patch(orig.id, { payload: next.payload }, router.clock.now())
+      return settle(router, m, 'command', { reason: 'edit applied' })
+    }
+    why = EDIT_NOT_APPLIED
+  } else if (orig && orig.state === 'waiting' && orig.reason !== null && 'text' in orig.payload) {
     const old = orig.payload.text
     const editable = EDITABLE.has(orig.reason) && orig.spawnToken === null
     const body = editable && orig.prepared !== null ? editedBody(old, m.text, orig.prepared.body) : null
