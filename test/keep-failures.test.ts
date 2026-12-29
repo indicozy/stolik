@@ -24,6 +24,14 @@ import { FakeConn, flush, harness, textFrom } from './helpers/fakes.ts'
 const PROJ = `${process.env.HOME ?? '/home'}/proj-keep`
 const NAME = 'proj-keep'
 
+// A change the message store refused, or a message that ended without an outcome, fails the test process: a test must not
+// pass over a row that was silently left as it was.
+function storeLog(line: string): void {
+  if (!/not kept|ended without an outcome/.test(line)) return
+  process.stderr.write(`message store: ${line}\n`)
+  process.exitCode = 1
+}
+
 type H = Awaited<ReturnType<typeof run>>
 
 function newStore(): MessagesStore {
@@ -32,7 +40,7 @@ function newStore(): MessagesStore {
 
 async function run(s: MessagesStore, mode: IntakeMode = 'keep') {
   let now = (): number => 0
-  const intake = makeIntake(s, { now: () => now(), log: () => {}, notice: () => {}, alert: () => {}, fatal: () => {} }, mode)
+  const intake = makeIntake(s, { now: () => now(), log: storeLog, notice: () => {}, alert: () => {}, fatal: () => {} }, mode)
   const transcripts: Array<string | Error> = []
   let transcribed = 0
   const ml = {
@@ -257,18 +265,102 @@ test('Drop on a failed transcription ends the message and deletes the audio; a s
   assert.equal(h.chat.answers[acks]?.text, 'Already handled.')
 })
 
-test('Retry of a failed transcription passes the lock: nothing is transcribed or sent while locked, and the message is not lost', async () => {
+test('Retry of a failed transcription while locked: the tap is refused, nothing is transcribed or sent, and the message still waits; after the unlock Retry works', async () => {
   const s = newStore()
   const h = await run(s)
   await connect(h)
   h.transcripts.push(new Error('worker down'), `to ${NAME}: spoken words`)
   await voice(h, 10)
+  const retry = buttons(h, 'Could not transcribe')[0]?.[1] ?? ''
   setLocked(h.router, true, 'test')
-  await tap(h, buttons(h, 'Could not transcribe')[0]?.[1] ?? '')
+  const before = h.chat.answers.length
+  await tap(h, retry)
+  await pass(h, 2 * SWEEP_MS)
+  assert.equal(h.chat.answers[before]?.text, 'locked')
+  assert.equal(h.transcribedCount(), 1, 'nothing is transcribed while locked')
+  assert.deepEqual(got(h), [], 'the lock is not passed')
+  assert.equal(row(s, 10)?.state, 'waiting', 'and the message is not lost to it')
+  assert.equal(row(s, 10)?.reason, 'transcription-failed')
+  setLocked(h.router, false, 'test')
+  await pass(h, 2 * SWEEP_MS)
+  assert.equal(h.transcribedCount(), 1, 'the unlock retries nothing by itself')
+  await tap(h, retry)
   await pass(h, 1000)
-  assert.equal(h.transcribedCount(), 1)
-  assert.deepEqual(got(h), [])
-  assert.notEqual(row(s, 10)?.state, 'handed')
+  assert.equal(h.transcribedCount(), 2)
+  assert.equal(got(h).length, 1)
+  assert.match(got(h)[0] ?? '', /spoken words/)
+  assert.equal(row(s, 10)?.state, 'handed')
+})
+
+// The lock comes between the tap and the work: the tap was taken, the router is locked before the message goes on.
+test('a Retry that was tapped just before the lock: nothing is transcribed while locked, the message waits as locked and goes on after the unlock', async () => {
+  const s = newStore()
+  const h = await run(s)
+  await connect(h)
+  h.transcripts.push(new Error('worker down'), `to ${NAME}: spoken words`)
+  await voice(h, 10)
+  const retry = buttons(h, 'Could not transcribe')[0]?.[1] ?? ''
+  // The message is put back into the queue by the tap, and the lock is set before the queue reaches it.
+  const requeue = h.chat.requeue.bind(h.chat)
+  h.chat.requeue = m => { setLocked(h.router, true, 'test'); requeue(m) }
+  await tap(h, retry)
+  h.chat.requeue = requeue
+  await pass(h, 2 * SWEEP_MS)
+  assert.equal(h.transcribedCount(), 1, 'nothing is transcribed while locked')
+  assert.deepEqual(got(h), [], 'the lock is not passed')
+  assert.equal(row(s, 10)?.state, 'waiting', 'and the message is not lost to it')
+  assert.equal(row(s, 10)?.reason, 'locked')
+  setLocked(h.router, false, 'test')
+  await pass(h, 1000)
+  assert.equal(h.transcribedCount(), 2)
+  assert.equal(got(h).length, 1)
+  assert.equal(row(s, 10)?.state, 'handed')
+})
+
+test('a kept message with its session is not handed over while locked, by a wake, a sweep or a tap; Send now after the unlock delivers', async () => {
+  const s = newStore()
+  const h = await run(s)
+  const ses = await connect(h)
+  h.away.add(String(ses.key))
+  await text(h, `to ${NAME}: hello`, 10)
+  await text(h, `to ${NAME}: young`, 11)
+  await pass(h, AUTO_DELIVER_MS + SWEEP_MS)
+  await text(h, `to ${NAME}: newest`, 12)
+  setLocked(h.router, true, 'test')
+  await back(h, ses)
+  const sendNow = buttons(h, 'still not connected')[0]?.[1] ?? ''
+  await tap(h, sendNow)
+  await pass(h, 3 * SWEEP_MS)
+  assert.deepEqual(got(h), [], 'the lock is not passed')
+  for (const n of [10, 11, 12]) assert.equal(row(s, n)?.state, 'waiting')
+  setLocked(h.router, false, 'test')
+  await pass(h, SWEEP_MS)
+  assert.deepEqual(got(h), ['newest'], 'the one under 10 minutes goes by itself; the old ones wait for the tap')
+  await tap(h, sendNow)
+  await pass(h, 1000)
+  assert.deepEqual(got(h), ['newest', 'young'], 'the notice tapped is the one of the second message')
+  assert.equal(row(s, 10)?.state, 'waiting', 'the first still waits for its own tap')
+})
+
+// A lock set while the message is sent on by a tap: the lock check on that path keeps the message.
+test('Send now tapped just before the lock: the message is not handed over while locked and is not lost', async () => {
+  const s = newStore()
+  const h = await run(s)
+  const ses = await connect(h)
+  h.away.add(String(ses.key))
+  await text(h, `to ${NAME}: hello`, 10)
+  await pass(h, AUTO_DELIVER_MS + SWEEP_MS)
+  await back(h, ses)
+  const requeue = h.chat.requeue.bind(h.chat)
+  h.chat.requeue = m => { setLocked(h.router, true, 'test'); requeue(m) }
+  await tap(h, buttons(h, 'still not connected')[0]?.[1] ?? '')
+  h.chat.requeue = requeue
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h), [], 'the lock is not passed')
+  assert.equal(row(s, 10)?.state, 'waiting')
+  setLocked(h.router, false, 'test')
+  await pass(h, SWEEP_MS)
+  assert.deepEqual(got(h), ['hello'], 'it was sent on by the owner, so it goes on at the unlock')
 })
 
 test('Retry of a failed transcription, then a crash right after the claim: the next start goes on with it, handed over once', async () => {

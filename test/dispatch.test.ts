@@ -26,6 +26,14 @@ const MIN = 60_000
 const KEPT = `${NAME} is not connected. I keep your message and send it when it is back.`
 const OLD = `Not delivered: ${NAME} is not connected right now. Send it again in a moment.`
 
+// A change the message store refused, or a message that ended without an outcome, fails the test process: a test must not
+// pass over a row that was silently left as it was.
+function storeLog(line: string): void {
+  if (!/not kept|ended without an outcome/.test(line)) return
+  process.stderr.write(`message store: ${line}\n`)
+  process.exitCode = 1
+}
+
 type H = Awaited<ReturnType<typeof run>>
 
 function newStore(): MessagesStore {
@@ -36,7 +44,7 @@ function newStore(): MessagesStore {
 // registry, as a session does whose channel is reconnecting.
 async function run(s: MessagesStore, mode: IntakeMode = 'keep', ml?: { transcribe: () => Promise<string>; close: () => void }) {
   let now = (): number => 0
-  const intake = makeIntake(s, { now: () => now(), log: () => {}, notice: () => {}, alert: () => {}, fatal: () => {} }, mode)
+  const intake = makeIntake(s, { now: () => now(), log: storeLog, notice: () => {}, alert: () => {}, fatal: () => {} }, mode)
   const h = harness({ intake, ...(ml ? { ml } : {}) })
   now = () => h.clock.now()
   h.platform.dirs.add(PROJ)
