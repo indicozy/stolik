@@ -12,6 +12,8 @@ import { isOwnerUser } from '../brain/approvals.ts'
 import { AUTO_DELIVER_MS, mayAutoDeliver } from '../brain/inbox.ts'
 import type { ButtonRow, InboxRow, MessagesStore, SessionRef, WaitReason } from '../brain/messages-types.ts'
 import { runTraced } from '../brain/observe.ts'
+import { sayMustSee } from './send.ts'
+import { inboundTarget } from './topics.ts'
 import type { Session } from '../brain/sessions.ts'
 import type { Router } from './core.ts'
 import { prepare, send } from './deliver.ts'
@@ -392,20 +394,26 @@ async function prepareKept(router: Router, row: InboxRow, s: Session): Promise<'
   const m = inboundOf(row)
   openInbound(m)
   let p: Prepared | null = null
+  let threw = false
   try {
     p = await prepare(router, m, m.text)
   } catch (e) {
+    threw = true
     router.logger.log(`kept message not prepared: ${errMsg(e)}`)
   }
   const now = intake.messages.get(row.id)
   if (!now || now.state !== 'waiting' || now.reason !== row.reason) return 'waiting'
   if (!p) {
-    // Not prepared and still waiting for the session: it must not hold the others back. The owner decides about it.
+    // Not prepared and still waiting for the session: there is nothing to hand over, now or later (a voice note with no
+    // speech). The row ends here, so it is not tried at every wake and holds nobody back. prepare has said why; an error
+    // is said once here.
     try {
-      intake.messages.wait(row.id, 'stale', null, router.clock.now())
+      intake.messages.apply(row.id, { event: { t: 'drop' }, set: { outcome: 'not prepared' } }, router.clock.now())
+      endButtons(router, intake.messages, row.id, router.clock.now())
     } catch (e) {
-      router.logger.log(`kept message without a body not set aside: ${errMsg(e)}`)
+      router.logger.log(`kept message without a body not ended: ${errMsg(e)}`)
     }
+    if (threw) void sayMustSee(router, 'This message could not be made ready for the session, so it was not sent. Send it again.', m.messageId, inboundTarget(router, m)).catch(() => {})
     return 'waiting'
   }
   intake.messages.patch(row.id, { prepared: p }, router.clock.now())

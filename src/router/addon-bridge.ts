@@ -428,7 +428,8 @@ function runningVersion(router: Router, addon: string): string | null {
 // data are also kept as a row, so the button works after a restart. Never the addon's token of the socket.
 function issueAddonToken(router: Router, addon: string, data: string, label: string): string {
   const token = router.addonButtons.issue(addon, data)
-  keepShown(router, 'addon', token, { addon, data, version: runningVersion(router, addon) }, [{ label, data: `ax:${token}` }], TOKEN_TTL_MS, TOKEN_CAP)
+  // The version is read from the addon folders: only when the button is kept as a row.
+  if (router.buttonRows) keepShown(router, 'addon', token, { addon, data, version: runningVersion(router, addon) }, [{ label, data: `ax:${token}` }], TOKEN_TTL_MS, TOKEN_CAP)
   return token
 }
 

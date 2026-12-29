@@ -116,6 +116,13 @@ export function wasCutOffTap(router: Router, pressId: string): boolean {
   return cutPresses.get(router)?.has(pressId) === true
 }
 
+// Whether a message that waited for the choice of a session no longer does: the choice was made.
+export function choiceMade(messages: MessagesStore, inboxId: number): boolean {
+  const row = messages.get(inboxId)
+  if (!row || (row.state === 'waiting' && row.reason === 'needs-choice')) return false
+  return messages.waits(inboxId).some((w) => w.reason === 'needs-choice')
+}
+
 export async function tellInterruptedTaps(router: Router, cut: ButtonRow[]): Promise<void> {
   const messages = router.buttonRows
   if (!messages) return
@@ -126,6 +133,12 @@ export async function tellInterruptedTaps(router: Router, cut: ButtonRow[]): Pro
     try {
       if (!k || data === null || b.expiresAt <= now) {
         messages.finishButton(b.id, 'interrupted', now)
+        continue
+      }
+      // The pick of a session for a message of an earlier run moves the message's row on in the write of its claim (it
+      // then has its target): the start hands the message over by itself, and there is nothing to do again.
+      if (b.kind === 'route' && /^rt:s:/.test(data) && b.inboxId !== null && choiceMade(messages, b.inboxId) && messages.get(b.inboxId)?.target != null) {
+        messages.finishButton(b.id, 'sent', now)
         continue
       }
       if (!messages.reviveButton(b.id, k, now)) continue
@@ -143,7 +156,7 @@ export function liveKeyboardIds(router: Router): Set<string> {
   const messages = router.buttonRows
   const out = new Set<string>()
   if (!messages) return out
-  for (const kind of ['route', 'resume', 'oc', 'addon', 'perm'] as const) {
+  for (const kind of ['route', 'resume', 'oc', 'addon', 'perm', 'echo'] as const) {
     try {
       const now = router.clock.now()
       for (const b of messages.liveButtons(kind)) if (b.messageId !== null && b.expiresAt > now) out.add(String(b.messageId))

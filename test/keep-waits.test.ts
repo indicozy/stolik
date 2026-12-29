@@ -1362,3 +1362,23 @@ for (const mode of ['shadow', 'on'] as const) {
     assert.equal(got(h).length, INBOUND_RATE_LIMIT)
   })
 }
+
+// K6 of the final review: a kept row that cannot be prepared.
+test('K6: a kept voice note that cannot be prepared at its hand-over ends once, with one notice, and does not hold back newer messages', async () => {
+  const s = newStore()
+  let calls = 0
+  const h = await run(s, { transcript: async () => (calls++ === 0 ? 'spoken words' : '') })
+  const ses = await connect(h)
+  h.away.add(String(ses.key))
+  await h.chat.inbound({ ...textFrom(`to ${NAME}:`, { messageId: tgMsg(10) }), kind: 'voice', fileRef: 'v10' })
+  await text(h, `to ${NAME}: new`, 11)
+  const id = row(s, 10)?.id ?? -1
+  assert.equal(row(s, 10)?.reason, 'not-connected', JSON.stringify([row(s, 10)?.state, row(s, 10)?.reason, h.chat.texts()]))
+  s.patch(id, { prepared: null, transcriptRaw: null }, h.clock.now())
+  await back(h, ses)
+  await pass(h, 6 * SWEEP_MS)
+  assert.equal(said(h, 'no speech detected'), 1, JSON.stringify(h.chat.texts()))
+  const kept = row(s, 10)
+  assert.ok(kept && kept.state !== 'waiting' && kept.settledAt !== null, JSON.stringify([kept?.state, kept?.reason]))
+  assert.deepEqual(got(h), ['new'], 'the newer message is not held back')
+})

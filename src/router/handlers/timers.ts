@@ -13,7 +13,7 @@ import { announceTerminated, inTopic, sendTarget } from '../topics.ts'
 import type { Session } from '../state.ts'
 import { releaseSessionBackend } from '../spawn.ts'
 import { notifyCrash } from './resume.ts'
-import { expireRoute } from './route.ts'
+import { expireRoute, sweepRouteRows } from './route.ts'
 import { errMsg } from '../log.ts'
 import { ASK_BACK_TEXT, PHONE_ASK_HOLD_MS, PHONE_ASK_TIMEOUT_TEXT, lastMessageId, type PendingPerm, type PendingAsk } from '../shared.ts'
 import { PERMISSION_TTL_MS, permissionExpired, bootAnnouncementText, BOOT_ANNOUNCE_RETRY_MS, shouldAnnounceBoot, APPROVAL_EXPIRED_TEXT, approvalReminderDue, approvalReminderText } from '../state.ts'
@@ -185,6 +185,7 @@ export function sweep(router: Router): void {
     if (approvalReminderDue(p, now)) remindPerm(router, p, now)
   }
   for (const [id, p] of router.routePending.expired(now)) expireRoute(router, id, p)
+  sweepRouteRows(router)
   for (const [id, p] of router.resumes) if (now - p.createdAt > RESUME_PENDING_TTL_MS) router.resumes.delete(id)
   if (router.asks.size > 0) void sweepAsks(router, now)
 }

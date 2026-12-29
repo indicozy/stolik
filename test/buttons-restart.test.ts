@@ -13,7 +13,7 @@ import { tgMsg } from '../src/adapters/chat/tg-ids.ts'
 import { KeyedSerial } from '../src/adapters/chat/telegram.ts'
 import type { ChatId } from '../src/brain/chat-types.ts'
 import { next } from '../src/brain/inbox.ts'
-import type { InboxRow, MessagesStore } from '../src/brain/messages-types.ts'
+import type { InboxRow, MessagesStore, SessionRef } from '../src/brain/messages-types.ts'
 import type { Session } from '../src/brain/sessions.ts'
 import type { AddonInfo, AddonsPort } from '../src/ports.ts'
 import { AddonBridge } from '../src/router/addon-bridge.ts'
@@ -23,6 +23,8 @@ import { stripStaleKeyboards } from '../src/router/handlers/timers.ts'
 import { makeIntake, type IntakeMode } from '../src/router/intake.ts'
 import { SESSIONS_BACK_MS } from '../src/router/replay.ts'
 import { SWEEP_MS } from '../src/router/shared.ts'
+import { ROUTE_PENDING_TTL_MS } from '../src/brain/route.ts'
+import { sendVoiceEcho } from '../src/router/voice.ts'
 import { FakeConn, flush, harness, textFrom } from './helpers/fakes.ts'
 
 const HOME = process.env.HOME ?? '/home'
@@ -609,4 +611,182 @@ test('session choice: a pick after a restart of a message the store redacted sta
   assert.equal(h.agent.startedSessions.length, 1, JSON.stringify(h.chat.texts()))
   assert.equal(row(s, 10)?.prepared?.body, 'the key is [redacted] ok')
   assert.deepEqual(got(h), [])
+})
+
+// ---------- findings of the final review ----------
+
+const rowsOfMsg = (m: Sent | undefined): string[] => (m?.opts?.rows ?? []).flat().map(b => b.data ?? '')
+
+test('new: text, the folder picker after a restart: a folder starts one session, once', async () => {
+  const s = newStore()
+  const first = await run(s)
+  await text(first, 'new: hello there', 10)
+  const picker = [...first.chat.sent].reverse().find(m => rowsOfMsg(m).some(d => /^rt:[fr]:/.test(d)))
+  assert.ok(picker, JSON.stringify(first.chat.texts()))
+  const folder = rowsOfMsg(picker).find(d => /^rt:f:/.test(d)) ?? ''
+  const h = await run(s)
+  assert.notEqual(await tap(h, folder, picker.id), HANDLED)
+  await pass(h, 1000)
+  assert.equal(h.agent.startedSessions.length, 1, JSON.stringify([h.chat.texts(), h.chat.answers]))
+  assert.equal(await tap(h, folder, picker.id), HANDLED)
+  await pass(h, 1000)
+  assert.equal(h.agent.startedSessions.length, 1, 'no second start')
+})
+
+test('new <folder>: text, the Full / Read-only prompt after a restart: a tap starts one session, once', async () => {
+  const s = newStore()
+  const first = await run(s)
+  await text(first, 'new proj-btn: hello there', 10)
+  const prompt = [...first.chat.sent].reverse().find(m => rowsOfMsg(m).some(d => /^rt:[ml]:/.test(d)))
+  assert.ok(prompt, JSON.stringify(first.chat.texts()))
+  const full = rowsOfMsg(prompt).find(d => /^rt:[ml]:/.test(d)) ?? ''
+  const h = await run(s)
+  assert.notEqual(await tap(h, full, prompt.id), HANDLED)
+  await pass(h, 1000)
+  assert.equal(h.agent.startedSessions.length, 1, JSON.stringify([h.chat.texts(), h.chat.answers]))
+  assert.equal(await tap(h, full, prompt.id), HANDLED)
+  await pass(h, 1000)
+  assert.equal(h.agent.startedSessions.length, 1, 'no second start')
+})
+
+class RoutingAddons extends Addons {
+  async general(): Promise<string | null> { return null }
+  async route(): Promise<{ target: { kind: 'session'; name: string }; confidence: number; reason: string; addon: string }> {
+    return { target: { kind: 'session', name: 'proj-two' }, confidence: 1, reason: 'test', addon: 'router' }
+  }
+}
+
+test('the confirm of the route addon after a restart: Send to delivers the message once', async () => {
+  const s = newStore()
+  const first = await run(s, { harness: { addons: new RoutingAddons() } })
+  await connect(first, 4242, PROJ)
+  await connect(first, 4243, PROJ2)
+  await text(first, 'hello there', 10)
+  const confirm = [...first.chat.sent].reverse().find(m => rowsOfMsg(m).some(d => /^rt:y:/.test(d)))
+  assert.ok(confirm, JSON.stringify(first.chat.texts()))
+  const yes = rowsOfMsg(confirm).find(d => /^rt:y:/.test(d)) ?? ''
+  const h = await run(s, { harness: { addons: new RoutingAddons() } })
+  await connect(h, 4242, PROJ)
+  await connect(h, 4243, PROJ2)
+  await pass(h, SESSIONS_BACK_MS + 1000)
+  const before = got(h).length
+  assert.notEqual(await tap(h, yes, confirm.id), HANDLED)
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h).slice(before), ['hello there'], JSON.stringify([h.chat.texts(), h.chat.answers]))
+  assert.notEqual(await tap(h, yes, confirm.id), undefined, 'the second tap is refused')
+  await pass(h, 2 * SWEEP_MS)
+  assert.equal(got(h).length, before + 1)
+})
+
+test('session choice: a pick the router was killed on that the next start delivers by itself is not also told as interrupted', async () => {
+  const s = newStore()
+  const { ask } = await routeAsk(s)
+  const mid = await again(s)
+  // The kill right after the write of the claim (press:after-claim): the claim and the move of the message's row are
+  // written, the end of the tap is not.
+  const data = dataOf(ask, /proj-two/)
+  const [, , id, idx] = data.split(':')
+  const b = s.buttonBy('route', id ?? '')
+  const target = (b?.payload as { v: { candidates: SessionRef[] } }).v.candidates[Number(idx)]
+  const msg = row(s, 10)
+  assert.ok(b && target && msg)
+  const now = mid.clock.now()
+  assert.equal(s.claim(b.id, data, 'dead5', now, tx => {
+    tx.patch(msg.id, { target }, now)
+    tx.apply(msg.id, { event: { t: 'send-now' }, set: { askedAt: null } }, now)
+  }), true)
+  const h = await again(s)
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h), ['hello there'], JSON.stringify(h.chat.texts()))
+  assert.equal(h.chat.texts().filter(t => INTERRUPTED.test(t)).length, 0, JSON.stringify(h.chat.texts()))
+  assert.equal(await tap(h, data, ask.id), HANDLED)
+  await pass(h, 2 * SWEEP_MS)
+  assert.deepEqual(got(h), ['hello there'])
+})
+
+test('a session question that expires in the run that asked it: the keyboard says so, its button row ends, and the message no longer waits', async () => {
+  const s = newStore()
+  const { h, ask } = await routeAsk(s)
+  assert.equal(row(s, 10)?.reason, 'needs-choice')
+  jump(h, ROUTE_PENDING_TTL_MS + 1000)
+  await pass(h, 2 * SWEEP_MS)
+  assert.match(h.chat.rowEdits.filter(e => e.messageId === ask.id).at(-1)?.text ?? '', /expired/)
+  assert.equal(s.liveButtons('route').length, 0)
+  assert.notEqual(row(s, 10)?.state, 'waiting', JSON.stringify(row(s, 10)))
+})
+
+test('a session question of an earlier run that expires: its keyboard gets the expiry edit and its button row ends', async () => {
+  const s = newStore()
+  const { ask } = await routeAsk(s)
+  const h = await again(s)
+  jump(h, ROUTE_PENDING_TTL_MS + 1000)
+  await pass(h, 2 * SWEEP_MS)
+  const edit = h.chat.rowEdits.filter(e => e.messageId === ask.id).at(-1)
+  assert.match(edit?.text ?? '', /expired/, JSON.stringify(h.chat.rowEdits))
+  assert.deepEqual(edit?.rows, [])
+  assert.equal(s.liveButtons('route').length, 0)
+  assert.equal(await tap(h, dataOf(ask, /proj-two/), ask.id), 'expired, resend')
+  assert.deepEqual(got(h), [])
+})
+
+test('inbox "shadow": an expired session question no longer waits, and /pending does not list it', async () => {
+  const s = newStore()
+  const h = await run(s, { mode: 'shadow', buttons: 'memory' })
+  await connect(h, 4242, PROJ)
+  await connect(h, 4243, PROJ2)
+  await text(h, 'hello there', 10)
+  assert.equal(row(s, 10)?.reason, 'needs-choice')
+  jump(h, ROUTE_PENDING_TTL_MS + 1000)
+  await pass(h, 2 * SWEEP_MS)
+  assert.notEqual(row(s, 10)?.state, 'waiting')
+  await text(h, '/pending', 11)
+  await flush()
+  assert.equal(h.chat.texts().at(-1), 'No open messages.', JSON.stringify(h.chat.texts().slice(-3)))
+})
+
+test('the keyboard of a voice echo with a toggle is not stripped at start while the echo can still be read; in memory it is', async () => {
+  for (const buttons of ['durable', 'memory'] as const) {
+    const s = newStore()
+    const first = await voiceEcho(s, buttons)
+    const m = { ...textFrom('', { messageId: tgMsg(10) }), kind: 'voice' as const, fileRef: 'v10' }
+    await sendVoiceEcho(first.router, m, { raw: 'spoken wrds', clean: 'spoken words', unpolished: false })
+    const echo = [...first.chat.sent].reverse().find(x => rowsOfMsg(x).some(d => /^vt:/.test(d)))
+    assert.ok(echo)
+    const h = await run(s, { buttons })
+    h.store.readLiveButtons = () => JSON.stringify([{ messageId: echo.id, dm: true }, { messageId: tgMsg(999), dm: true }])
+    h.chat.clearedKeyboards.length = 0
+    stripStaleKeyboards(h.router)
+    await pass(h, 5000)
+    const cleared = h.chat.clearedKeyboards.map(c => String(c.messageId))
+    assert.equal(cleared.includes(String(echo.id)), buttons === 'memory', JSON.stringify(cleared))
+    if (buttons === 'durable') {
+      // Past the 7 days the echo cannot be read any more, and its keyboard goes at the next start.
+      const late = await run(s, { buttons })
+      jump(late, 8 * DAY)
+      late.store.readLiveButtons = () => JSON.stringify([{ messageId: echo.id, dm: true }])
+      late.chat.clearedKeyboards.length = 0
+      stripStaleKeyboards(late.router)
+      await pass(late, 5000)
+      assert.deepEqual(late.chat.clearedKeyboards.map(c => String(c.messageId)), [String(echo.id)])
+    }
+  }
+})
+
+test('with buttons in memory an addon button does not read the list of addons when it is made', async () => {
+  class Counting extends Addons {
+    lists = 0
+    list(): AddonInfo[] {
+      this.lists++
+      return this.infos
+    }
+  }
+  for (const buttons of ['memory', 'durable'] as const) {
+    const addons = new Counting()
+    const h = await run(newStore(), { buttons, harness: { addons } })
+    const bridge = bridgeFor(h)
+    addons.lists = 0
+    await bridge.request('modes', 'send', { text: 'answer', rows: [[{ text: 'A', data: 'a' }, { text: 'B', data: 'b' }]] })
+    if (buttons === 'memory') assert.equal(addons.lists, 0)
+    else assert.ok(addons.lists > 0, 'durable keeps the version')
+  }
 })

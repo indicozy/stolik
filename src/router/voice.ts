@@ -6,6 +6,7 @@ import type { MessageId } from '../brain/chat-types.ts'
 import { echoRows, echoText, type Shown, type VoiceEcho } from './voice-echo.ts'
 import { inboundTarget } from './topics.ts'
 import type { Router } from './core.ts'
+import { keepShown } from './buttons.ts'
 
 // The echoes of this router's voice messages, by the voice message id, so an old echo's callback can be answered. In
 // memory: after a restart an old callback says it expired.
@@ -40,9 +41,14 @@ export async function sendVoiceEcho(router: Router, m: Inbound, echo: VoiceEcho)
   const map = echoMap(router)
   if (map.size >= ECHO_MAX) map.delete(map.keys().next().value as MessageId)
   map.set(m.messageId, echo)
-  await router.chat
-    .sendText(echoText(echo, 'clean'), { replyTo: m.messageId, rows: echoRows(m.messageId, echo, 'clean'), ...inboundTarget(router, m) })
-    .catch(() => {})
+  const rows = echoRows(m.messageId, echo, 'clean')
+  const to = inboundTarget(router, m)
+  const id = await router.chat.sendText(echoText(echo, 'clean'), { replyTo: m.messageId, rows, ...to }).catch(() => null)
+  // Config `buttons` "durable": an echo with a toggle can be read from the message store for ECHO_KEEP_MS (storedEcho), so
+  // its keyboard is kept at a start for that long. The row only says where the keyboard is.
+  if (id !== null && rows.length > 0) {
+    keepShown(router, 'echo', `${m.chat.id}|${String(m.messageId)}`, { voice: String(m.messageId) }, rows.flat().map((b) => ({ label: b.text, data: b.data ?? '' })), ECHO_KEEP_MS, ECHO_MAX, { messageId: id, dm: to.dm === true })
+  }
 }
 
 // How long the echo of a voice message can be shown again from the message store.

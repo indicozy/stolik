@@ -8,11 +8,11 @@
 // addon they say which addon would answer it (or "not installed"). New… opens the folder picker. Also the prefix
 // "new <project>:" (startNewFromPrefix) and a profile word such as "oc <project>:" (startProfileFromPrefix). Every decision is audited as a
 // `route` event.
-import { atTap, dropShown, endTap, HANDLED_TEXT, keepShown, rowsOf, takeTap, type ShownButton } from '../buttons.ts'
+import { atTap, choiceMade, dropShown, endTap, HANDLED_TEXT, keepShown, rowsOf, takeTap, type ShownButton } from '../buttons.ts'
 import { findSession, rightsFit } from '../dispatch.ts'
 import { goOnLate } from '../replay.ts'
 import { ROUTE_PENDING_CAP, ROUTE_PENDING_TTL_MS } from '../../brain/route.ts'
-import type { InboxRow, SessionRef } from '../../brain/messages-types.ts'
+import type { ButtonRow, InboxRow, SessionRef } from '../../brain/messages-types.ts'
 import { WAIT_CHOICE } from '../intake.ts'
 import { labelOf } from '../../brain/sessions.ts'
 import { basename, join } from 'node:path'
@@ -510,9 +510,55 @@ function usable(p: InboxRow['prepared']): p is NonNullable<InboxRow['prepared']>
 export function expireRoute(router: Router, id: string, p: RoutePending): void {
   router.routePending.delete(id)
   dropShown(router, 'route', id)
+  endChoiceRow(router, p.rowId ?? router.intake?.rowOf(p.m.intakeKeys ?? []) ?? null)
   const keep = p.mode === 'delivered' || p.mode === 'started'
   const text = keep ? p.text : p.mode === 'moving' && p.from ? `→ [${labelOf(p.from)}]` : `${p.text}\n\n⌛ expired, resend`
   router.chat.editRows(p.messageId, text, []).catch(() => {})
+}
+
+// The question about a message is over and nobody answered it: a row that still waits for that choice ends, so it does not
+// wait for good (and /pending does not list it). A row the owner was asked about again (Send now / Drop after a restart)
+// keeps waiting for that answer.
+function endChoiceRow(router: Router, rowId: number | null): void {
+  const messages = router.intake?.messages
+  if (!messages || rowId === null) return
+  try {
+    const row = messages.get(rowId)
+    if (!row || row.state !== 'waiting' || row.reason !== 'needs-choice' || row.askedAt !== null) return
+    messages.apply(rowId, { event: { t: 'drop' }, set: { outcome: 'the question expired' } }, router.clock.now())
+  } catch (e) {
+    router.logger.log(`expired question not ended in the message store: ${errMsg(e)}`)
+  }
+}
+
+// Config `buttons` "durable": the route keyboards of an earlier run that nobody tapped are not in router.routePending, so
+// the sweep of that map never sees them. Past their expiry they get the same end: the edit, the button row, the message row.
+export function sweepRouteRows(router: Router): void {
+  const messages = router.buttonRows
+  if (!messages) return
+  const now = router.clock.now()
+  let live: ButtonRow[]
+  try {
+    live = messages.liveButtons('route')
+  } catch (e) {
+    router.logger.log(`route buttons not read: ${errMsg(e)}`)
+    return
+  }
+  for (const b of live) {
+    if (b.expiresAt > now || router.routePending.get(b.ref) !== undefined) continue
+    try {
+      messages.voidButton(b.id, now)
+    } catch (e) {
+      router.logger.log(`expired route button not ended: ${errMsg(e)}`)
+      continue
+    }
+    const v = (b.payload as { v?: Partial<StoredRoute> } | null)?.v
+    endChoiceRow(router, typeof v?.inboxId === 'number' ? v.inboxId : b.inboxId)
+    if (b.messageId === null || typeof v?.text !== 'string') continue
+    const keep = v.mode === 'delivered' || v.mode === 'started'
+    const text = keep ? v.text : v.mode === 'moving' && v.from ? `→ [${v.from.name}]` : `${v.text}\n\n⌛ expired, resend`
+    router.chat.editRows(b.messageId, text, []).catch(() => {})
+  }
 }
 
 // The taps that deliver, start or stop something: with `buttons` "durable" each is a claim.
@@ -553,8 +599,12 @@ export async function onRouteCallback(router: Router, cb: ButtonPress, r: RouteC
   // have asked about it again since the restart (Send now / Drop). A tap here and that question must not both act on it:
   // the tap counts only while the row still waits for the choice, and it ends that question.
   const sends = final && p.fromRow === true && (p.mode === 'ask' || p.mode === 'confirm' || p.mode === 'folder' || p.mode === 'launch')
-  const row = sends && p.rowId !== null && p.rowId !== undefined ? messages.get(p.rowId) : null
-  if (row && !(row.state === 'waiting' && row.reason === 'needs-choice')) {
+  // Only a message that waited for this choice is over when it waits no more. The row of a folder picker, of a Full /
+  // Read-only prompt or of a confirm never waited for it (it ended when the keyboard was drawn): there the claim of the
+  // tap alone makes it run once.
+  const found = sends && p.rowId !== null && p.rowId !== undefined ? messages.get(p.rowId) : null
+  const row = found && found.state === 'waiting' && found.reason === 'needs-choice' ? found : null
+  if (found && !row && choiceMade(messages, found.id)) {
     router.routePending.delete(id)
     dropShown(router, 'route', id)
     void router.chat.editRows(p.messageId, p.text, []).catch(() => {})
