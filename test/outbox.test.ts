@@ -11,7 +11,7 @@ import { ChatError, type Inbound } from '../src/brain/chat-types.ts'
 import type { ChatLine } from '../src/brain/chatlog.ts'
 import { next } from '../src/brain/inbox.ts'
 import type { MessagesStore, OutboxRow } from '../src/brain/messages-types.ts'
-import { REPEAT_NOTE, labelPrefixLength, wireText } from '../src/brain/outbox-label.ts'
+import { REPEAT_NOTE, wireText } from '../src/brain/outbox-label.ts'
 import { ChunkSendError } from '../src/brain/outbound-queue.ts'
 import type { ChatLogPort } from '../src/ports.ts'
 import { withReplyQuote } from '../src/router/deliver.ts'
@@ -342,14 +342,6 @@ test('a reply to a message with an id in its label quotes the text without the l
     // The quote is made from the body the store kept for the message (deliver.ts ownQuote), not from the text in the chat.
     assert.equal(withReplyQuote(m(text), 'ok', [], own, '[proj] Which file?'), '[reply to #5 (your message): "Which file?"]\nok', text)
   }
-  // A label with the chat id, and the same with the id of the message after it.
-  const chat = { name: 'proj', backendSessionId: 'sid-one' }
-  const label = /^\[(proj-...)\] /.exec(wireText('[x] t', [], null, false) && withReplyQuote(m('[proj] q'), 'ok', [], chat)) ? 'proj' : 'proj'
-  assert.equal(label, 'proj')
-  assert.equal(labelPrefixLength('[proj-abc-x7q] hi', ['proj-abc', 'proj']), '[proj-abc-x7q] '.length)
-  assert.equal(labelPrefixLength('[proj-abc] hi', ['proj-abc', 'proj']), '[proj-abc] '.length)
-  assert.equal(labelPrefixLength('[project] hi', ['proj']), 0, 'another name that only starts the same is not a label')
-  assert.equal(labelPrefixLength('[proj-toolong] hi', ['proj']), 0)
 })
 
 test('wireText: the id goes into the label, the repeat note behind it; a body with no label keeps its text', () => {

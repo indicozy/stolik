@@ -64,6 +64,8 @@ type State = {
   stale: Set<number>
   // Rows whose notice to the owner could not be shown yet.
   unasked: Set<number>
+  // The file parts (row:seq) whose line of a possible repeat went out.
+  saidRepeat: Set<string>
   // Rows whose notice is on its way now, how often the notice of a row failed, and the rows it was given up for.
   asking: Set<number>
   noticeTries: Map<number, number>
@@ -88,7 +90,7 @@ const states = new WeakMap<Router, State>()
 function stateOf(router: Router): State {
   let st = states.get(router)
   if (!st) {
-    st = { recovered: false, resumed: false, lanes: new Map(), held: new Set(), before: new Set(), stale: new Set(), unasked: new Set(), told: new Set(), asking: new Set(), noticeTries: new Map(), gaveUp: new Set(), left: 0, startedAt: 0, timer: null, stopping: false, live: new Map(), waiters: new Map(), errors: new Map() }
+    st = { recovered: false, resumed: false, lanes: new Map(), held: new Set(), before: new Set(), stale: new Set(), unasked: new Set(), told: new Set(), saidRepeat: new Set(), asking: new Set(), noticeTries: new Map(), gaveUp: new Set(), left: 0, startedAt: 0, timer: null, stopping: false, live: new Map(), waiters: new Map(), errors: new Map() }
     states.set(router, st)
   }
   return st
@@ -486,8 +488,6 @@ async function sendRow(router: Router, st: State, row: OutboxRow): Promise<'sent
   // The parts on their way and the parts through, by seq: a second try in a new topic sends only what is left.
   const flying = new Set<number>()
   const through = new Map<number, MessageId>()
-  // The file parts whose line of a possible repeat went out in this try.
-  const said = new Set<number>()
 
   const start = (p: OutboxPart): void => {
     if (flying.has(p.seq) || through.has(p.seq)) return
@@ -569,11 +569,12 @@ async function sendRow(router: Router, st: State, row: OutboxRow): Promise<'sent
         try {
           const id = await within(async (t) => {
             // An earlier upload of this file ended with no result: it may be in the chat already. The port has no caption
-            // to say so on the file itself, so a short line goes before it, once per try of the row.
-            if (p.mayRepeat && !said.has(p.seq)) {
+            // to say so on the file itself, so a short line goes before it: once, however often the upload is tried after it.
+            const saidKey = `${row.id}:${p.seq}`
+            if (p.mayRepeat && !st.saidRepeat.has(saidKey)) {
               const line = `${heads[0] ? `[${heads[0]}] ` : ''}${REPEAT_NOTE} ${basename(p.path ?? '')} may arrive twice: its first upload ended with no result.`
               const lineId = await router.chat.sendText(line, { ...t, level: 'silent', noRetry: true })
-              said.add(p.seq)
+              st.saidRepeat.add(saidKey)
               logOutgoing(router, { kind: 'notice', text: line, tg_message_id: lineId })
             }
             start(p)
@@ -1011,12 +1012,13 @@ export async function resumeAtStart(router: Router): Promise<{ resumed: number; 
     const off = states.get(router)
     const n = off?.left ?? 0
     if (off && n > 0) {
-      off.left = 0
       const text = n === 1
         ? '1 answer written before the restart was not sent: the outbox is switched off now (config outbox). Ask the session for it again.'
         : `${n} answers written before the restart were not sent: the outbox is switched off now (config outbox). Ask the sessions for them again.`
       try {
         const id = await router.chat.sendText(text, {})
+        // Counted down only now: a notice that did not go out is said when the chat connects the next time.
+        off.left -= n
         logOutgoing(router, { kind: 'notice', text, tg_message_id: id })
       } catch (e) {
         router.logger.log(`send failed: ${errMsg(e)}`)

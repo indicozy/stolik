@@ -37,7 +37,7 @@ test('with the body the store kept, the quote is that body without its label, wh
   assert.equal(withReplyQuote(m, 'ok', [], own, '[proj] (possible repeat) said twice'), '[reply to #5 (your message): "(possible repeat) said twice"]\nok')
 })
 
-for (const mode of ['memory', 'durable'] as const) {
+for (const mode of ['memory', 'shadow', 'durable'] as const) {
   test(`${mode}: a reply to an answer of the session reaches it with the answer's own words as the quote`, async () => {
     const store = openMessages(':memory:', { next })
     let h: ReturnType<typeof harness> | null = null
@@ -52,7 +52,7 @@ for (const mode of ['memory', 'durable'] as const) {
     h.agent.receive(conn, { t: 'reply', reqId: 'r1', text: '(possible repeat) is what the log said', kind: 'response' })
     await flush()
     const answer = h.chat.sent.at(-1)
-    assert.match(answer?.text ?? '', mode === 'durable' ? /^\[proj-...\] \(possible repeat\) is/ : /^\[proj\] \(possible repeat\) is/)
+    assert.match(answer?.text ?? '', mode === 'memory' ? /^\[proj\] \(possible repeat\) is/ : /^\[proj-...\] \(possible repeat\) is/)
     await h.chat.inbound(textFrom('and then?', { replyToId: answer?.id, replyToText: answer?.text }))
     await flush()
     const got = h.agent.sent.at(-1)

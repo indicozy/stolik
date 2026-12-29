@@ -106,6 +106,35 @@ test('1: within one turn a restart changes nothing: the reply is known as sent, 
   assert.deepEqual(answers(b.h), [])
 })
 
+test('1: a turn that begins in a router that has sent nothing for the session is written too', async () => {
+  const store = openMessages(':memory:', { next })
+  const a = await started(store)
+  a.h.agent.receive(a.conn, { t: 'reply', reqId: 'r1', text: 'the same words', kind: 'response' })
+  await flush()
+  // A restart, the owner's next prompt, and another restart: the middle router never sent anything for the session.
+  const b = await started(store)
+  b.h.agent.receive(b.conn, { t: 'hook', event: 'UserPromptSubmit', claudePid: 4242, cwd: PROJ, payload: {} })
+  await flush()
+  const c = await started(store)
+  c.h.agent.receive(c.conn, { t: 'reply', reqId: 'r2', text: 'the same words', kind: 'response' })
+  await flush()
+  assert.equal(resultOf(c.conn, 'r2')?.ok, true)
+  assert.deepEqual(answers(c.h).map(bare), ['[proj] the same words'])
+})
+
+test('1: a turn with a reply before the restart: its end forwards nothing after it', async () => {
+  const store = openMessages(':memory:', { next })
+  const a = await started(store)
+  a.h.agent.receive(a.conn, { t: 'hook', event: 'UserPromptSubmit', claudePid: 4242, cwd: PROJ, payload: {} })
+  await flush()
+  a.h.agent.receive(a.conn, { t: 'reply', reqId: 'r1', text: 'the answer', kind: 'response' })
+  await flush()
+  const b = await started(store)
+  await onTurnEnded(b.h.router, b.s, { stopHookActive: false, lastMessage: 'Done.', force: true })
+  await flush()
+  assert.deepEqual(answers(b.h), [])
+})
+
 // ---------- 2: through the real chat queue ----------
 
 test('2: through the real chat queue, a reply that is tried again is not reported as "could not be sent"; it arrives once', async () => {
@@ -196,6 +225,16 @@ test('3: a file whose upload ended with no result is sent again with a line befo
   assert.equal(files.tries(), 2)
   assert.deepEqual(x.h.chat.sent.map((m) => bare(m.text)), ['[proj] here it is', '[proj] (possible repeat) out.txt may arrive twice: its first upload ended with no result.'])
   assert.equal(x.h.chat.files.length, 1)
+})
+
+test('3: the line is said once, also when the uploads after it are refused and tried again', async () => {
+  const x = await started()
+  const tooMany = (): ChatError => new ChatError('rate-limited', 'Too Many Requests', { status: 429, retryAfterMs: 1000 })
+  const files = filesFail(x.h, [timedOut(), tooMany(), tooMany(), null])
+  x.h.agent.receive(x.conn, { t: 'reply', reqId: 'r1', text: 'here it is', kind: 'response', files: [FILE] })
+  await pass(x.h, 10_000)
+  assert.deepEqual([x.store.outboxGet(1)?.state, files.tries()], ['sent', 4])
+  assert.equal(x.h.chat.sent.filter((m) => m.text.includes('may arrive twice')).length, 1)
 })
 
 test('3: a file that was certainly not sent is sent again with no such line', async () => {
